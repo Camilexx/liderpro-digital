@@ -10,14 +10,18 @@ import {
 } from "@/lib/audioTranscriber";
 import { formatVehicleLabel, resolveAdContext } from "@/lib/hermesCatalog";
 import {
+  claimInboundBurstIfWinner,
   claimWebhookMessageId,
   flagCustomerHumanEscalation,
   getCustomer,
   getLatestOrderNeedingReceipt,
   insertMessage,
+  registerInboundBurstMessage,
+  resolvePgDebounceWindowMs,
   upsertCustomer,
   type AdAttribution,
   type CommercialState,
+  type CustomerRecord,
 } from "@/lib/hermesDb";
 import { generateHermesReply } from "@/lib/hermesEngine";
 import {
@@ -27,7 +31,6 @@ import {
   sendWhatsAppCapiEvent,
 } from "@/lib/metaCapi";
 import {
-  InboundMessageDebouncer,
   classifyInboundImageIntent,
 } from "@/lib/miloHumanizerV2";
 import {
@@ -46,11 +49,22 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-// Agrupador antirrebote para ráfagas entrantes del mismo teléfono (<2.5s silencio, ventana máx 4.5s)
-const inboundTextDebouncer = new InboundMessageDebouncer({
-  silenceMs: 2500,
-  maxWindowMs: 4500,
-});
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface PendingWhatsAppBurstItem {
+  sessionId: string;
+  from: string;
+  targetPhoneId: string;
+  entryId: string;
+  msgId?: string;
+  msgTimestamp?: string;
+  contactName: string | null;
+  adAttribution: AdAttribution | null;
+  existingCust: CustomerRecord | null;
+  nonce: number;
+}
 
 function verifyMetaSignature(rawBody: string, signatureHeader: string | null): boolean {
   const appSecret = (process.env.META_APP_SECRET || "").trim();
@@ -327,6 +341,8 @@ export async function POST(req: NextRequest) {
     const fbToken = (process.env.FB_PAGE_ACCESS_TOKEN || waToken).trim();
 
     const queuedJobs: Array<() => Promise<void>> = [];
+    const pendingWaBursts: PendingWhatsAppBurstItem[] = [];
+    let supersededCount = 0;
 
     for (const entry of body.entry || []) {
       const entryId = entry.id || "";
@@ -493,14 +509,15 @@ export async function POST(req: NextRequest) {
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_txt:${from}:${textBody.slice(0, 60)}`;
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
-            queuedJobs.push(async () => {
-              const sessionId = `wa:${from}`;
-              const existingCust = await getCustomer(sessionId);
-              const muteVerdict = evaluateHumanEscalationMuteLock({
-                needsHuman: existingCust?.needsHuman,
-                escalatedAt: existingCust?.escalatedAt,
-              });
-              if (muteVerdict.muted) {
+            const sessionId = `wa:${from}`;
+            const existingCust = await getCustomer(sessionId);
+            const muteVerdict = evaluateHumanEscalationMuteLock({
+              needsHuman: existingCust?.needsHuman,
+              escalatedAt: existingCust?.escalatedAt,
+            });
+
+            if (muteVerdict.muted) {
+              queuedJobs.push(async () => {
                 await insertMessage({
                   sessionId,
                   channel: "whatsapp",
@@ -613,59 +630,31 @@ export async function POST(req: NextRequest) {
                   toSuffix: from.slice(-4),
                   reason: muteVerdict.reason,
                 });
-                return;
-              }
-              // Agrupación antirrebote (< 2.5s silencio, máx 4.5s) para consolidar ráfagas (ej. "2019" + "Diesel")
-              const consolidatedText = await inboundTextDebouncer.enqueue(sessionId, textBody);
-              if (!consolidatedText) {
-                console.log("[MiloWebhook] DEBOUNCED_BURST_COALESCED", {
-                  toSuffix: from.slice(-4),
-                });
-                return;
-              }
-              await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
-                const hermes = await generateHermesReply(consolidatedText, [], {
-                  sessionId,
-                  channel: "whatsapp",
-                  customerName: contactName,
-                  customerPhone: from,
-                  adAttribution,
-                  timeoutMs: 11000,
-                });
-                const bubbles = hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply];
-                let lastSendRes = { ok: false, status: 0 };
-                for (const bubble of bubbles) {
-                  lastSendRes = await sendMetaWhatsAppReply(targetPhoneId, from, bubble);
-                }
-                if (hermes.qualifiedLeadReady && hermes.quotedTotalUsd && hermes.quotedTotalUsd > 0) {
-                  const qlInput = {
-                    from,
-                    eventName: "QualifiedLead" as const,
-                    valueUsd: hermes.quotedTotalUsd,
-                    currency: "USD",
-                    city: hermes.city,
-                    skus: hermes.matchedSkus,
-                    ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
-                    adId: adAttribution?.adId ?? existingCust?.adId ?? null,
-                    wabaId: entryId || null,
-                    timestamp: msg.timestamp,
-                  };
-                  const qlEvId = buildLifecycleCapiPayload(qlInput, process.env).data[0].event_id;
-                  if (await claimWebhookMessageId(`capi:${qlEvId}`)) {
-                    const qlRes = await sendLifecycleCapiEvent(qlInput);
-                    console.log("[MiloWebhook] capi_qualified_lead_result", qlRes);
-                  }
-                }
-                console.log("[MiloWebhook] wa_reply_result", {
-                  targetPhoneId,
-                  toSuffix: from.slice(-4),
-                  ok: lastSendRes.ok,
-                  status: lastSendRes.status,
-                  bubbles: bubbles.length,
-                  model: hermes.model,
-                  usedFallback: hermes.usedFallback,
-                });
               });
+              continue;
+            }
+
+            // Fase 1 (Postgres Atómico Serverless): persiste de inmediato el mensaje entrante
+            // y actualiza atómicamente `last_inbound_nonce` + `last_inbound_at` sin RAM compartida.
+            const reg = await registerInboundBurstMessage({
+              sessionId,
+              channel: "whatsapp",
+              content: textBody,
+              adId: adAttribution?.adId ?? null,
+              adTag: adAttribution?.adTag ?? null,
+              ctwaClid: adAttribution?.ctwaClid ?? null,
+            });
+            pendingWaBursts.push({
+              sessionId,
+              from,
+              targetPhoneId,
+              entryId,
+              msgId: msg.id,
+              msgTimestamp: msg.timestamp,
+              contactName,
+              adAttribution,
+              existingCust,
+              nonce: reg.nonce,
             });
             continue;
           }
@@ -772,6 +761,88 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Fase 2 (Postgres Atómico Serverless): espera corta (2.0s–2.2s) y verifica ganador por nonce.
+    // Si otro request más reciente del mismo teléfono actualizó `last_inbound_nonce`, aborta en silencio (`superseded`).
+    if (pendingWaBursts.length > 0) {
+      const debounceWindowMs = resolvePgDebounceWindowMs();
+      await sleepMs(debounceWindowMs);
+
+      const claimResults = await Promise.all(
+        pendingWaBursts.map(async (item) => ({
+          item,
+          claim: await claimInboundBurstIfWinner(item.sessionId, item.nonce),
+        }))
+      );
+
+      for (const { item, claim } of claimResults) {
+        if (!claim.won || !claim.consolidatedText) {
+          supersededCount += 1;
+          console.log("[MiloWebhook] PG_DEBOUNCE_SUPERSEDED", {
+            toSuffix: item.from.slice(-4),
+            expectedNonce: claim.expectedNonce,
+            currentNonce: claim.currentNonce,
+            storageMode: claim.storageMode,
+          });
+          continue;
+        }
+
+        const consolidatedText = claim.consolidatedText;
+        const burstMessageIds = claim.burstMessageIds;
+        const burstCount = claim.messageCount;
+
+        queuedJobs.push(async () => {
+          await withWhatsAppTypingIndicator(item.targetPhoneId, item.msgId, waToken, async () => {
+            const hermes = await generateHermesReply(consolidatedText, [], {
+              sessionId: item.sessionId,
+              channel: "whatsapp",
+              customerName: item.contactName,
+              customerPhone: item.from,
+              adAttribution: item.adAttribution,
+              skipPersistUserMessage: true,
+              burstMessageIds,
+              timeoutMs: 11000,
+            });
+            const bubbles = hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply];
+            let lastSendRes = { ok: false, status: 0 };
+            for (const bubble of bubbles) {
+              lastSendRes = await sendMetaWhatsAppReply(item.targetPhoneId, item.from, bubble);
+            }
+            if (hermes.qualifiedLeadReady && hermes.quotedTotalUsd && hermes.quotedTotalUsd > 0) {
+              const qlInput = {
+                from: item.from,
+                eventName: "QualifiedLead" as const,
+                valueUsd: hermes.quotedTotalUsd,
+                currency: "USD",
+                city: hermes.city,
+                skus: hermes.matchedSkus,
+                ctwaClid: item.adAttribution?.ctwaClid ?? item.existingCust?.ctwaClid ?? null,
+                adId: item.adAttribution?.adId ?? item.existingCust?.adId ?? null,
+                wabaId: item.entryId || null,
+                timestamp: item.msgTimestamp,
+              };
+              const qlEvId = buildLifecycleCapiPayload(qlInput, process.env).data[0].event_id;
+              if (await claimWebhookMessageId(`capi:${qlEvId}`)) {
+                const qlRes = await sendLifecycleCapiEvent(qlInput);
+                console.log("[MiloWebhook] capi_qualified_lead_result", qlRes);
+              }
+            }
+            console.log("[MiloWebhook] wa_reply_result", {
+              targetPhoneId: item.targetPhoneId,
+              toSuffix: item.from.slice(-4),
+              ok: lastSendRes.ok,
+              status: lastSendRes.status,
+              bubbles: bubbles.length,
+              burstCount,
+              nonce: claim.expectedNonce,
+              storageMode: claim.storageMode,
+              model: hermes.model,
+              usedFallback: hermes.usedFallback,
+            });
+          });
+        });
+      }
+    }
+
     if (queuedJobs.length > 0) {
       after(async () => {
         const results = await Promise.allSettled(queuedJobs.map((job) => job()));
@@ -786,7 +857,17 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    return NextResponse.json({ status: "ok", object: objType, queued: queuedJobs.length }, { status: 200 });
+    if (queuedJobs.length === 0 && supersededCount > 0) {
+      return NextResponse.json(
+        { status: "superseded", object: objType, queued: 0, superseded: supersededCount },
+        { status: 200 }
+      );
+    }
+
+    return NextResponse.json(
+      { status: "ok", object: objType, queued: queuedJobs.length, superseded: supersededCount },
+      { status: 200 }
+    );
   } catch (err) {
     console.error("[MiloWebhook] route_exception", err instanceof Error ? err.message : String(err));
     return NextResponse.json({ status: "ignored" }, { status: 200 });

@@ -81,6 +81,8 @@ export interface HermesReplyOptions {
   adAttribution?: AdAttribution | null;
   timeoutMs?: number;
   persist?: boolean;
+  skipPersistUserMessage?: boolean;
+  burstMessageIds?: number[];
   isImageAttachment?: boolean;
   imageCaption?: string | null;
   imageFilename?: string | null;
@@ -876,9 +878,17 @@ export async function generateHermesReply(
     getRecentMessages(sessionId, 30),
   ]);
 
+  const burstIdSet =
+    Array.isArray(options.burstMessageIds) && options.burstMessageIds.length > 0
+      ? new Set(options.burstMessageIds)
+      : null;
+  const filteredDbHistory = burstIdSet
+    ? dbHistory.filter((m) => !burstIdSet.has(m.id))
+    : dbHistory;
+
   const effectiveHistory: ChatTurn[] =
-    dbHistory.length > 0
-      ? dbHistory.map((m) => ({ role: m.role, content: m.content }))
+    filteredDbHistory.length > 0
+      ? filteredDbHistory.map((m) => ({ role: m.role, content: m.content }))
       : (clientHistory || []).slice(-30);
 
   // Hidratar estado base del cliente + señales determinísticas del turno actual
@@ -1030,8 +1040,8 @@ export async function generateHermesReply(
     toolsUsed: [],
   };
 
-  // Persistir turno del usuario
-  if (shouldPersist) {
+  // Persistir turno del usuario (omitido si el webhook ya persistió cada mensaje de la ráfaga en Postgres)
+  if (shouldPersist && !options.skipPersistUserMessage) {
     await insertMessage({
       sessionId,
       channel,
@@ -1265,7 +1275,13 @@ export async function generateHermesReply(
     finalReply.length > 560 ||
     hasRoboticOrLeakedTone(finalReply) ||
     (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
-    (humanizerTurn.state.tipo_motor_combustible === "gasolina" && /\b15w[\s-]?40\b/i.test(finalReply));
+    ["sin_stock_viscosidad", "cotizacion_mixed_order", "cotizacion_atf_cvt", "cotizacion_moto_4t"].includes(
+      humanizerTurn.intentTag
+    ) ||
+    ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||
+      humanizerTurn.state.tipo_motor_combustible === "hibrido" ||
+      humanizerTurn.state.tipo_motor_combustible === "moto_4t") &&
+      /\b15w[\s-]?40\b/i.test(finalReply));
 
   let replyBubbles: string[];
   if (llmViolatesHumanizer) {

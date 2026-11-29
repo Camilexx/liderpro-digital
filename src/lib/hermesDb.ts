@@ -161,6 +161,10 @@ export interface CustomerRecord {
   salesCloseStatus?: SalesCloseStatus;
   closedPaidUsd?: number;
   closedPaidAt?: string | null;
+  lastInboundNonce?: number;
+  lastInboundAt?: string | null;
+  lastClaimedNonce?: number;
+  lastRepliedMessageId?: number;
   updatedAt: string;
 }
 
@@ -474,6 +478,10 @@ async function getPool(): Promise<Pool | null> {
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS sales_close_status TEXT NOT NULL DEFAULT 'OPEN';
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS closed_paid_usd NUMERIC(10, 2) NOT NULL DEFAULT 0;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS closed_paid_at TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_inbound_nonce BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_inbound_at TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_claimed_nonce BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_replied_message_id BIGINT NOT NULL DEFAULT 0;
 
         CREATE INDEX IF NOT EXISTS idx_hermes_customers_needs_human
           ON customers (needs_human, escalated_at DESC) WHERE needs_human = TRUE;
@@ -627,6 +635,19 @@ function mapPgCustomerRow(row: Record<string, unknown>): CustomerRecord {
     salesCloseStatus,
     closedPaidUsd: row.closed_paid_usd !== null && row.closed_paid_usd !== undefined ? Number(row.closed_paid_usd) : 0,
     closedPaidAt: row.closed_paid_at ? new Date(String(row.closed_paid_at)).toISOString() : null,
+    lastInboundNonce:
+      row.last_inbound_nonce !== null && row.last_inbound_nonce !== undefined
+        ? Number(row.last_inbound_nonce)
+        : 0,
+    lastInboundAt: row.last_inbound_at ? new Date(String(row.last_inbound_at)).toISOString() : null,
+    lastClaimedNonce:
+      row.last_claimed_nonce !== null && row.last_claimed_nonce !== undefined
+        ? Number(row.last_claimed_nonce)
+        : 0,
+    lastRepliedMessageId:
+      row.last_replied_message_id !== null && row.last_replied_message_id !== undefined
+        ? Number(row.last_replied_message_id)
+        : 0,
     updatedAt: row.updated_at ? new Date(String(row.updated_at)).toISOString() : new Date().toISOString(),
   };
 }
@@ -750,7 +771,8 @@ export async function getCustomer(phoneOrSession: string): Promise<CustomerRecor
         `SELECT phone_or_session, name, active_vehicle, city, customer_type, last_quote, commercial_state,
                 ad_id, ad_tag, ctwa_clid, ad_headline, funnel_stage, last_followup_at, followup_count,
                 needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at,
-                sales_close_status, closed_paid_usd, closed_paid_at, updated_at
+                sales_close_status, closed_paid_usd, closed_paid_at,
+                last_inbound_nonce, last_inbound_at, last_claimed_nonce, last_replied_message_id, updated_at
          FROM customers WHERE phone_or_session = $1 LIMIT 1`,
         [key]
       );
@@ -847,6 +869,10 @@ export async function upsertCustomer(input: UpsertCustomerInput): Promise<Custom
     funnelStage: input.funnelStage || prev?.funnelStage || "chat_iniciado",
     lastFollowupAt: prev?.lastFollowupAt ?? null,
     followupCount: prev?.followupCount ?? 0,
+    lastInboundNonce: prev?.lastInboundNonce ?? 0,
+    lastInboundAt: prev?.lastInboundAt ?? null,
+    lastClaimedNonce: prev?.lastClaimedNonce ?? 0,
+    lastRepliedMessageId: prev?.lastRepliedMessageId ?? 0,
     updatedAt: nowIso,
   };
   store.customers[key] = record;
@@ -2302,4 +2328,366 @@ export async function listPending24hFollowups(
     console.warn("[HermesDB] listPending24hFollowups fallback:", err instanceof Error ? err.message : String(err));
   }
   return [];
+}
+
+/**
+ * Ventana atómica de agrupación de ráfagas de WhatsApp en Postgres (2.0s–2.2s).
+ * Elimina cualquier dependencia de RAM local entre invocaciones Serverless paralelas.
+ */
+export const PG_DEBOUNCE_WINDOW_MS = 2100;
+
+export interface RegisterInboundBurstInput {
+  sessionId: string;
+  channel: ChannelType;
+  content: string;
+  adId?: string | null;
+  adTag?: string | null;
+  ctwaClid?: string | null;
+}
+
+export interface RegisterInboundBurstResult {
+  messageId: number;
+  nonce: number;
+  lastInboundAt: string;
+  storageMode: "postgres" | "local_fallback";
+}
+
+export interface ClaimInboundBurstResult {
+  won: boolean;
+  status: "winner" | "superseded";
+  expectedNonce: number;
+  currentNonce: number;
+  consolidatedText: string | null;
+  burstMessageIds: number[];
+  messageCount: number;
+  storageMode: "postgres" | "local_fallback";
+}
+
+/**
+ * Fase 1 del Debouncer Atómico en Postgres:
+ * Persiste de inmediato el mensaje entrante en `messages` e incrementa atómicamente
+ * `customers.last_inbound_nonce` + `customers.last_inbound_at` dentro de una transacción.
+ */
+export async function registerInboundBurstMessage(
+  input: RegisterInboundBurstInput
+): Promise<RegisterInboundBurstResult> {
+  const key = input.sessionId.trim();
+  const cleanContent = input.content.trim();
+  const nowIso = new Date().toISOString();
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const msgRes = await client.query<{ id: string | number }>(
+          `INSERT INTO messages (
+             session_id, channel, role, content, skus_used, intent_tag, ad_id, ad_tag, ctwa_clid, created_at
+           )
+           VALUES ($1, $2, 'user', $3, '[]'::jsonb, 'inbound_burst', $4, $5, $6, NOW())
+           RETURNING id`,
+          [
+            key,
+            input.channel,
+            cleanContent,
+            input.adId ?? null,
+            input.adTag ?? null,
+            input.ctwaClid ?? null,
+          ]
+        );
+        const messageId = Number(msgRes.rows[0]?.id || 0);
+
+        const custRes = await client.query<{
+          last_inbound_nonce: string | number;
+          last_inbound_at: string | Date;
+        }>(
+          `INSERT INTO customers (
+             phone_or_session, last_inbound_nonce, last_inbound_at, ad_id, ad_tag, ctwa_clid, updated_at
+           )
+           VALUES ($1, 1, NOW(), $2, $3, $4, NOW())
+           ON CONFLICT (phone_or_session) DO UPDATE SET
+             last_inbound_nonce = COALESCE(customers.last_inbound_nonce, 0) + 1,
+             last_inbound_at = NOW(),
+             ad_id = COALESCE(EXCLUDED.ad_id, customers.ad_id),
+             ad_tag = COALESCE(EXCLUDED.ad_tag, customers.ad_tag),
+             ctwa_clid = COALESCE(EXCLUDED.ctwa_clid, customers.ctwa_clid),
+             updated_at = NOW()
+           RETURNING last_inbound_nonce, last_inbound_at`,
+          [key, input.adId ?? null, input.adTag ?? null, input.ctwaClid ?? null]
+        );
+        await client.query("COMMIT");
+
+        const nonce = Number(custRes.rows[0]?.last_inbound_nonce || 1);
+        const lastInboundAt = custRes.rows[0]?.last_inbound_at
+          ? new Date(String(custRes.rows[0].last_inbound_at)).toISOString()
+          : nowIso;
+        return { messageId, nonce, lastInboundAt, storageMode: "postgres" };
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[HermesDB] registerInboundBurstMessage fallback:",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  const store = loadFallbackStore();
+  const messageId = store.nextMessageId++;
+  store.messages.push({
+    id: messageId,
+    sessionId: key,
+    channel: input.channel,
+    role: "user",
+    content: cleanContent,
+    skusUsed: [],
+    quotedTotalUsd: null,
+    latencyMs: null,
+    intentTag: "inbound_burst",
+    adId: input.adId ?? null,
+    adTag: input.adTag ?? null,
+    ctwaClid: input.ctwaClid ?? null,
+    qaFlag: null,
+    qaNote: null,
+    createdAt: nowIso,
+  });
+  if (store.messages.length > 4000) {
+    store.messages = store.messages.slice(-4000);
+  }
+
+  const prev = store.customers[key];
+  const nextNonce = (prev?.lastInboundNonce ?? 0) + 1;
+  store.customers[key] = {
+    phoneOrSession: key,
+    name: prev?.name ?? null,
+    activeVehicle: prev?.activeVehicle ?? null,
+    city: prev?.city ?? null,
+    customerType: prev?.customerType ?? "particular",
+    lastQuote: prev?.lastQuote ?? null,
+    commercialState: prev?.commercialState ?? null,
+    adId: input.adId ?? prev?.adId ?? null,
+    adTag: input.adTag ?? prev?.adTag ?? null,
+    ctwaClid: input.ctwaClid ?? prev?.ctwaClid ?? null,
+    adHeadline: prev?.adHeadline ?? null,
+    funnelStage: prev?.funnelStage ?? "chat_iniciado",
+    lastFollowupAt: prev?.lastFollowupAt ?? null,
+    followupCount: prev?.followupCount ?? 0,
+    needsHuman: prev?.needsHuman ?? false,
+    escalationReason: prev?.escalationReason ?? null,
+    escalationSummary: prev?.escalationSummary ?? null,
+    escalationUrgency: prev?.escalationUrgency ?? null,
+    escalatedAt: prev?.escalatedAt ?? null,
+    salesCloseStatus: prev?.salesCloseStatus ?? "OPEN",
+    closedPaidUsd: prev?.closedPaidUsd ?? 0,
+    closedPaidAt: prev?.closedPaidAt ?? null,
+    lastInboundNonce: nextNonce,
+    lastInboundAt: nowIso,
+    lastClaimedNonce: prev?.lastClaimedNonce ?? 0,
+    lastRepliedMessageId: prev?.lastRepliedMessageId ?? 0,
+    updatedAt: nowIso,
+  };
+  persistFallbackStore(store);
+
+  return { messageId, nonce: nextNonce, lastInboundAt: nowIso, storageMode: "local_fallback" };
+}
+
+/**
+ * Fase 2 del Debouncer Atómico en Postgres:
+ * Tras la espera corta (`2.0s–2.2s`), bloquea la fila del cliente con `FOR UPDATE` y verifica
+ * si `last_inbound_nonce` sigue siendo `expectedNonce` y no ha sido reclamado aún.
+ *  - Si otro request más reciente incrementó el nonce -> devuelve `status: "superseded"` (won=false).
+ *  - Si sigue siendo el ganador -> consolida todos los mensajes entrantes no respondidos de la ráfaga
+ *    y marca `last_claimed_nonce` + `last_replied_message_id` atómicamente.
+ */
+export async function claimInboundBurstIfWinner(
+  sessionId: string,
+  expectedNonce: number
+): Promise<ClaimInboundBurstResult> {
+  const key = sessionId.trim();
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const custRes = await client.query<{
+          last_inbound_nonce: string | number;
+          last_claimed_nonce: string | number;
+          last_replied_message_id: string | number;
+        }>(
+          `SELECT last_inbound_nonce, last_claimed_nonce, last_replied_message_id
+           FROM customers
+           WHERE phone_or_session = $1
+           FOR UPDATE`,
+          [key]
+        );
+
+        const row = custRes.rows[0];
+        const currentNonce = Number(row?.last_inbound_nonce || 0);
+        const claimedNonce = Number(row?.last_claimed_nonce || 0);
+        const lastRepliedId = Number(row?.last_replied_message_id || 0);
+
+        if (!row || currentNonce !== expectedNonce || claimedNonce >= expectedNonce) {
+          await client.query("COMMIT");
+          return {
+            won: false,
+            status: "superseded",
+            expectedNonce,
+            currentNonce,
+            consolidatedText: null,
+            burstMessageIds: [],
+            messageCount: 0,
+            storageMode: "postgres",
+          };
+        }
+
+        const msgRes = await client.query<{ id: string | number; content: string }>(
+          `SELECT id, content
+           FROM messages
+           WHERE session_id = $1
+             AND role = 'user'
+             AND id > GREATEST(
+               $2::bigint,
+               COALESCE(
+                 (SELECT MAX(id) FROM messages WHERE session_id = $1 AND role = 'assistant'),
+                 0
+               )
+             )
+             AND created_at >= NOW() - INTERVAL '3 minutes'
+           ORDER BY id ASC`,
+          [key, lastRepliedId]
+        );
+
+        let burstRows = msgRes.rows;
+        if (burstRows.length === 0) {
+          const fallbackLatest = await client.query<{ id: string | number; content: string }>(
+            `SELECT id, content
+             FROM messages
+             WHERE session_id = $1 AND role = 'user'
+             ORDER BY id DESC
+             LIMIT 1`,
+            [key]
+          );
+          burstRows = fallbackLatest.rows;
+        }
+
+        const burstMessageIds = burstRows.map((r) => Number(r.id));
+        const maxMsgId =
+          burstMessageIds.length > 0 ? Math.max(lastRepliedId, ...burstMessageIds) : lastRepliedId;
+        const consolidatedText = burstRows
+          .map((r) => String(r.content || "").trim())
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+
+        await client.query(
+          `UPDATE customers
+           SET last_claimed_nonce = $2,
+               last_replied_message_id = GREATEST(COALESCE(last_replied_message_id, 0), $3),
+               updated_at = NOW()
+           WHERE phone_or_session = $1`,
+          [key, expectedNonce, maxMsgId]
+        );
+        await client.query("COMMIT");
+
+        return {
+          won: Boolean(consolidatedText),
+          status: consolidatedText ? "winner" : "superseded",
+          expectedNonce,
+          currentNonce,
+          consolidatedText: consolidatedText || null,
+          burstMessageIds,
+          messageCount: burstMessageIds.length,
+          storageMode: "postgres",
+        };
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[HermesDB] claimInboundBurstIfWinner fallback:",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  const store = loadFallbackStore();
+  const cust = store.customers[key];
+  const currentNonce = cust?.lastInboundNonce ?? 0;
+  const claimedNonce = cust?.lastClaimedNonce ?? 0;
+  const lastRepliedId = cust?.lastRepliedMessageId ?? 0;
+
+  if (!cust || currentNonce !== expectedNonce || claimedNonce >= expectedNonce) {
+    return {
+      won: false,
+      status: "superseded",
+      expectedNonce,
+      currentNonce,
+      consolidatedText: null,
+      burstMessageIds: [],
+      messageCount: 0,
+      storageMode: "local_fallback",
+    };
+  }
+
+  const maxAssistantId = store.messages
+    .filter((m) => m.sessionId === key && m.role === "assistant")
+    .reduce((acc, m) => Math.max(acc, m.id), 0);
+  const cutoffId = Math.max(lastRepliedId, maxAssistantId);
+  const cutoffTs = Date.now() - 3 * 60 * 1000;
+
+  let burstMsgs = store.messages.filter(
+    (m) =>
+      m.sessionId === key &&
+      m.role === "user" &&
+      m.id > cutoffId &&
+      new Date(m.createdAt).getTime() >= cutoffTs
+  );
+  if (burstMsgs.length === 0) {
+    const latest = store.messages.filter((m) => m.sessionId === key && m.role === "user").slice(-1);
+    burstMsgs = latest;
+  }
+
+  const burstMessageIds = burstMsgs.map((m) => m.id);
+  const maxMsgId =
+    burstMessageIds.length > 0 ? Math.max(lastRepliedId, ...burstMessageIds) : lastRepliedId;
+  const consolidatedText = burstMsgs
+    .map((m) => m.content.trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+
+  cust.lastClaimedNonce = expectedNonce;
+  cust.lastRepliedMessageId = Math.max(cust.lastRepliedMessageId ?? 0, maxMsgId);
+  cust.updatedAt = new Date().toISOString();
+  persistFallbackStore(store);
+
+  return {
+    won: Boolean(consolidatedText),
+    status: consolidatedText ? "winner" : "superseded",
+    expectedNonce,
+    currentNonce,
+    consolidatedText: consolidatedText || null,
+    burstMessageIds,
+    messageCount: burstMessageIds.length,
+    storageMode: "local_fallback",
+  };
+}
+
+/**
+ * Resuelve la ventana de debounce en ms (`2000–2200ms` en producción por defecto: `2100ms`).
+ */
+export function resolvePgDebounceWindowMs(): number {
+  const raw = Number(process.env.MILO_PG_DEBOUNCE_MS || PG_DEBOUNCE_WINDOW_MS);
+  if (!Number.isFinite(raw) || raw < 0) return PG_DEBOUNCE_WINDOW_MS;
+  return Math.min(2200, Math.max(2000, Math.round(raw)));
 }

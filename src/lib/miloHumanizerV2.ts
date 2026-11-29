@@ -24,7 +24,9 @@ export const NATIONAL_HIDDEN_SHIPPING_USD = 5.0;
 export const DEFAULT_DEBOUNCE_SILENCE_MS = 2500;
 export const DEFAULT_DEBOUNCE_MAX_WINDOW_MS = 4500;
 
-export type MotorFuelType = "gasolina" | "diesel" | "flota";
+export type MotorFuelType = "gasolina" | "diesel" | "flota" | "hibrido" | "moto_4t";
+export type ProductDomain = "motor" | "moto_4t" | "atf_cvt";
+export type AtfSpecType = "dexron_iii" | "dexron_vi" | "ulv" | "cvt";
 export type SalesCloseStatus = "OPEN" | "ESCALATED_UNCONFIRMED" | "CLOSED_PAID";
 
 export interface CatalogPricingRow {
@@ -36,9 +38,20 @@ export interface CatalogPricingRow {
   quoted_pvp_iva: number;
 }
 
+export interface OrderLineSpec {
+  unit: "caneca" | "galon" | "litro";
+  qty: number;
+  viscosity: string | null;
+  sku: string;
+  name: string;
+  unitPriceUsd: number;
+}
+
 export interface MiloHumanizerState {
   ciudad_entrega: string | null;
   tipo_motor_combustible: MotorFuelType | null;
+  product_domain: ProductDomain | null;
+  atf_spec: AtfSpecType | null;
   vehiculo_modelo: string | null;
   vehiculo_anio: number | null;
   sku_o_kit: string | null;
@@ -55,6 +68,7 @@ export interface MiloHumanizerState {
   battery_brand: "ecuador" | "bosch" | null;
   qty_15w40: number;
   qty_10w40: number;
+  order_lines: OrderLineSpec[];
   flota_vehiculos: string[];
   quoted_total_usd: number | null;
   quoted_skus: string[];
@@ -121,6 +135,30 @@ const ECUADOR_CITIES: Array<[string, string]> = [
   ["riobamba", "Riobamba"],
   ["quevedo", "Quevedo"],
   ["el carmen", "El Carmen"],
+  ["latacunga", "Latacunga"],
+  ["milagro", "Milagro"],
+  ["babahoyo", "Babahoyo"],
+  ["tulcán", "Tulcán"],
+  ["tulcan", "Tulcán"],
+  ["santa elena", "Santa Elena"],
+  ["salinas", "Salinas"],
+  ["durán", "Durán"],
+  ["duran", "Durán"],
+  ["chone", "Chone"],
+  ["bahía de caráquez", "Bahía de Caráquez"],
+  ["bahia de caraquez", "Bahía de Caráquez"],
+  ["atacames", "Atacames"],
+  ["otavalo", "Otavalo"],
+  ["azogues", "Azogues"],
+  ["tena", "Tena"],
+  ["puyo", "Puyo"],
+  ["lago agrio", "Lago Agrio"],
+  ["macas", "Macas"],
+  ["zamora", "Zamora"],
+  ["guaranda", "Guaranda"],
+  ["daule", "Daule"],
+  ["samborondón", "Samborondón"],
+  ["samborondon", "Samborondón"],
 ];
 
 const VEHICLE_PATTERNS: Array<{
@@ -131,13 +169,30 @@ const VEHICLE_PATTERNS: Array<{
 }> = [
   { rx: /\b(?:d[\s-]?max|dimax)\b/i, label: "Chevrolet D-Max", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bhilux\b/i, label: "Toyota Hilux", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bfortuner\b/i, label: "Toyota Fortuner", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bcorolla\s*cross\b/i, label: "Toyota Corolla Cross", defaultFuel: "hibrido", defaultLiters: 5 },
+  { rx: /\bprius\b/i, label: "Toyota Prius", defaultFuel: "hibrido", defaultLiters: 5 },
+  { rx: /\brav\s*4\b/i, label: "Toyota RAV4", defaultFuel: null, defaultLiters: 5 },
+  { rx: /\bcorolla\b/i, label: "Toyota Corolla", defaultFuel: "gasolina", defaultLiters: 5 },
+  { rx: /\byaris\b/i, label: "Toyota Yaris", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\branger\b/i, label: "Ford Ranger", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bbt[\s-]?50\b/i, label: "Mazda BT-50", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bcx[\s-]?5\b/i, label: "Mazda CX-5", defaultFuel: "gasolina", defaultLiters: 5 },
   { rx: /\bwim?gle\s*7\b/i, label: "Great Wall Wingle 7", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\brich\s*6\b/i, label: "Dongfeng Rich 6", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bhino\s*fg\b|\bhino\s*j08c\b|\bbus\b/i, label: "Hino FG (J08C)", defaultFuel: "diesel", defaultLiters: 20 },
   { rx: /\bi[sz]u[sz]u\b/i, label: "Isuzu", defaultFuel: "diesel", defaultLiters: 7 },
+  { rx: /\bfrontier\b|\bnp\s*300\b/i, label: "Nissan Frontier", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bl\s*200\b/i, label: "Mitsubishi L200", defaultFuel: "diesel", defaultLiters: 7 },
+  { rx: /\bsportage\b/i, label: "Kia Sportage", defaultFuel: "gasolina", defaultLiters: 5 },
+  { rx: /\bkia\s*rio\b|\bsoluto\b|\bseltos\b/i, label: "Kia", defaultFuel: "gasolina", defaultLiters: 4 },
+  { rx: /\btucson\b/i, label: "Hyundai Tucson", defaultFuel: "gasolina", defaultLiters: 5 },
+  { rx: /\baccent\b|\bcreta\b/i, label: "Hyundai", defaultFuel: "gasolina", defaultLiters: 4 },
+  { rx: /\bgrand\s*vitara\b|\bvitara\b|\bswift\b|\bbaleno\b/i, label: "Suzuki", defaultFuel: "gasolina", defaultLiters: 4 },
+  { rx: /\bcr[\s-]?v\b|\bcivic\b|\bhr[\s-]?v\b/i, label: "Honda", defaultFuel: "gasolina", defaultLiters: 5 },
+  { rx: /\btiggo\b/i, label: "Chery Tiggo", defaultFuel: "gasolina", defaultLiters: 5 },
   { rx: /\bsail\b/i, label: "Chevrolet Sail", defaultFuel: "gasolina", defaultLiters: 4 },
+  { rx: /\baveo\b|\bspark\b|\bonix\b|\btracker\b|\bgroove\b/i, label: "Chevrolet", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\bgol\b/i, label: "Volkswagen Gol", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\bchevrolet\b/i, label: "Chevrolet", defaultFuel: null, defaultLiters: 4 },
 ];
@@ -173,6 +228,8 @@ export function createEmptyHumanizerState(
   return {
     ciudad_entrega: initial?.ciudad_entrega ?? null,
     tipo_motor_combustible: initial?.tipo_motor_combustible ?? null,
+    product_domain: initial?.product_domain ?? null,
+    atf_spec: initial?.atf_spec ?? null,
     vehiculo_modelo: initial?.vehiculo_modelo ?? null,
     vehiculo_anio: initial?.vehiculo_anio ?? null,
     sku_o_kit: initial?.sku_o_kit ?? null,
@@ -189,6 +246,7 @@ export function createEmptyHumanizerState(
     battery_brand: initial?.battery_brand ?? null,
     qty_15w40: Number(initial?.qty_15w40 || 0),
     qty_10w40: Number(initial?.qty_10w40 || 0),
+    order_lines: Array.isArray(initial?.order_lines) ? [...initial.order_lines] : [],
     flota_vehiculos: Array.isArray(initial?.flota_vehiculos) ? [...initial.flota_vehiculos] : [],
     quoted_total_usd: typeof initial?.quoted_total_usd === "number" ? initial.quoted_total_usd : null,
     quoted_skus: Array.isArray(initial?.quoted_skus) ? [...initial.quoted_skus] : [],
@@ -240,12 +298,23 @@ export function classifyInboundImageIntent(params: {
 
 export function normalizeViscosity(text: string): string | null {
   const t = text.toLowerCase();
+  if (/\b0\s*[w.-]?\s*16\b/.test(t)) return "0W-16";
+  if (/\b0\s*[w.-]?\s*20\b/.test(t)) return "0W-20";
+  if (/\b0\s*[w.-]?\s*30\b/.test(t)) return "0W-30";
+  if (/\b0\s*[w.-]?\s*40\b/.test(t)) return "0W-40";
   if (/\b5\s*[w.-]?\s*40\b/.test(t)) return "5W-40";
   if (/\b5\s*[w.-]?\s*30\b/.test(t)) return "5W-30";
   if (/\b1[56]\s*[w.-]?\s*40\b/.test(t)) return "15W-40";
+  if (/\b15\s*[w.-]?\s*50\b/.test(t)) return "15W-50";
+  if (/\b10\s*[w.-]?\s*50\b/.test(t)) return "10W-50";
   if (/\b10\s*[w.-]?\s*40\b/.test(t)) return "10W-40";
   if (/\b10\s*[w.-]?\s*30\b/.test(t)) return "10W-30";
   if (/\b20\s*[w.-]?\s*50\b/.test(t)) return "20W-50";
+  if (/\b85\s*[w.-]?\s*140\b/.test(t)) return "85W-140";
+  if (/\b80\s*[w.-]?\s*90\b/.test(t)) return "80W-90";
+  if (/\b75\s*[w.-]?\s*90\b/.test(t)) return "75W-90";
+  const generic = t.match(/\b(0|5|10|15|20|75|80|85)\s*w\s*-?\s*(16|20|30|40|50|90|140)\b/i);
+  if (generic) return `${generic[1]}W-${generic[2]}`;
   return null;
 }
 
@@ -322,20 +391,269 @@ function priceWithPolicy(
   isNational: boolean,
   isPedernales: boolean
 ): { finalUsd: number; freeShipping: boolean } {
-  const base = Number(baseUsd.toFixed(2));
+  const baseCents = Math.round(baseUsd * 100);
+  const base = Number((baseCents / 100).toFixed(2));
   if (isPedernales) {
     return { finalUsd: base, freeShipping: base >= FREE_SHIPPING_THRESHOLD_USD };
   }
   if (isNational && base >= FREE_SHIPPING_THRESHOLD_USD) {
     return {
-      finalUsd: Number((base + NATIONAL_HIDDEN_SHIPPING_USD).toFixed(2)),
+      finalUsd: Number(((baseCents + Math.round(NATIONAL_HIDDEN_SHIPPING_USD * 100)) / 100).toFixed(2)),
       freeShipping: true,
     };
   }
   return { finalUsd: base, freeShipping: base >= FREE_SHIPPING_THRESHOLD_USD };
 }
 
-function extractEntitiesIntoState(text: string, state: MiloHumanizerState): void {
+function skuMatchesViscosity(row: CatalogPricingRow, viscosity: string): boolean {
+  const norm = viscosity.toUpperCase().replace(/\s+/g, "");
+  const rx = new RegExp(`(?:^|[^0-9])${norm.replace("-", "[- ]?")}(?:[^0-9]|$)`, "i");
+  return rx.test(`${row.name} ${row.sku}`);
+}
+
+function isCatalogCombo(row: CatalogPricingRow): boolean {
+  return (row.category || "").toLowerCase() === "combos" || row.sku.toUpperCase().startsWith("COMBO-");
+}
+
+function isCatalogCaneca(row: CatalogPricingRow): boolean {
+  const txt = `${row.name} ${row.presentation || ""}`.toLowerCase();
+  return /caneca|20\s*l|5\s*gl/.test(txt);
+}
+
+function isCatalogGalon(row: CatalogPricingRow): boolean {
+  const txt = `${row.name} ${row.presentation || ""}`.toLowerCase();
+  return /gal[oó]n|\b5\s*l\b|\b4\s*l\b/.test(txt) && !isCatalogCaneca(row);
+}
+
+function isCatalogLitro(row: CatalogPricingRow): boolean {
+  const txt = `${row.name} ${row.presentation || ""}`.toLowerCase();
+  return /\b1\s*(litro|lt)\b/.test(txt) && !isCatalogGalon(row) && !isCatalogCaneca(row) && !isCatalogCombo(row);
+}
+
+function isCatalogMoto4t(row: CatalogPricingRow): boolean {
+  const txt = `${row.name} ${row.sku}`.toLowerCase();
+  return /(4-?takt|motorbike|\b4t\b|moto\s*5000|moto\s*5100|jaso\s*ma)/i.test(txt) && !/filtro/i.test(txt);
+}
+
+function isCatalogDieselOnly(row: CatalogPricingRow): boolean {
+  const txt = `${row.name}`.toLowerCase();
+  return /(di[eé]sel\s+turbo|di[eé]sel\s+tdi|ts-4\s+shpd|ts-5\s+uhpd|delvac|\bci-4\b|\bck-4\b|15w-?40)/i.test(txt);
+}
+
+export function findCatalogSkusByViscosity(
+  catalog: CatalogPricingRow[],
+  viscosity: string,
+  opts?: {
+    brand?: string | null;
+    unit?: "combo" | "caneca" | "galon" | "litro" | "any";
+    fuel?: MotorFuelType | null;
+    moto4t?: boolean;
+  }
+): CatalogPricingRow[] {
+  const wantBrand = opts?.brand ? opts.brand.toUpperCase() : null;
+  const wantUnit = opts?.unit ?? "any";
+  const forbidDiesel = opts?.fuel === "gasolina" || opts?.fuel === "hibrido" || opts?.fuel === "moto_4t";
+
+  return catalog.filter((row) => {
+    if (!skuMatchesViscosity(row, viscosity)) return false;
+    if (opts?.moto4t) {
+      if (!isCatalogMoto4t(row)) return false;
+    } else if (isCatalogMoto4t(row)) {
+      return false;
+    }
+    if (forbidDiesel && isCatalogDieselOnly(row)) return false;
+    if (wantBrand && (row.brand || "").toUpperCase() !== wantBrand) return false;
+
+    if (wantUnit === "combo") return isCatalogCombo(row);
+    if (wantUnit === "caneca") return isCatalogCaneca(row);
+    if (wantUnit === "galon") return isCatalogGalon(row) && !isCatalogCombo(row);
+    if (wantUnit === "litro") return isCatalogLitro(row);
+    return true;
+  });
+}
+
+export function resolveCatalogUnitSku(
+  catalog: CatalogPricingRow[],
+  params: {
+    viscosity: string;
+    unit: "caneca" | "galon" | "litro";
+    brand?: string | null;
+    fuel?: MotorFuelType | null;
+    moto4t?: boolean;
+  }
+): CatalogPricingRow | null {
+  const preferredBrand = params.brand && params.brand !== "FANFARO" ? params.brand : "MANNOL";
+
+  // Canecas: prioriza Combo Caneca MANNOL si no se pidió otra marca explícita
+  if (params.unit === "caneca") {
+    const canecaMatches = findCatalogSkusByViscosity(catalog, params.viscosity, {
+      brand: preferredBrand,
+      unit: "caneca",
+      fuel: params.fuel,
+    });
+    const comboCaneca = canecaMatches.find((r) => isCatalogCombo(r));
+    if (comboCaneca) return comboCaneca;
+    if (canecaMatches.length > 0) return canecaMatches[0];
+    const anyBrandCaneca = findCatalogSkusByViscosity(catalog, params.viscosity, {
+      unit: "caneca",
+      fuel: params.fuel,
+    });
+    return anyBrandCaneca[0] ?? null;
+  }
+
+  // Galón o Litro: busca primero marca solicitada (o MANNOL) y luego cualquier marca compatible en los 426 SKUs
+  const exactBrand = findCatalogSkusByViscosity(catalog, params.viscosity, {
+    brand: preferredBrand,
+    unit: params.unit,
+    fuel: params.fuel,
+    moto4t: params.moto4t,
+  });
+  if (exactBrand.length > 0) {
+    // En 5W-30 MANNOL prioriza Energy Formula JP (012MN7914-1A / 4A) como línea estándar universal gasolina
+    const energyJp = exactBrand.find((r) => /energy\s+formula\s+jp/i.test(r.name));
+    if (energyJp) return energyJp;
+    const classic = exactBrand.find((r) => /classic|special\s+plus|safari|diesel\s+turbo|ts-4/i.test(r.name));
+    return classic ?? exactBrand[0];
+  }
+
+  // Si pidió marca explícita (ej. VALVOLINE) y no existe en ese formato, NO inventar otra marca
+  if (params.brand && params.brand !== "FANFARO" && params.brand !== "MANNOL") {
+    return null;
+  }
+
+  const anyBrand = findCatalogSkusByViscosity(catalog, params.viscosity, {
+    unit: params.unit,
+    fuel: params.fuel,
+    moto4t: params.moto4t,
+  });
+  return anyBrand[0] ?? null;
+}
+
+export function resolveCatalogAtfSku(
+  catalog: CatalogPricingRow[],
+  spec: AtfSpecType | null,
+  brand?: string | null
+): CatalogPricingRow | null {
+  const wantBrand = brand && brand !== "FANFARO" ? brand.toUpperCase() : null;
+  const atfRows = catalog.filter((r) => /\b(atf|cvt|dexron)\b/i.test(r.name));
+  const byBrand = wantBrand ? atfRows.filter((r) => (r.brand || "").toUpperCase() === wantBrand) : atfRows;
+  const pool = byBrand.length > 0 ? byBrand : atfRows;
+
+  if (spec === "cvt") return pool.find((r) => /\bcvt\b/i.test(r.name)) ?? null;
+  if (spec === "dexron_vi") return pool.find((r) => /dexron\s*vi\b/i.test(r.name)) ?? null;
+  if (spec === "ulv") return pool.find((r) => /\bulv\b/i.test(r.name)) ?? null;
+  if (spec === "dexron_iii") {
+    return (
+      pool.find((r) => /dexron\s*iii\b|atf\s*diii\b/i.test(r.name) && (!wantBrand ? (r.brand || "").toUpperCase() === "MANNOL" : true)) ??
+      pool.find((r) => /dexron\s*iii\b|atf\s*diii\b/i.test(r.name)) ??
+      null
+    );
+  }
+  return (
+    pool.find((r) => /dexron\s*iii\b/i.test(r.name) && (r.brand || "").toUpperCase() === "MANNOL") ??
+    pool[0] ??
+    null
+  );
+}
+
+export function resolveCatalogMoto4tSku(
+  catalog: CatalogPricingRow[],
+  viscosity: string | null,
+  brand?: string | null
+): CatalogPricingRow | null {
+  const motoRows = catalog.filter((r) => isCatalogMoto4t(r));
+  const wantBrand = brand && brand !== "FANFARO" ? brand.toUpperCase() : null;
+  const byBrand = wantBrand ? motoRows.filter((r) => (r.brand || "").toUpperCase() === wantBrand) : motoRows;
+  const pool = byBrand.length > 0 ? byBrand : motoRows;
+
+  if (viscosity) {
+    const exactVisc = pool.filter((r) => skuMatchesViscosity(r, viscosity));
+    if (exactVisc.length > 0) {
+      return exactVisc.find((r) => (r.brand || "").toUpperCase() === (wantBrand || "MANNOL")) ?? exactVisc[0];
+    }
+    const anyBrandVisc = motoRows.filter((r) => skuMatchesViscosity(r, viscosity));
+    if (anyBrandVisc.length > 0) return anyBrandVisc[0];
+  }
+  return (
+    pool.find((r) => (r.brand || "").toUpperCase() === (wantBrand || "MANNOL") && skuMatchesViscosity(r, "10W-40")) ??
+    pool[0] ??
+    null
+  );
+}
+
+function parseMixedOrderLines(
+  text: string,
+  catalog: CatalogPricingRow[],
+  state: MiloHumanizerState
+): OrderLineSpec[] {
+  const norm = text
+    .toLowerCase()
+    .replace(/15\s*w\s*40\s*1\s*de/g, "15w40 1 de");
+  const lines: OrderLineSpec[] = [];
+  const seenKey = new Set<string>();
+
+  const addLine = (
+    unit: "caneca" | "galon" | "litro",
+    qty: number,
+    viscRaw: string | null,
+    explicitBrand?: string | null
+  ) => {
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 200) return;
+    const visc = viscRaw ? normalizeViscosity(viscRaw) : null;
+    if (!visc) return;
+    const row = resolveCatalogUnitSku(catalog, {
+      viscosity: visc,
+      unit,
+      brand: explicitBrand ?? state.marca_solicitada,
+      fuel: state.tipo_motor_combustible,
+      moto4t: state.product_domain === "moto_4t",
+    });
+    if (!row) return;
+    const key = `${unit}:${row.sku}`;
+    if (seenKey.has(key)) return;
+    seenKey.add(key);
+    lines.push({
+      unit,
+      qty,
+      viscosity: visc,
+      sku: row.sku,
+      name: row.name,
+      unitPriceUsd: Number(row.quoted_pvp_iva.toFixed(2)),
+    });
+  };
+
+  // Patrón 1: N canecas [marca?] [de?] XXW-YY
+  const canecaRx =
+    /\b(\d{1,2})\s*(?:canecas?|baldes?)\s*(?:de\s*)?(?:(?:mannol|mobil|aroil)\s*)?(?:de\s*)?(\d{1,2}\s*w\s*-?\s*\d{2})\b/gi;
+  for (const m of norm.matchAll(canecaRx)) {
+    const segBrand = /\bmobil\b/i.test(m[0]) ? "MOBIL" : /\baroil\b/i.test(m[0]) ? "AROIL" : null;
+    addLine("caneca", Number(m[1]), m[2], segBrand);
+  }
+
+  // Patrón 2: N cuartos/litros [de?] [aceite?] [marca?] XXW-YY
+  const litroRx =
+    /\b(\d{1,2})\s*(?:cuartos?|qts?|litros?|lts?|botellas?)\s*(?:de\s*)?(?:aceite\s*)?(?:(mannol|mobil|valvoline|amalie|motul|aroil)\s*)?(?:de\s*)?(\d{1,2}\s*w\s*-?\s*\d{2})\b/gi;
+  for (const m of norm.matchAll(litroRx)) {
+    const segBrand = m[2] ? m[2].toUpperCase() : null;
+    addLine("litro", Number(m[1]), m[3], segBrand);
+  }
+
+  // Patrón 3: N galones [de?] [marca?] XXW-YY
+  const galonRx =
+    /\b(\d{1,2})\s*(?:galones?|gls?)\s*(?:de\s*)?(?:(mannol|mobil|valvoline|amalie|aroil)\s*)?(?:de\s*)?(\d{1,2}\s*w\s*-?\s*\d{2})\b/gi;
+  for (const m of norm.matchAll(galonRx)) {
+    const segBrand = m[2] ? m[2].toUpperCase() : null;
+    addLine("galon", Number(m[1]), m[3], segBrand);
+  }
+
+  return lines;
+}
+
+function extractEntitiesIntoState(
+  text: string,
+  state: MiloHumanizerState,
+  catalog: CatalogPricingRow[]
+): void {
   const low = text.toLowerCase();
 
   for (const [token, canonical] of ECUADOR_CITIES) {
@@ -349,6 +667,14 @@ function extractEntitiesIntoState(text: string, state: MiloHumanizerState): void
     state.marca_solicitada = "VALVOLINE";
   } else if (low.includes("fanfaro") || low.includes("fanaro")) {
     state.marca_solicitada = "FANFARO";
+  } else if (low.includes("motul")) {
+    state.marca_solicitada = "MOTUL";
+  } else if (low.includes("mobil")) {
+    state.marca_solicitada = "MOBIL";
+  } else if (low.includes("amalie")) {
+    state.marca_solicitada = "AMALIE";
+  } else if (low.includes("aroil")) {
+    state.marca_solicitada = "AROIL";
   } else if (low.includes("mannol") || low.includes("magnol") || low.includes("magno")) {
     state.marca_solicitada = "MANNOL";
   }
@@ -357,6 +683,31 @@ function extractEntitiesIntoState(text: string, state: MiloHumanizerState): void
     state.wants_battery = true;
     if (low.includes("ecuador")) state.battery_brand = "ecuador";
     else if (low.includes("bosch")) state.battery_brand = "bosch";
+  }
+
+  // Dominio ATF / CVT transmisión automática
+  if (/\b(atf|dexron|cvt|transmisi[oó]n\s+autom[aá]tica|caja\s+autom[aá]tica)\b/i.test(low)) {
+    state.product_domain = "atf_cvt";
+    if (/\bcvt\b/i.test(low)) state.atf_spec = "cvt";
+    else if (/dexron\s*(?:vi|6)\b/i.test(low)) state.atf_spec = "dexron_vi";
+    else if (/\bulv\b/i.test(low)) state.atf_spec = "ulv";
+    else if (/dexron\s*(?:iii|3|diii)\b/i.test(low)) state.atf_spec = "dexron_iii";
+  }
+
+  // Dominio Moto 4T (jamás mezclar con aceite de auto/diésel)
+  if (
+    /\b(moto|motocicleta|4\s*t|4\s*tiempos|4-?takt|jaso\s*ma|pulsar|cb\s*190|fz\s*\d*|gixxer|xr\s*150|xtz|shineray|daytona|bajaj)\b/i.test(
+      low
+    )
+  ) {
+    state.product_domain = "moto_4t";
+    state.tipo_motor_combustible = "moto_4t";
+    if (!state.vehiculo_modelo) {
+      const motoMatch = low.match(
+        /\b(pulsar\s*\w*|cb\s*190\w*|fz\s*\d*\w*|gixxer\s*\w*|xr\s*150\w*|xtz\s*\d*|shineray\s*\w*|daytona\s*\w*|bajaj\s*\w*|moto\s*4t|moto)\b/i
+      );
+      state.vehiculo_modelo = motoMatch ? motoMatch[0].replace(/\s+/g, " ").trim() : "tu moto 4T";
+    }
   }
 
   const isCourierFlota = /cooperativa\s+flota|flota\s+(?:imbabura|invabura|pelileo|esmeraldas|bol[ií]var)/i.test(low);
@@ -391,30 +742,50 @@ function extractEntitiesIntoState(text: string, state: MiloHumanizerState): void
     state.vehiculo_anio = Number(yrMatch[1]);
   }
 
-  if (/(di[eé]sel|disel)/i.test(low)) {
+  if (/(h[ií]brido|hybrid)/i.test(low)) {
+    state.tipo_motor_combustible = "hibrido";
+  } else if (/(di[eé]sel|disel)/i.test(low)) {
     state.tipo_motor_combustible = "diesel";
   } else if (/gasolina/i.test(low)) {
     state.tipo_motor_combustible = "gasolina";
   }
 
-  const litMatch = low.match(/\b(\d{1,2})\s*litros?\b/);
+  const litMatch = low.match(/\b(\d{1,2})\s*(?:litros?|lts?|cuartos?|qts?)\b/);
   if (litMatch) {
     state.litros_totales = Number(litMatch[1]);
   } else if (/(dos|2)\s*galones/i.test(low)) {
     state.litros_totales = 8;
   }
 
-  // Parser exacto de canecas mezcladas (incl. typo real "5 canecas 4 de 15w401 de 10w40")
-  const normBulk = low.replace(/15\s*w\s*40\s*1\s*de/g, "15w40 1 de");
-  const m15 = normBulk.match(/(\d+)\s*(?:de\s*)?1[56]\s*w\s*40/);
-  const m10 = normBulk.match(/(\d+)\s*(?:de\s*)?10\s*w\s*40/);
-  if (m15) {
-    state.qty_15w40 = Number(m15[1]);
-    state.wants_caneca = true;
+  // Parser general de líneas mixtas (canecas + cuartos/litros/galones sobre 426 SKUs)
+  const parsedLines = parseMixedOrderLines(text, catalog, state);
+  const hasMixedUnits =
+    parsedLines.length >= 2 ||
+    (parsedLines.length === 1 &&
+      parsedLines[0].unit === "litro" &&
+      /\bcuartos?\b/i.test(low) &&
+      !state.vehiculo_modelo);
+  if (hasMixedUnits) {
+    for (const line of parsedLines) {
+      const idx = state.order_lines.findIndex((l) => l.sku === line.sku && l.unit === line.unit);
+      if (idx >= 0) state.order_lines[idx] = line;
+      else state.order_lines.push(line);
+    }
   }
-  if (m10) {
-    state.qty_10w40 = Number(m10[1]);
-    state.wants_caneca = true;
+
+  // Parser de canecas mezcladas sin repetir palabra "caneca" (ej. "5 canecas 4 de 15w401 de 10w40")
+  const normBulk = low.replace(/15\s*w\s*40\s*1\s*de/g, "15w40 1 de");
+  if (state.order_lines.length === 0 && (state.wants_caneca || /\bcanecas?\b/i.test(normBulk))) {
+    const m15 = normBulk.match(/(\d+)\s*(?:de\s*)?1[56]\s*w\s*40/);
+    const m10 = normBulk.match(/(\d+)\s*(?:de\s*)?10\s*w\s*40/);
+    if (m15) {
+      state.qty_15w40 = Number(m15[1]);
+      state.wants_caneca = true;
+    }
+    if (m10) {
+      state.qty_10w40 = Number(m10[1]);
+      state.wants_caneca = true;
+    }
   }
 
   const visc = normalizeViscosity(normBulk);
@@ -457,7 +828,7 @@ export function runMiloHumanizerTurn(params: {
     state.ad_tag = tagMatch[1].toUpperCase();
   }
 
-  extractEntitiesIntoState(params.userText, state);
+  extractEntitiesIntoState(params.userText, state, params.catalog);
 
   const low = params.userText.toLowerCase().trim();
   const isPedernales = Boolean(state.ciudad_entrega && state.ciudad_entrega.toLowerCase() === "pedernales");
@@ -599,6 +970,121 @@ export function runMiloHumanizerTurn(params: {
         `$112.50 ($120 sin usada), con instalación gratis en Pedernales. ¿Cuál prefieres?`;
     }
   }
+  // 6B. Pedidos mixtos generales (canecas + cuartos/litros/galones resueltos dinámicamente sobre 426 SKUs)
+  else if (state.order_lines.length > 0) {
+    intentTag = "cotizacion_mixed_order";
+    const baseCents = state.order_lines.reduce(
+      (acc, l) => acc + Math.round(l.unitPriceUsd * 100) * l.qty,
+      0
+    );
+    const baseUsd = Number((baseCents / 100).toFixed(2));
+    const priced = priceWithPolicy(baseUsd, isNational, isPedernales);
+    skusUsed = state.order_lines.map((l) => l.sku);
+    state.quoted_total_usd = priced.finalUsd;
+    state.sku_o_kit = skusUsed.join("+");
+    state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "bajo_umbral_35";
+
+    const parts = state.order_lines.map((l) => {
+      const unitLbl = l.unit === "caneca" ? "can." : l.unit === "galon" ? "gal." : "qt/L";
+      return `${l.qty}×${l.viscosity || l.sku} (${unitLbl})`;
+    });
+    const desc = parts.join(" + ");
+    const hasBulkCaneca = state.order_lines.some((l) => l.unit === "caneca");
+
+    if (state.ciudad_entrega) {
+      if (hasBulkCaneca) {
+        state.escalated = true;
+        state.sales_close_status = "ESCALATED_UNCONFIRMED";
+        escalationPacket = {
+          sessionId: params.sessionId,
+          motivo: "Pedido mixto mayorista listo para despacho",
+          ciudad: state.ciudad_entrega,
+          vehiculoOFlota: state.vehiculo_modelo || "Taller / Flota",
+          kitResumen: `${desc} — $${priced.finalUsd.toFixed(2)} c/IVA`,
+          skus: skusUsed,
+          totalCotizadoUsd: priced.finalUsd,
+          ctwaClidPresent: Boolean(state.ctwa_clid),
+          adId: state.ad_id,
+          adTag: state.ad_tag,
+          salesCloseStatus: "ESCALATED_UNCONFIRMED",
+        };
+      }
+      const shipTxt = priced.freeShipping
+        ? `con envío gratis a ${state.ciudad_entrega} (<48h)`
+        : `para ${state.ciudad_entrega} (desde $35 envío gratis)`;
+      rawBubble =
+        `Listo: ${desc} salen $${priced.finalUsd.toFixed(2)} c/IVA ${shipTxt} y factura SRI. ` +
+        `¿Me pasas nombre o RUC y dirección para coordinarlo?`;
+    } else {
+      const shipTxt = priced.freeShipping
+        ? shipNote
+        : "en bodega (desde $35 llevas envío gratis a todo Ecuador)";
+      rawBubble =
+        `Tu pedido de ${desc} sale $${priced.finalUsd.toFixed(2)} c/IVA ${shipTxt}. ` +
+        `¿A qué ciudad te lo enviamos?`;
+    }
+  }
+  // 6C. Transmisión automática ATF / CVT (resuelto sobre 426 SKUs)
+  else if (state.product_domain === "atf_cvt") {
+    intentTag = "cotizacion_atf_cvt";
+    const row = resolveCatalogAtfSku(params.catalog, state.atf_spec, state.marca_solicitada);
+    if (row) {
+      const qty = Math.max(1, state.litros_totales ?? 1);
+      const baseUsd = Number(((Math.round(row.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+      const priced = priceWithPolicy(baseUsd, isNational, isPedernales);
+      skusUsed = [row.sku];
+      state.quoted_total_usd = priced.finalUsd;
+      state.sku_o_kit = row.sku;
+      state.litros_totales = qty;
+      state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "bajo_umbral_35";
+      const cityTxt = state.ciudad_entrega
+        ? priced.freeShipping
+          ? `con envío gratis a ${state.ciudad_entrega} (<48h)`
+          : `para ${state.ciudad_entrega} (desde $35 el envío es gratis)`
+        : priced.freeShipping
+          ? shipNote
+          : "(desde $35 envío gratis nacional)";
+      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${row.quoted_pvp_iva.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
+      const askTxt = state.ciudad_entrega
+        ? "¿Te lo dejamos separado con tus datos?"
+        : "¿Cuántos litros necesitas y a qué ciudad?";
+      rawBubble = `En transmisión automática tenemos ${row.name}: ${qtyTxt} ${cityTxt}. ${askTxt}`;
+    } else {
+      rawBubble =
+        "Manejamos MANNOL ATF Dexron III ($11.90/L), Dexron VI ($16.50/L), ULV ($15.50/L) y CVT Nissan ($23.90/L). " +
+        "¿Cuál especificación pide tu caja y cuántos litros necesitas?";
+    }
+  }
+  // 6D. Motos 4T (aceites JASO MA/MA2 4-Takt exclusivamente — jamás aceite de auto/diésel)
+  else if (state.product_domain === "moto_4t") {
+    intentTag = "cotizacion_moto_4t";
+    const row = resolveCatalogMoto4tSku(params.catalog, state.viscosidad, state.marca_solicitada);
+    if (row) {
+      const qty = Math.max(1, state.litros_totales ?? 1);
+      const baseUsd = Number(((Math.round(row.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+      const priced = priceWithPolicy(baseUsd, isNational, isPedernales);
+      skusUsed = [row.sku];
+      state.quoted_total_usd = priced.finalUsd;
+      state.sku_o_kit = row.sku;
+      state.litros_totales = qty;
+      state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "bajo_umbral_35";
+      const cityTxt = state.ciudad_entrega
+        ? priced.freeShipping
+          ? `con envío gratis a ${state.ciudad_entrega} (<48h)`
+          : `para ${state.ciudad_entrega} (sumando hasta $35 llevas envío gratis)`
+        : priced.freeShipping
+          ? shipNote
+          : "(desde $35 envío gratis a todo Ecuador)";
+      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${row.quoted_pvp_iva.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
+      const askTxt = state.ciudad_entrega
+        ? "¿Confirmamos esa cantidad para despacho?"
+        : "¿Cuántos litros necesitas y a qué ciudad?";
+      rawBubble = `Para moto 4T (embrague húmedo JASO MA/MA2) tenemos ${row.name}: ${qtyTxt} ${cityTxt}. ${askTxt}`;
+    } else {
+      rawBubble =
+        "Para moto 4T tenemos MANNOL 4-Takt 10W-40 ($14.50/L), MOTUL Moto 5000 10W-40 ($8.00/L) y AROIL 4T 20W-50 ($4.90/L). ¿Cuál prefieres?";
+    }
+  }
   // 7. Pedido mayorista de canecas 20L con cantidades exactas (ej. 4x15W-40 + 1x10W-40 = $633.50)
   else if (state.qty_15w40 > 0 || state.qty_10w40 > 0) {
     intentTag = "cotizacion_b2b_canecas";
@@ -699,7 +1185,7 @@ export function runMiloHumanizerTurn(params: {
     }
   }
   // 10. Cotización determinista por vehículo / viscosidad / caneca con memoria anti-repetición
-  else if (state.vehiculo_modelo || state.viscosidad || state.wants_caneca) {
+  else if (state.vehiculo_modelo || state.viscosidad || state.wants_caneca || state.tipo_motor_combustible === "hibrido") {
     intentTag = "cotizacion_directa";
     if (state.wants_caneca || (state.litros_totales && state.litros_totales >= 18)) {
       const p15 = priceWithPolicy(c15Base, isNational, isPedernales);
@@ -719,10 +1205,12 @@ export function runMiloHumanizerTurn(params: {
           `o 10W-40 en $${p10.finalUsd.toFixed(2)} c/IVA ${shipNote}. ¿Cuántas necesitas y a qué ciudad?`;
       }
     } else {
-      // Compatibilidad estricta gasolina vs diésel (jamás 15W-40 diésel a motor gasolina!)
+      // Compatibilidad estricta gasolina / híbrido vs diésel (jamás 15W-40 diésel a motor gasolina o híbrido!)
       let visc = state.viscosidad;
       if (!visc) {
-        if (state.tipo_motor_combustible === "gasolina") {
+        if (state.tipo_motor_combustible === "hibrido") {
+          visc = "0W-20";
+        } else if (state.tipo_motor_combustible === "gasolina") {
           visc = /400[.,]?000/.test(low) ? "20W-50" : "5W-30";
         } else if (
           state.ad_tag === "AD-B06" ||
@@ -737,86 +1225,182 @@ export function runMiloHumanizerTurn(params: {
           visc = "5W-30";
         }
       }
-      if (state.tipo_motor_combustible === "gasolina" && visc === "15W-40") {
+      if ((state.tipo_motor_combustible === "gasolina" || state.tipo_motor_combustible === "hibrido") && visc === "15W-40") {
         visc = "5W-30";
       }
 
-      let comboSku = "COMBO-MANNOL-2A";
-      let comboBase = c15w40KitBase;
-      let extraSku = "012MN7104-1";
-      let extraPrice = l15w40;
-      let baseLiters = 7;
+      // Verificación honesta en los 426 SKUs: si la viscosidad pedida (ej. 0W-20) tiene 0 SKUs en bodega,
+      // jamás inventar precio ni recomendar 15W-40 diésel; ofrecer alternativa sintética 5W-30 real de catálogo.
+      const exactCatalogMatches = findCatalogSkusByViscosity(params.catalog, visc, {
+        fuel: state.tipo_motor_combustible,
+      });
+      if (exactCatalogMatches.length === 0) {
+        intentTag = "sin_stock_viscosidad";
+        const isToyotaLexus = Boolean(state.vehiculo_modelo && /toyota|lexus/i.test(state.vehiculo_modelo));
+        const altSku = isToyotaLexus ? "012MN7709-4" : "COMBO-MANNOL-1B";
+        const altRow = skuMap.get(altSku);
+        const altBase = altRow ? Number(altRow.quoted_pvp_iva.toFixed(2)) : c5w30Base;
+        const priced = priceWithPolicy(altBase, isNational, isPedernales);
+        skusUsed = [altSku];
+        state.quoted_total_usd = priced.finalUsd;
+        state.sku_o_kit = altSku;
+        state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "por_definir";
+        const veh = state.vehiculo_modelo || (state.tipo_motor_combustible === "hibrido" ? "tu híbrido" : "tu motor gasolina");
+        const cityTxt = state.ciudad_entrega
+          ? `con envío gratis a ${state.ciudad_entrega} (<48h)`
+          : shipNote;
+        const altLabel = isToyotaLexus
+          ? "MANNOL Toyota/Lexus OEM 5W-30 (5L)"
+          : "combo MANNOL Energy JP 5W-30 (5L + filtro)";
+        const askTxt = state.ciudad_entrega
+          ? "¿Tu manual acepta 5W-30 para reservártelo?"
+          : "¿Tu manual acepta 5W-30 y en qué ciudad estás?";
+        rawBubble =
+          `En este momento no tenemos ${visc} en bodega para ${veh}. Si tu manual admite sintético 5W-30 gasolina, ` +
+          `tenemos ${altLabel} en $${priced.finalUsd.toFixed(2)} c/IVA ${cityTxt}. ${askTxt}`;
+      } else if (
+        visc === "10W-30" ||
+        (state.marca_solicitada && !["MANNOL", "FANFARO"].includes(state.marca_solicitada))
+      ) {
+        // Resolución directa sobre los 426 SKUs reales (ej. 10W-30 MANNOL/Mobil/Amalie/Aroil — nunca sustituir por 10W-40)
+        const galRow = resolveCatalogUnitSku(params.catalog, {
+          viscosity: visc,
+          unit: "galon",
+          brand: state.marca_solicitada,
+          fuel: state.tipo_motor_combustible,
+        });
+        const litRow = resolveCatalogUnitSku(params.catalog, {
+          viscosity: visc,
+          unit: "litro",
+          brand: state.marca_solicitada,
+          fuel: state.tipo_motor_combustible,
+        });
+        const baseLiters = galRow && /5\s*l/i.test(`${galRow.name} ${galRow.presentation || ""}`) ? 5 : 4;
+        const desiredLiters = state.litros_totales ?? baseLiters;
 
-      if (visc === "5W-40") {
-        comboSku = "COMBO-MANNOL-2B";
-        comboBase = c5w40Base;
-        extraSku = "012MN7904-1";
-        extraPrice = l5w40;
-        baseLiters = 7;
-      } else if (visc === "5W-30") {
-        comboSku = "COMBO-MANNOL-1B";
-        comboBase = c5w30Base;
-        extraSku = "012MN7709-1";
-        extraPrice = l5w30;
-        baseLiters = 5;
-      } else if (visc === "20W-50") {
-        comboSku = "COMBO-MANNOL-1C";
-        comboBase = c20w50Base;
-        extraSku = "012MN7404-1A";
-        extraPrice = l20w50;
-        baseLiters = 5;
-      } else if (visc === "10W-40" || visc === "10W-30") {
-        comboSku = "COMBO-MANNOL-1A";
-        comboBase = c10w40Base;
-        extraSku = "012MN7512-1A";
-        extraPrice = l10w40;
-        baseLiters = 5;
-      }
-
-      const desiredLiters =
-        state.tipo_motor_combustible === "gasolina" && visc === "5W-30" && (!state.litros_totales || state.litros_totales === 7)
-          ? 5
-          : state.litros_totales ?? baseLiters;
-      const extraQty = Math.max(0, desiredLiters - baseLiters);
-      const totalLiters = baseLiters + extraQty;
-      const baseTotal = Number((comboBase + extraQty * extraPrice).toFixed(2));
-      const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
-
-      skusUsed = extraQty > 0 ? [comboSku, extraSku] : [comboSku];
-      state.quoted_total_usd = priced.finalUsd;
-      state.sku_o_kit = skusUsed.join("+");
-      state.litros_totales = totalLiters;
-      state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "por_definir";
-
-      const veh = state.vehiculo_modelo || "tu motor";
-      const litTxt = extraQty > 0 ? ` (${totalLiters}L exactos)` : ` (${totalLiters}L)`;
-
-      if (state.ciudad_entrega) {
-        if (/(oficina|tumbaco|cooperativa|env[ií]o a|confirm)/i.test(low)) {
-          state.escalated = true;
-          state.sales_close_status = "ESCALATED_UNCONFIRMED";
-          escalationPacket = {
-            sessionId: params.sessionId,
-            motivo: "Cliente confirmó ciudad/logística de despacho",
-            ciudad: state.ciudad_entrega,
-            vehiculoOFlota: veh,
-            kitResumen: `Combo MANNOL ${visc}${litTxt} + filtro + regalo`,
-            skus: skusUsed,
-            totalCotizadoUsd: priced.finalUsd,
-            ctwaClidPresent: Boolean(state.ctwa_clid),
-            adId: state.ad_id,
-            adTag: state.ad_tag,
-            salesCloseStatus: "ESCALATED_UNCONFIRMED",
-          };
+        if (galRow) {
+          const extraQty = litRow ? Math.max(0, desiredLiters - baseLiters) : 0;
+          const totalLiters = baseLiters + extraQty;
+          const baseCents =
+            Math.round(galRow.quoted_pvp_iva * 100) +
+            (litRow ? Math.round(litRow.quoted_pvp_iva * 100) * extraQty : 0);
+          const baseTotal = Number((baseCents / 100).toFixed(2));
+          const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
+          skusUsed = extraQty > 0 && litRow ? [galRow.sku, litRow.sku] : [galRow.sku];
+          state.quoted_total_usd = priced.finalUsd;
+          state.sku_o_kit = skusUsed.join("+");
+          state.litros_totales = totalLiters;
+          state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "bajo_umbral_35";
+          const veh = state.vehiculo_modelo ? `Para ${state.vehiculo_modelo}` : `En ${visc}`;
+          const extraTxt = extraQty > 0 ? ` + ${extraQty}L extra (${totalLiters}L)` : ` (${totalLiters}L)`;
+          const shipTxt = state.ciudad_entrega
+            ? priced.freeShipping
+              ? `con envío gratis a ${state.ciudad_entrega} (<48h)`
+              : `para ${state.ciudad_entrega} (desde $35 envío gratis)`
+            : priced.freeShipping
+              ? shipNote
+              : "(desde $35 envío gratis a todo Ecuador)";
+          const askTxt = state.ciudad_entrega
+            ? "¿Te sumamos filtro o te lo separamos?"
+            : "¿En qué ciudad te lo entregamos?";
+          rawBubble = `${veh}: ${galRow.name}${extraTxt} sale $${priced.finalUsd.toFixed(2)} c/IVA ${shipTxt}. ${askTxt}`;
+        } else if (litRow) {
+          const qty = Math.max(1, desiredLiters);
+          const baseTotal = Number(((Math.round(litRow.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+          const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
+          skusUsed = [litRow.sku];
+          state.quoted_total_usd = priced.finalUsd;
+          state.sku_o_kit = litRow.sku;
+          state.litros_totales = qty;
+          state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "bajo_umbral_35";
+          const cityTxt = state.ciudad_entrega ? ` para ${state.ciudad_entrega}` : "";
+          const askTxt = state.ciudad_entrega
+            ? "¿Confirmamos esos litros para despacho?"
+            : "¿En qué ciudad estás?";
+          rawBubble =
+            `Tenemos ${litRow.name} a $${litRow.quoted_pvp_iva.toFixed(2)}/L (${qty}L = $${priced.finalUsd.toFixed(2)} c/IVA${cityTxt}). ${askTxt}`;
         }
-        rawBubble =
-          `Para ${veh}: combo MANNOL ${visc}${litTxt} + filtro Advance + regalo sale ` +
-          `$${priced.finalUsd.toFixed(2)} c/IVA con envío gratis a ${state.ciudad_entrega} (<48h). ` +
-          `¿Te lo dejo reservado con tu nombre y dirección?`;
       } else {
-        rawBubble =
-          `Para ${veh}: combo MANNOL ${visc}${litTxt} + filtro Advance + regalo sale ` +
-          `$${priced.finalUsd.toFixed(2)} c/IVA ${shipNote}. ¿En qué ciudad te lo entregamos?`;
+        let comboSku = "COMBO-MANNOL-2A";
+        let comboBase = c15w40KitBase;
+        let extraSku = "012MN7104-1";
+        let extraPrice = l15w40;
+        let baseLiters = 7;
+
+        if (visc === "5W-40") {
+          comboSku = "COMBO-MANNOL-2B";
+          comboBase = c5w40Base;
+          extraSku = "012MN7904-1";
+          extraPrice = l5w40;
+          baseLiters = 7;
+        } else if (visc === "5W-30") {
+          comboSku = "COMBO-MANNOL-1B";
+          comboBase = c5w30Base;
+          extraSku = "012MN7709-1";
+          extraPrice = l5w30;
+          baseLiters = 5;
+        } else if (visc === "20W-50") {
+          comboSku = "COMBO-MANNOL-1C";
+          comboBase = c20w50Base;
+          extraSku = "012MN7404-1A";
+          extraPrice = l20w50;
+          baseLiters = 5;
+        } else if (visc === "10W-40") {
+          comboSku = "COMBO-MANNOL-1A";
+          comboBase = c10w40Base;
+          extraSku = "012MN7501-1";
+          extraPrice = getSkuPrice(skuMap, "012MN7501-1", l10w40);
+          baseLiters = 5;
+        }
+
+        const desiredLiters =
+          (state.tipo_motor_combustible === "gasolina" || state.tipo_motor_combustible === "hibrido") &&
+          visc === "5W-30" &&
+          (!state.litros_totales || state.litros_totales === 7)
+            ? 5
+            : state.litros_totales ?? baseLiters;
+        const extraQty = Math.max(0, desiredLiters - baseLiters);
+        const totalLiters = baseLiters + extraQty;
+        const baseCents = Math.round(comboBase * 100) + extraQty * Math.round(extraPrice * 100);
+        const baseTotal = Number((baseCents / 100).toFixed(2));
+        const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
+
+        skusUsed = extraQty > 0 ? [comboSku, extraSku] : [comboSku];
+        state.quoted_total_usd = priced.finalUsd;
+        state.sku_o_kit = skusUsed.join("+");
+        state.litros_totales = totalLiters;
+        state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "por_definir";
+
+        const veh = state.vehiculo_modelo || "tu motor";
+        const litTxt = extraQty > 0 ? ` (${totalLiters}L exactos)` : ` (${totalLiters}L)`;
+
+        if (state.ciudad_entrega) {
+          if (/(oficina|tumbaco|cooperativa|env[ií]o a|confirm)/i.test(low)) {
+            state.escalated = true;
+            state.sales_close_status = "ESCALATED_UNCONFIRMED";
+            escalationPacket = {
+              sessionId: params.sessionId,
+              motivo: "Cliente confirmó ciudad/logística de despacho",
+              ciudad: state.ciudad_entrega,
+              vehiculoOFlota: veh,
+              kitResumen: `Combo MANNOL ${visc}${litTxt} + filtro + regalo`,
+              skus: skusUsed,
+              totalCotizadoUsd: priced.finalUsd,
+              ctwaClidPresent: Boolean(state.ctwa_clid),
+              adId: state.ad_id,
+              adTag: state.ad_tag,
+              salesCloseStatus: "ESCALATED_UNCONFIRMED",
+            };
+          }
+          rawBubble =
+            `Para ${veh}: combo MANNOL ${visc}${litTxt} + filtro Advance + regalo sale ` +
+            `$${priced.finalUsd.toFixed(2)} c/IVA con envío gratis a ${state.ciudad_entrega} (<48h). ` +
+            `¿Te lo dejo reservado con tu nombre y dirección?`;
+        } else {
+          rawBubble =
+            `Para ${veh}: combo MANNOL ${visc}${litTxt} + filtro Advance + regalo sale ` +
+            `$${priced.finalUsd.toFixed(2)} c/IVA ${shipNote}. ¿En qué ciudad te lo entregamos?`;
+        }
       }
     }
   }
@@ -844,7 +1428,11 @@ export function runMiloHumanizerTurn(params: {
   const qualifiedLeadReady = Boolean(
     state.quoted_total_usd !== null &&
       state.quoted_total_usd > 0 &&
-      (state.ciudad_entrega || state.vehiculo_modelo || state.qty_15w40 > 0)
+      (state.ciudad_entrega ||
+        state.vehiculo_modelo ||
+        state.qty_15w40 > 0 ||
+        state.order_lines.length > 0 ||
+        state.product_domain !== null)
   );
 
   return {
@@ -928,4 +1516,51 @@ export class InboundMessageDebouncer {
   pendingCount(): number {
     return this.buckets.size;
   }
+}
+
+/**
+ * Coordinador atómico sin estado en RAM (modelo Postgres `last_inbound_nonce` + `last_inbound_at`).
+ * Utilizado para certificar concurrencia Serverless multi-instancia sin memoria compartida.
+ */
+export interface AtomicBurstStoreAdapter {
+  registerInbound(sessionId: string, text: string): Promise<{ messageId: number; nonce: number }>;
+  claimIfWinner(
+    sessionId: string,
+    expectedNonce: number
+  ): Promise<{
+    won: boolean;
+    status: "winner" | "superseded";
+    currentNonce: number;
+    consolidatedText: string | null;
+    burstMessageIds: number[];
+    messageCount: number;
+  }>;
+}
+
+export async function coordinateAtomicInboundBurst(params: {
+  sessionId: string;
+  text: string;
+  windowMs: number;
+  store: AtomicBurstStoreAdapter;
+}): Promise<{
+  status: "winner" | "superseded";
+  won: boolean;
+  nonce: number;
+  currentNonce: number;
+  consolidatedText: string | null;
+  burstMessageIds: number[];
+  messageCount: number;
+}> {
+  const reg = await params.store.registerInbound(params.sessionId, params.text);
+  await new Promise((resolve) => setTimeout(resolve, params.windowMs));
+  const claim = await params.store.claimIfWinner(params.sessionId, reg.nonce);
+  return {
+    status: claim.status,
+    won: claim.won,
+    nonce: reg.nonce,
+    currentNonce: claim.currentNonce,
+    consolidatedText: claim.consolidatedText,
+    burstMessageIds: claim.burstMessageIds,
+    messageCount: claim.messageCount,
+  };
 }

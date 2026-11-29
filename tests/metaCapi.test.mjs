@@ -5,11 +5,14 @@ import { createHash } from "node:crypto";
 import {
   buildCapiEventId,
   buildCapiPayload,
+  buildLifecycleCapiPayload,
   classifyCapiEvent,
   isCapiDryRun,
   resolveEventTime,
+  sendLifecycleCapiEvent,
   sendWhatsAppCapiEvent,
   DEFAULT_CAPI_DATASET_ID,
+  DEFAULT_CAPI_GRAPH_VERSION,
 } from "../src/lib/metaCapi.ts";
 
 const NOW = 1_795_800_000; // 2026-11-28 aprox.
@@ -97,7 +100,8 @@ test("send live ⇒ POST al Dataset por defecto con Bearer y payload", async () 
   );
   assert.equal(r.ok, true);
   assert.equal(r.dryRun, false);
-  assert.equal(seen.url, `https://graph.facebook.com/v21.0/${DEFAULT_CAPI_DATASET_ID}/events`);
+  assert.equal(DEFAULT_CAPI_GRAPH_VERSION, "v26.0");
+  assert.equal(seen.url, `https://graph.facebook.com/v26.0/${DEFAULT_CAPI_DATASET_ID}/events`);
   assert.equal(seen.init.headers.Authorization, "Bearer tok_test");
   assert.equal(JSON.parse(seen.init.body).data[0].event_name, "Contact");
 });
@@ -111,4 +115,78 @@ test("send live con HTTP 400 devuelve error acotado sin lanzar", async () => {
   assert.equal(r.ok, false);
   assert.equal(r.status, 400);
   assert.ok(r.error.length <= 200);
+});
+
+test("CAPI v26.0 QualifiedLead y Purchase: ctwa_clid sin hashear, bloqueo CLOSED_PAID y ventana 7d", async () => {
+  const ql = buildLifecycleCapiPayload(
+    {
+      ...CTWA,
+      eventName: "QualifiedLead",
+      valueUsd: 97.5,
+      city: "Quito",
+      skus: ["COMBO-MANNOL-2B"],
+    },
+    {},
+    NOW
+  );
+  const qev = ql.data[0];
+  assert.equal(qev.event_name, "QualifiedLead");
+  assert.equal(qev.action_source, "business_messaging");
+  assert.equal(qev.messaging_channel, "whatsapp");
+  assert.equal(qev.user_data.ctwa_clid, "ARAkLkA8");
+  assert.equal(qev.custom_data.value, 97.5);
+  assert.equal(qev.custom_data.currency, "USD");
+
+  // Purchase rechazado si estado es ESCALATED_UNCONFIRMED (no cobrado)
+  const blocked = await sendLifecycleCapiEvent(
+    {
+      ...CTWA,
+      eventName: "Purchase",
+      valueUsd: 97.5,
+      closeStatus: "ESCALATED_UNCONFIRMED",
+      ctwaCapturedAtSec: NOW - 3600,
+    },
+    { META_CAPI_DRY_RUN: "false", META_CAPI_ACCESS_TOKEN: "tok" },
+    async () => new Response("{}"),
+    NOW
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.skipped, "purchase_requires_closed_paid");
+
+  // Purchase rechazado si excede 7 días del ctwa_clid
+  const expired = await sendLifecycleCapiEvent(
+    {
+      ...CTWA,
+      eventName: "Purchase",
+      valueUsd: 97.5,
+      closeStatus: "CLOSED_PAID",
+      ctwaCapturedAtSec: NOW - 8 * 86400,
+    },
+    { META_CAPI_DRY_RUN: "false", META_CAPI_ACCESS_TOKEN: "tok" },
+    async () => new Response("{}"),
+    NOW
+  );
+  assert.equal(expired.ok, false);
+  assert.equal(expired.skipped, "outside_ctwa_7d_window");
+
+  // Purchase válido en CLOSED_PAID dentro de 7d respeta dry_run=true por defecto
+  const dryOk = await sendLifecycleCapiEvent(
+    {
+      ...CTWA,
+      eventName: "Purchase",
+      valueUsd: 97.5,
+      closeStatus: "CLOSED_PAID",
+      ctwaCapturedAtSec: NOW - 3600,
+      orderId: 42,
+    },
+    {},
+    async () => {
+      throw new Error("No debe hacer fetch en dry-run");
+    },
+    NOW
+  );
+  assert.equal(dryOk.ok, true);
+  assert.equal(dryOk.dryRun, true);
+  assert.equal(dryOk.graphVersion, "v26.0");
+  assert.equal(dryOk.eventName, "Purchase");
 });

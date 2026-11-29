@@ -13,13 +13,23 @@ import {
   claimWebhookMessageId,
   flagCustomerHumanEscalation,
   getCustomer,
+  getLatestOrderNeedingReceipt,
   insertMessage,
   upsertCustomer,
   type AdAttribution,
   type CommercialState,
 } from "@/lib/hermesDb";
 import { generateHermesReply } from "@/lib/hermesEngine";
-import { buildCapiPayload, sendWhatsAppCapiEvent } from "@/lib/metaCapi";
+import {
+  buildCapiPayload,
+  buildLifecycleCapiPayload,
+  sendLifecycleCapiEvent,
+  sendWhatsAppCapiEvent,
+} from "@/lib/metaCapi";
+import {
+  InboundMessageDebouncer,
+  classifyInboundImageIntent,
+} from "@/lib/miloHumanizerV2";
 import {
   processPostEscalationPartialData,
   sanitizeCustomerName,
@@ -35,6 +45,12 @@ import { handleIncomingPaymentReceipt } from "@/lib/miloPayments";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+// Agrupador antirrebote para ráfagas entrantes del mismo teléfono (<2.5s silencio, ventana máx 4.5s)
+const inboundTextDebouncer = new InboundMessageDebouncer({
+  silenceMs: 2500,
+  maxWindowMs: 4500,
+});
 
 function verifyMetaSignature(rawBody: string, signatureHeader: string | null): boolean {
   const appSecret = (process.env.META_APP_SECRET || "").trim();
@@ -599,8 +615,16 @@ export async function POST(req: NextRequest) {
                 });
                 return;
               }
+              // Agrupación antirrebote (< 2.5s silencio, máx 4.5s) para consolidar ráfagas (ej. "2019" + "Diesel")
+              const consolidatedText = await inboundTextDebouncer.enqueue(sessionId, textBody);
+              if (!consolidatedText) {
+                console.log("[MiloWebhook] DEBOUNCED_BURST_COALESCED", {
+                  toSuffix: from.slice(-4),
+                });
+                return;
+              }
               await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
-                const hermes = await generateHermesReply(textBody, [], {
+                const hermes = await generateHermesReply(consolidatedText, [], {
                   sessionId,
                   channel: "whatsapp",
                   customerName: contactName,
@@ -608,12 +632,36 @@ export async function POST(req: NextRequest) {
                   adAttribution,
                   timeoutMs: 11000,
                 });
-                const sendRes = await sendMetaWhatsAppReply(targetPhoneId, from, hermes.reply);
+                const bubbles = hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply];
+                let lastSendRes = { ok: false, status: 0 };
+                for (const bubble of bubbles) {
+                  lastSendRes = await sendMetaWhatsAppReply(targetPhoneId, from, bubble);
+                }
+                if (hermes.qualifiedLeadReady && hermes.quotedTotalUsd && hermes.quotedTotalUsd > 0) {
+                  const qlInput = {
+                    from,
+                    eventName: "QualifiedLead" as const,
+                    valueUsd: hermes.quotedTotalUsd,
+                    currency: "USD",
+                    city: hermes.city,
+                    skus: hermes.matchedSkus,
+                    ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
+                    adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                    wabaId: entryId || null,
+                    timestamp: msg.timestamp,
+                  };
+                  const qlEvId = buildLifecycleCapiPayload(qlInput, process.env).data[0].event_id;
+                  if (await claimWebhookMessageId(`capi:${qlEvId}`)) {
+                    const qlRes = await sendLifecycleCapiEvent(qlInput);
+                    console.log("[MiloWebhook] capi_qualified_lead_result", qlRes);
+                  }
+                }
                 console.log("[MiloWebhook] wa_reply_result", {
                   targetPhoneId,
                   toSuffix: from.slice(-4),
-                  ok: sendRes.ok,
-                  status: sendRes.status,
+                  ok: lastSendRes.ok,
+                  status: lastSendRes.status,
+                  bubbles: bubbles.length,
                   model: hermes.model,
                   usedFallback: hermes.usedFallback,
                 });
@@ -672,15 +720,45 @@ export async function POST(req: NextRequest) {
 
           if (msg.type === "image" || msg.type === "document") {
             const mediaId = msg.type === "image" ? msg.image?.id || "" : msg.document?.id || "";
-            const filename = msg.type === "document" ? msg.document?.filename || "comprobante.pdf" : "comprobante.jpg";
+            const filename = msg.type === "document" ? msg.document?.filename || "comprobante.pdf" : "foto_envase.jpg";
             const caption = msg.type === "image" ? msg.image?.caption || "" : msg.document?.caption || "";
+            const mimeType = msg.type === "image" ? msg.image?.mime_type || "image/jpeg" : msg.document?.mime_type || "application/pdf";
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_doc:${from}:${mediaId}`;
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
             queuedJobs.push(async () => {
+              const sessionId = `wa:${from}`;
               await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
+                const pendingOrder = await getLatestOrderNeedingReceipt(sessionId);
+                const imgIntent = classifyInboundImageIntent({
+                  caption,
+                  filename,
+                  mimeType,
+                  hasPendingPaymentOrder: Boolean(pendingOrder),
+                });
+                if (imgIntent === "product_reference_photo") {
+                  const hermes = await generateHermesReply(
+                    caption || "[Foto de envase/producto adjunta]",
+                    [],
+                    {
+                      sessionId,
+                      channel: "whatsapp",
+                      customerName: contactName,
+                      customerPhone: from,
+                      adAttribution,
+                      isImageAttachment: true,
+                      imageCaption: caption,
+                      imageFilename: filename,
+                      timeoutMs: 11000,
+                    }
+                  );
+                  for (const bubble of (hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply])) {
+                    await sendMetaWhatsAppReply(targetPhoneId, from, bubble);
+                  }
+                  return;
+                }
                 const receiptRes = await handleIncomingPaymentReceipt({
-                  sessionId: `wa:${from}`,
+                  sessionId,
                   channel: "whatsapp",
                   mediaId,
                   filename,

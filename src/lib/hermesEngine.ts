@@ -56,6 +56,13 @@ import {
 } from "@/lib/hermesDb";
 import { getIndexedCatalogEntry } from "@/lib/miloCatalogIndex";
 import {
+  createEmptyHumanizerState,
+  enforceMicroBubbles,
+  hasRoboticOrLeakedTone,
+  runMiloHumanizerTurn,
+  type CatalogPricingRow,
+} from "@/lib/miloHumanizerV2";
+import {
   executeMiloToolCall,
   MILO_OPENAI_TOOLS,
   type MiloToolExecutionContext,
@@ -74,10 +81,14 @@ export interface HermesReplyOptions {
   adAttribution?: AdAttribution | null;
   timeoutMs?: number;
   persist?: boolean;
+  isImageAttachment?: boolean;
+  imageCaption?: string | null;
+  imageFilename?: string | null;
 }
 
 export interface HermesResult {
   reply: string;
+  bubbles: string[];
   model: string;
   usedFallback: boolean;
   latencyMs: number;
@@ -96,6 +107,7 @@ export interface HermesResult {
   escalatedToHuman?: boolean;
   escalationAlertPreview?: string | null;
   cartTotalUsd?: number | null;
+  qualifiedLeadReady?: boolean;
 }
 
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
@@ -942,6 +954,7 @@ export async function generateHermesReply(
           ? [...persistedCustomer.commercialState.lastRecommendedSkus]
           : [],
         escalationContext: persistedCustomer.commercialState.escalationContext ?? null,
+        humanizerState: persistedCustomer.commercialState.humanizerState ?? null,
       }
     : {
         cartItems: [],
@@ -951,6 +964,7 @@ export async function generateHermesReply(
         lastSuggestedItems: [],
         lastRecommendedSkus: [],
         escalationContext: null,
+        humanizerState: null,
       };
 
   const explicitTradeIn = extractBatteryTradeInFromText(cleanMessage);
@@ -1214,6 +1228,60 @@ export async function generateHermesReply(
     );
   }
 
+  // 5B. Candado determinista Milo Humanizer V2 (426 SKUs, <=280c/burbuja, 0 repetición, gasolina vs diésel, foto vs comprobante)
+  const seededHumanizerState = createEmptyHumanizerState({
+    ...(prevState.humanizerState ?? {}),
+    ciudad_entrega: prevState.humanizerState?.ciudad_entrega ?? toolCtx.city ?? null,
+    ctwa_clid: prevState.humanizerState?.ctwa_clid ?? effectiveAttribution.ctwaClid ?? null,
+    ad_id: prevState.humanizerState?.ad_id ?? effectiveAttribution.adId ?? null,
+    ad_tag: prevState.humanizerState?.ad_tag ?? effectiveAttribution.adTag ?? null,
+    ad_headline: prevState.humanizerState?.ad_headline ?? effectiveAttribution.adHeadline ?? null,
+  });
+  const humanizerTurn = runMiloHumanizerTurn({
+    sessionId,
+    userText: cleanMessage,
+    catalog: privatePricing as CatalogPricingRow[],
+    prevState: seededHumanizerState,
+    referral: {
+      adId: effectiveAttribution.adId,
+      adTag: effectiveAttribution.adTag,
+      ctwaClid: effectiveAttribution.ctwaClid,
+      headline: effectiveAttribution.adHeadline,
+    },
+    isImageAttachment: options.isImageAttachment,
+    imageCaption: options.imageCaption,
+    imageFilename: options.imageFilename,
+  });
+  toolCtx.commercialState.humanizerState = humanizerTurn.state;
+  if (!toolCtx.city && humanizerTurn.state.ciudad_entrega) {
+    toolCtx.city = humanizerTurn.state.ciudad_entrega;
+  }
+
+  // Si la respuesta LLM excede 2 burbujas de 280c, tiene tono robótico/fuga, es foto de producto o repite datos,
+  // imponemos la salida determinista verificada de Milo Humanizer V2 sobre los 426 SKUs.
+  const llmViolatesHumanizer =
+    Boolean(options.isImageAttachment) ||
+    !finalReply ||
+    finalReply.length > 560 ||
+    hasRoboticOrLeakedTone(finalReply) ||
+    (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
+    (humanizerTurn.state.tipo_motor_combustible === "gasolina" && /\b15w[\s-]?40\b/i.test(finalReply));
+
+  let replyBubbles: string[];
+  if (llmViolatesHumanizer) {
+    replyBubbles = humanizerTurn.bubbles;
+    finalReply = humanizerTurn.reply;
+    if (humanizerTurn.skusUsed.length > 0) {
+      for (const sku of humanizerTurn.skusUsed) toolCtx.matchedSkus.add(sku);
+    }
+    if (humanizerTurn.quotedTotalUsd !== null && toolCtx.primaryRecommendedPriceUsd === null) {
+      toolCtx.primaryRecommendedPriceUsd = humanizerTurn.quotedTotalUsd;
+    }
+  } else {
+    replyBubbles = enforceMicroBubbles(finalReply, 2);
+    finalReply = replyBubbles.join("\n\n");
+  }
+
   // Calcular total de referencia para telemetría / QA (incluyendo +$5 oculto si modo nacional >= $35)
   const cartItems = toolCtx.commercialState.cartItems || [];
   const baseCartTotalUsd =
@@ -1375,6 +1443,7 @@ export async function generateHermesReply(
 
   return {
     reply: finalReply,
+    bubbles: replyBubbles,
     model: usedModel,
     usedFallback,
     latencyMs,
@@ -1393,5 +1462,6 @@ export async function generateHermesReply(
     escalatedToHuman: toolCtx.escalatedToHuman,
     escalationAlertPreview: toolCtx.escalationAlertPreview ?? null,
     cartTotalUsd,
+    qualifiedLeadReady: humanizerTurn.qualifiedLeadReady || (quotedTotalUsd !== null && quotedTotalUsd > 0 && Boolean(toolCtx.city)),
   };
 }

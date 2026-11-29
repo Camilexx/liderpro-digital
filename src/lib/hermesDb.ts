@@ -15,6 +15,9 @@ import {
   sanitizeCustomerName,
   type EscalationContextSnapshot,
 } from "@/lib/miloB2bCloser";
+import type { MiloHumanizerState, SalesCloseStatus } from "@/lib/miloHumanizerV2";
+
+export type { SalesCloseStatus };
 
 export type CustomerType = "particular" | "camaronera" | "taller";
 export type ChannelType = "whatsapp" | "demo_web" | "instagram" | "messenger";
@@ -68,6 +71,7 @@ export interface CommercialState {
   lastSuggestedItems: CartItem[];
   lastRecommendedSkus?: string[];
   escalationContext?: EscalationContextSnapshot | null;
+  humanizerState?: MiloHumanizerState | null;
   updatedAt?: string;
 }
 
@@ -154,6 +158,9 @@ export interface CustomerRecord {
   escalationSummary?: string | null;
   escalationUrgency?: EscalationUrgency | null;
   escalatedAt?: string | null;
+  salesCloseStatus?: SalesCloseStatus;
+  closedPaidUsd?: number;
+  closedPaidAt?: string | null;
   updatedAt: string;
 }
 
@@ -464,6 +471,9 @@ async function getPool(): Promise<Pool | null> {
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS funnel_stage TEXT NOT NULL DEFAULT 'chat_iniciado';
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_followup_at TIMESTAMPTZ;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS followup_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS sales_close_status TEXT NOT NULL DEFAULT 'OPEN';
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS closed_paid_usd NUMERIC(10, 2) NOT NULL DEFAULT 0;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS closed_paid_at TIMESTAMPTZ;
 
         CREATE INDEX IF NOT EXISTS idx_hermes_customers_needs_human
           ON customers (needs_human, escalated_at DESC) WHERE needs_human = TRUE;
@@ -591,6 +601,9 @@ function mapPgCustomerRow(row: Record<string, unknown>): CustomerRecord {
   const rawUrg = String(row.escalation_urgency || "").toLowerCase();
   const escalationUrgency: EscalationUrgency | null =
     rawUrg === "alta" || rawUrg === "media" || rawUrg === "baja" ? rawUrg : null;
+  const rawClose = String(row.sales_close_status || "OPEN").toUpperCase();
+  const salesCloseStatus: SalesCloseStatus =
+    rawClose === "CLOSED_PAID" || rawClose === "ESCALATED_UNCONFIRMED" ? rawClose : "OPEN";
   return {
     phoneOrSession: String(row.phone_or_session || ""),
     name: typeof row.name === "string" ? row.name : null,
@@ -611,6 +624,9 @@ function mapPgCustomerRow(row: Record<string, unknown>): CustomerRecord {
     escalationSummary: typeof row.escalation_summary === "string" ? row.escalation_summary : null,
     escalationUrgency,
     escalatedAt: row.escalated_at ? new Date(String(row.escalated_at)).toISOString() : null,
+    salesCloseStatus,
+    closedPaidUsd: row.closed_paid_usd !== null && row.closed_paid_usd !== undefined ? Number(row.closed_paid_usd) : 0,
+    closedPaidAt: row.closed_paid_at ? new Date(String(row.closed_paid_at)).toISOString() : null,
     updatedAt: row.updated_at ? new Date(String(row.updated_at)).toISOString() : new Date().toISOString(),
   };
 }
@@ -733,7 +749,8 @@ export async function getCustomer(phoneOrSession: string): Promise<CustomerRecor
       const { rows } = await pool.query<Record<string, unknown>>(
         `SELECT phone_or_session, name, active_vehicle, city, customer_type, last_quote, commercial_state,
                 ad_id, ad_tag, ctwa_clid, ad_headline, funnel_stage, last_followup_at, followup_count,
-                needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at, updated_at
+                needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at,
+                sales_close_status, closed_paid_usd, closed_paid_at, updated_at
          FROM customers WHERE phone_or_session = $1 LIMIT 1`,
         [key]
       );
@@ -1878,9 +1895,9 @@ export async function flagCustomerHumanEscalation(input: {
         await pool.query(
           `INSERT INTO customers (
              phone_or_session, name, city, needs_human, escalation_reason,
-             escalation_summary, escalation_urgency, escalated_at, updated_at
+             escalation_summary, escalation_urgency, escalated_at, sales_close_status, updated_at
            )
-           VALUES ($1, $2, $3, TRUE, $4, $5, $6, NOW(), NOW())
+           VALUES ($1, $2, $3, TRUE, $4, $5, $6, NOW(), 'ESCALATED_UNCONFIRMED', NOW())
            ON CONFLICT (phone_or_session) DO UPDATE SET
              name = COALESCE(EXCLUDED.name, customers.name),
              city = COALESCE(EXCLUDED.city, customers.city),
@@ -1889,6 +1906,10 @@ export async function flagCustomerHumanEscalation(input: {
              escalation_summary = EXCLUDED.escalation_summary,
              escalation_urgency = EXCLUDED.escalation_urgency,
              escalated_at = NOW(),
+             sales_close_status = CASE
+               WHEN customers.sales_close_status = 'CLOSED_PAID' THEN 'CLOSED_PAID'
+               ELSE 'ESCALATED_UNCONFIRMED'
+             END,
              updated_at = NOW()`,
           [key, safeCustomerName, input.city ?? null, safeReason, safeSummary, safeUrgency]
         );
@@ -2000,6 +2021,63 @@ export async function resolveCustomerHumanEscalation(phoneOrSession: string): Pr
     return { ok: true };
   }
   return { ok: false };
+}
+
+/**
+ * Transición autorizada explícita: `ESCALATED_UNCONFIRMED` (o `OPEN`) → `CLOSED_PAID`.
+ * Ningún pedido o cotización se contabiliza como cobrado sin pasar por esta confirmación humana explícita.
+ */
+export async function confirmCustomerClosePaid(input: {
+  sessionId: string;
+  confirmedUsd: number;
+  operatorNote?: string | null;
+}): Promise<{ ok: boolean; customer: CustomerRecord | null }> {
+  const key = input.sessionId.trim();
+  const amount = Number(input.confirmedUsd);
+  if (!key || !Number.isFinite(amount) || amount <= 0) {
+    return { ok: false, customer: null };
+  }
+  const rounded = Number(amount.toFixed(2));
+  const nowIso = new Date().toISOString();
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `UPDATE customers
+         SET sales_close_status = 'CLOSED_PAID',
+             closed_paid_usd = $2,
+             closed_paid_at = NOW(),
+             funnel_stage = 'pedido_confirmado',
+             needs_human = FALSE,
+             updated_at = NOW()
+         WHERE phone_or_session = $1
+         RETURNING phone_or_session, name, active_vehicle, city, customer_type, last_quote, commercial_state,
+                   ad_id, ad_tag, ctwa_clid, ad_headline, funnel_stage, last_followup_at, followup_count,
+                   needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at,
+                   sales_close_status, closed_paid_usd, closed_paid_at, updated_at`,
+        [key, rounded]
+      );
+      if (rows.length > 0) {
+        return { ok: true, customer: mapPgCustomerRow(rows[0]) };
+      }
+      return { ok: false, customer: null };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] confirmCustomerClosePaid fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  const found = store.customers[key];
+  if (!found) return { ok: false, customer: null };
+  found.salesCloseStatus = "CLOSED_PAID";
+  found.closedPaidUsd = rounded;
+  found.closedPaidAt = nowIso;
+  found.funnelStage = "pedido_confirmado";
+  found.needsHuman = false;
+  found.updatedAt = nowIso;
+  persistFallbackStore(store);
+  return { ok: true, customer: found };
 }
 
 export async function getCachedVehicleSpec(cacheKey: string): Promise<VehicleSpecCacheEntry | null> {

@@ -4,6 +4,7 @@ import {
   approveOrderPayment,
   buildApprovedDispatchMessage,
   buildRejectedPaymentMessage,
+  confirmCustomerClosePaid,
   generateAndSaveWeeklyAudit,
   getAdminDashboardSnapshot,
   getCustomer,
@@ -16,6 +17,7 @@ import {
   type ChannelType,
   type OrderStatus,
 } from "@/lib/hermesDb";
+import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -154,8 +156,50 @@ export async function PATCH(req: NextRequest) {
       unmute?: boolean;
       skusUsed?: string[];
       quotedTotalUsd?: number | null;
+      confirmedUsd?: number;
       intentTag?: string;
     };
+
+    if (body.action === "confirm_close_paid") {
+      const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      const confirmedUsd = Number(body.confirmedUsd ?? body.quotedTotalUsd ?? 0);
+      if (!targetSession || !Number.isFinite(confirmedUsd) || confirmedUsd <= 0) {
+        return NextResponse.json(
+          { ok: false, error: "Se requieren 'sessionId' y 'confirmedUsd' > 0." },
+          { status: 400 }
+        );
+      }
+      const closed = await confirmCustomerClosePaid({
+        sessionId: targetSession,
+        confirmedUsd,
+        operatorNote: body.reason ?? null,
+      });
+      if (!closed.ok || !closed.customer) {
+        return NextResponse.json({ ok: false, error: "Sesión no encontrada." }, { status: 404 });
+      }
+      const waDigits = targetSession.startsWith("wa:") ? targetSession.slice(3).replace(/\D/g, "") : "";
+      const capiPurchase = await sendLifecycleCapiEvent({
+        from: waDigits,
+        eventName: "Purchase",
+        valueUsd: confirmedUsd,
+        currency: "USD",
+        city: closed.customer.city,
+        skus: Array.isArray(body.skusUsed) ? body.skusUsed : [],
+        ctwaClid: closed.customer.ctwaClid ?? null,
+        adId: closed.customer.adId ?? null,
+        closeStatus: "CLOSED_PAID",
+      });
+      return NextResponse.json(
+        {
+          ok: true,
+          sessionId: targetSession,
+          salesCloseStatus: "CLOSED_PAID",
+          closedPaidUsd: confirmedUsd,
+          capiPurchase,
+        },
+        { status: 200 }
+      );
+    }
 
     if (body.action === "send_verified_reply") {
       const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
@@ -258,8 +302,25 @@ export async function PATCH(req: NextRequest) {
       const whatsappNotified =
         msgChannel === "whatsapp" && waTarget ? await sendWhatsAppTextDirect(waTarget, dispatchMessage) : false;
 
+      await confirmCustomerClosePaid({
+        sessionId: approved.sessionId,
+        confirmedUsd: approved.totalUsd,
+        operatorNote: `approve_payment order #${approved.id}`,
+      });
+      const capiPurchase = await sendLifecycleCapiEvent({
+        from: waTarget,
+        eventName: "Purchase",
+        valueUsd: approved.totalUsd,
+        currency: "USD",
+        skus: approved.itemsJson.map((i) => i.sku),
+        ctwaClid: approved.ctwaClid ?? null,
+        adId: approved.adId ?? null,
+        orderId: approved.id,
+        closeStatus: "CLOSED_PAID",
+      });
+
       return NextResponse.json(
-        { ok: true, order: approved, dispatchMessage, whatsappNotified },
+        { ok: true, order: approved, dispatchMessage, whatsappNotified, salesCloseStatus: "CLOSED_PAID", capiPurchase },
         { status: 200 }
       );
     }

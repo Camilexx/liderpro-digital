@@ -10,14 +10,18 @@ import {
 } from "@/lib/audioTranscriber";
 import { formatVehicleLabel, resolveAdContext } from "@/lib/hermesCatalog";
 import {
+  buildEscalationInlineKeyboard,
   claimInboundBurstIfWinner,
   claimWebhookMessageId,
   flagCustomerHumanEscalation,
   getCustomer,
   getLatestOrderNeedingReceipt,
+  getRecentMessages,
   insertMessage,
   registerInboundBurstMessage,
   resolvePgDebounceWindowMs,
+  sendTelegramAlert,
+  sendTelegramMediaAlert,
   upsertCustomer,
   type AdAttribution,
   type CommercialState,
@@ -34,6 +38,9 @@ import {
   classifyInboundImageIntent,
 } from "@/lib/miloHumanizerV2";
 import {
+  buildVerifiedEscalationPayload,
+  escapeTelegramHtml,
+  formatRecentTranscriptForAlert,
   processPostEscalationPartialData,
   sanitizeCustomerName,
   type BulkCatalogSku,
@@ -41,6 +48,7 @@ import {
 import {
   evaluateHumanEscalationMuteLock,
   getDispatchTimingPhraseEC,
+  isPedernalesLocalCity,
   sanitizeMiloLogisticsText,
 } from "@/lib/miloLogisticsPolicy";
 import { handleIncomingPaymentReceipt } from "@/lib/miloPayments";
@@ -514,6 +522,8 @@ export async function POST(req: NextRequest) {
             const muteVerdict = evaluateHumanEscalationMuteLock({
               needsHuman: existingCust?.needsHuman,
               escalatedAt: existingCust?.escalatedAt,
+              lastHumanInterventionAt: existingCust?.commercialState?.escalationContext?.lastHumanInterventionAt ?? null,
+              humanTakeoverUntil: existingCust?.humanTakeoverUntil ?? null,
             });
 
             if (muteVerdict.muted) {
@@ -523,11 +533,37 @@ export async function POST(req: NextRequest) {
                   channel: "whatsapp",
                   role: "user",
                   content: textBody,
-                  intentTag: "human_mute_lock_inbound",
+                  intentTag: muteVerdict.humanTakeoverActive
+                    ? "human_takeover_inbound"
+                    : "human_mute_lock_inbound",
                   adId: adAttribution?.adId ?? null,
                   adTag: adAttribution?.adTag ?? null,
                   ctwaClid: adAttribution?.ctwaClid ?? null,
                 });
+
+                // Si el administrador tomó el hilo desde Telegram (`human_takeover` 2h),
+                // jamás responder automáticamente: reenviar al instante a Telegram para seguir el hilo.
+                if (muteVerdict.humanTakeoverActive) {
+                  const recent = await getRecentMessages(sessionId, 6);
+                  const transcript = formatRecentTranscriptForAlert(recent, 6);
+                  const safeName = sanitizeCustomerName(existingCust?.name ?? contactName) || "Cliente WhatsApp";
+                  const cityLbl = existingCust?.city || "Por confirmar";
+                  const relayHtml =
+                    `💬 <b>MENSAJE EN VIVO DEL CLIENTE (MODO HUMANO ACTIVO)</b>\n` +
+                    `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> <code>${escapeTelegramHtml(from)}</code> | ${escapeTelegramHtml(cityLbl)}\n\n` +
+                    `📩 <b>Acaba de escribir:</b>\n"${escapeTelegramHtml(textBody.slice(0, 600))}"\n\n` +
+                    `🗣️ <b>ÚLTIMOS 6 MENSAJES:</b>\n${escapeTelegramHtml(transcript)}\n\n` +
+                    `<i>↩️ Haz Reply a este mensaje para responder por WhatsApp Oficial (Milo sigue en pausa).</i>`;
+                  await sendTelegramAlert(relayHtml, {
+                    parseMode: "HTML",
+                    replyMarkup: buildEscalationInlineKeyboard(from),
+                  });
+                  console.log("[MiloWebhook] HUMAN_TAKEOVER_RELAYED_TO_TG", {
+                    toSuffix: from.slice(-4),
+                    reason: muteVerdict.reason,
+                  });
+                  return;
+                }
 
                 // Regla 5 (Des-trabe Conversacional Anti-Loop): si el cliente responde con datos parciales
                 // (ej. "Envío a cuenca", RUC, nombre o vehículos), actualiza contexto, refresca resumen
@@ -598,13 +634,18 @@ export async function POST(req: NextRequest) {
                     actionNeeded: postUpdate.updatedEscalation.actionNeeded,
                     howToHandle: postUpdate.updatedEscalation.howToHandle,
                     suggestedReply: postUpdate.updatedEscalation.suggestedReply,
+                    paymentStatusLabel: postUpdate.updatedEscalation.paymentStatusLabel,
+                    modalidadEntrega: postUpdate.updatedEscalation.modalidadEntrega,
+                    comprobanteRecibido: postUpdate.updatedEscalation.comprobanteRecibido,
                     sendLiveAlerts: true,
                     isUpdate: true,
                     forceRefresh: true,
                   });
 
                   if (postUpdate.shouldReplyToClient && postUpdate.clientAckReply) {
-                    const cleanAck = sanitizeMiloLogisticsText(postUpdate.clientAckReply);
+                    const cleanAck = sanitizeMiloLogisticsText(postUpdate.clientAckReply, new Date(), {
+                      isPedernalesLocal: isPedernalesLocalCity(postUpdate.updatedCity),
+                    });
                     await sendMetaWhatsAppReply(targetPhoneId, from, cleanAck);
                     await insertMessage({
                       sessionId,
@@ -625,6 +666,21 @@ export async function POST(req: NextRequest) {
                   });
                   return;
                 }
+
+                // Aunque no haya datos estructurados nuevos, reenviar el mensaje a Telegram si está escalado
+                const recent = await getRecentMessages(sessionId, 6);
+                const transcript = formatRecentTranscriptForAlert(recent, 6);
+                const safeName = sanitizeCustomerName(existingCust?.name ?? contactName) || "Cliente WhatsApp";
+                const relayHtml =
+                  `💬 <b>NUEVO MENSAJE EN HILO ESCALADO</b>\n` +
+                  `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> <code>${escapeTelegramHtml(from)}</code> | ${escapeTelegramHtml(existingCust?.city || "Por confirmar")}\n\n` +
+                  `📩 <b>Escribió:</b> "${escapeTelegramHtml(textBody.slice(0, 500))}"\n\n` +
+                  `🗣️ <b>ÚLTIMOS 6 MENSAJES:</b>\n${escapeTelegramHtml(transcript)}\n\n` +
+                  `<i>↩️ Haz Reply para responder directo por WhatsApp Oficial.</i>`;
+                await sendTelegramAlert(relayHtml, {
+                  parseMode: "HTML",
+                  replyMarkup: buildEscalationInlineKeyboard(from),
+                });
 
                 console.log("[MiloWebhook] HUMAN_ESCALATION_MUTE_LOCK_ACTIVE", {
                   toSuffix: from.slice(-4),
@@ -671,6 +727,8 @@ export async function POST(req: NextRequest) {
               const muteVerdict = evaluateHumanEscalationMuteLock({
                 needsHuman: existingCust?.needsHuman,
                 escalatedAt: existingCust?.escalatedAt,
+                lastHumanInterventionAt: existingCust?.commercialState?.escalationContext?.lastHumanInterventionAt ?? null,
+                humanTakeoverUntil: existingCust?.humanTakeoverUntil ?? null,
               });
               if (muteVerdict.muted) {
                 console.log("[MiloWebhook] HUMAN_ESCALATION_MUTE_LOCK_ACTIVE_AUDIO", {
@@ -709,7 +767,7 @@ export async function POST(req: NextRequest) {
 
           if (msg.type === "image" || msg.type === "document") {
             const mediaId = msg.type === "image" ? msg.image?.id || "" : msg.document?.id || "";
-            const filename = msg.type === "document" ? msg.document?.filename || "comprobante.pdf" : "foto_envase.jpg";
+            const filename = msg.type === "document" ? msg.document?.filename || "comprobante.pdf" : "adjunto_whatsapp.jpg";
             const caption = msg.type === "image" ? msg.image?.caption || "" : msg.document?.caption || "";
             const mimeType = msg.type === "image" ? msg.image?.mime_type || "image/jpeg" : msg.document?.mime_type || "application/pdf";
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_doc:${from}:${mediaId}`;
@@ -717,14 +775,132 @@ export async function POST(req: NextRequest) {
 
             queuedJobs.push(async () => {
               const sessionId = `wa:${from}`;
-              await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
-                const pendingOrder = await getLatestOrderNeedingReceipt(sessionId);
-                const imgIntent = classifyInboundImageIntent({
-                  caption,
-                  filename,
-                  mimeType,
-                  hasPendingPaymentOrder: Boolean(pendingOrder),
+              const existingCust = await getCustomer(sessionId);
+              const muteVerdict = evaluateHumanEscalationMuteLock({
+                needsHuman: existingCust?.needsHuman,
+                escalatedAt: existingCust?.escalatedAt,
+                lastHumanInterventionAt: existingCust?.commercialState?.escalationContext?.lastHumanInterventionAt ?? null,
+                humanTakeoverUntil: existingCust?.humanTakeoverUntil ?? null,
+              });
+
+              const pendingOrder = await getLatestOrderNeedingReceipt(sessionId);
+              const imgIntent = classifyInboundImageIntent({
+                caption,
+                filename,
+                mimeType,
+                hasPendingPaymentOrder: Boolean(pendingOrder) || Boolean(existingCust?.needsHuman),
+              });
+              const looksLikeReceipt = imgIntent !== "product_reference_photo" || msg.type === "document";
+
+              // REGLA #115: Descargar media real de Meta Graph API y reenviarlo AL INSTANTE a Telegram
+              // con aviso de posible comprobante + mensaje sugerido actualizado + botones Inline.
+              const safeName = sanitizeCustomerName(existingCust?.name ?? contactName) || "Cliente WhatsApp";
+              const custCity = existingCust?.city ?? null;
+              const updatedEsc = buildVerifiedEscalationPayload({
+                cleanMessage: caption || filename,
+                customerName: safeName,
+                city: custCity,
+                vehicleLabel: formatVehicleLabel(existingCust?.activeVehicle ?? null) || null,
+                quotedTotalUsd: existingCust?.commercialState?.escalationContext?.confirmedSubtotalUsd ?? null,
+                selectedSkusLabel: existingCust?.commercialState?.escalationContext?.confirmedSummary ?? null,
+                clientMentionedFilters: Boolean(existingCust?.commercialState?.escalationContext?.clientMentionedFilters),
+                comprobanteRecibido: looksLikeReceipt,
+                modalidadEntrega: existingCust?.commercialState?.escalationContext?.modalidadEntrega ?? null,
+                dispatchTimingPhrase: getDispatchTimingPhraseEC(),
+              });
+
+              if (looksLikeReceipt && existingCust) {
+                const prevCtx = existingCust.commercialState?.escalationContext;
+                const nextCommercialState: CommercialState = {
+                  cartItems: existingCust.commercialState?.cartItems ?? [],
+                  discussedCategories: existingCust.commercialState?.discussedCategories ?? [],
+                  batteryTradeIn: existingCust.commercialState?.batteryTradeIn ?? null,
+                  salesStage: existingCust.commercialState?.salesStage ?? "cierre",
+                  lastSuggestedItems: existingCust.commercialState?.lastSuggestedItems ?? [],
+                  lastRecommendedSkus: existingCust.commercialState?.lastRecommendedSkus ?? [],
+                  humanizerState: existingCust.commercialState?.humanizerState ?? null,
+                  escalationContext: {
+                    confirmedLines: prevCtx?.confirmedLines ?? [],
+                    confirmedSummary: prevCtx?.confirmedSummary ?? "",
+                    confirmedBaseSubtotalUsd: prevCtx?.confirmedBaseSubtotalUsd ?? null,
+                    confirmedHiddenMarkupUsd: prevCtx?.confirmedHiddenMarkupUsd ?? 0,
+                    confirmedSubtotalUsd: prevCtx?.confirmedSubtotalUsd ?? null,
+                    pricingMode: prevCtx?.pricingMode ?? "pedernales_local",
+                    adTag: prevCtx?.adTag ?? existingCust.adTag ?? null,
+                    adId: prevCtx?.adId ?? existingCust.adId ?? null,
+                    clientMentionedFilters: Boolean(prevCtx?.clientMentionedFilters),
+                    askedMissingFields: updatedEsc.missingFieldKeys,
+                    collectedFields: { ...(prevCtx?.collectedFields ?? {}) },
+                    postEscalationReplyCount: Number(prevCtx?.postEscalationReplyCount || 0),
+                    lastRefreshedAt: new Date().toISOString(),
+                    lastHumanInterventionAt: prevCtx?.lastHumanInterventionAt ?? null,
+                    modalidadEntrega: updatedEsc.modalidadEntrega,
+                    comprobanteRecibido: true,
+                    paymentStatus: "COMPROBANTE_ADJUNTO",
+                    lastSuggestedReply: updatedEsc.suggestedReply,
+                    lastReceiptMediaId: mediaId || null,
+                    lastReceiptAt: new Date().toISOString(),
+                  },
+                  updatedAt: new Date().toISOString(),
+                };
+                await upsertCustomer({
+                  phoneOrSession: sessionId,
+                  name: existingCust.name,
+                  activeVehicle: existingCust.activeVehicle,
+                  city: existingCust.city,
+                  customerType: existingCust.customerType,
+                  commercialState: nextCommercialState,
+                  adId: existingCust.adId ?? adAttribution?.adId ?? null,
+                  adTag: existingCust.adTag ?? adAttribution?.adTag ?? null,
+                  ctwaClid: existingCust.ctwaClid ?? adAttribution?.ctwaClid ?? null,
+                  adHeadline: existingCust.adHeadline ?? adAttribution?.adHeadline ?? null,
+                  funnelStage: existingCust.funnelStage ?? "producto_cotizado",
                 });
+              }
+
+              const mediaCaptionHtml =
+                `📎 <b>${looksLikeReceipt ? "POSIBLE COMPROBANTE DE PAGO RECIBIDO" : "IMAGEN / ADJUNTO RECIBIDO POR WHATSAPP"}</b>\n` +
+                `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> <code>${escapeTelegramHtml(from)}</code> | ${escapeTelegramHtml(custCity || "Ciudad por confirmar")}\n` +
+                `💳 <b>ESTADO:</b> ${escapeTelegramHtml(updatedEsc.paymentStatusLabel)}\n` +
+                `🗂️ <b>Archivo:</b> ${escapeTelegramHtml(filename)}${caption ? ` · <i>"${escapeTelegramHtml(caption.slice(0, 140))}"</i>` : ""}\n` +
+                `💬 <b>SUGERIDO ACTUALIZADO:</b>\n"${escapeTelegramHtml(updatedEsc.suggestedReply.slice(0, 320))}"\n` +
+                `<i>↩️ Haz Reply para contestar por WhatsApp Oficial.</i>`;
+
+              const inlineKeyboard = buildEscalationInlineKeyboard(from);
+              if (mediaId && waToken) {
+                const dl = await downloadMetaWhatsAppMedia(mediaId, waToken);
+                if (dl.ok && dl.buffer) {
+                  await sendTelegramMediaAlert({
+                    buffer: dl.buffer,
+                    mimeType: dl.mimeType && dl.mimeType !== "audio/ogg" ? dl.mimeType : mimeType,
+                    filename,
+                    captionHtml: mediaCaptionHtml,
+                    replyMarkup: inlineKeyboard,
+                  });
+                } else {
+                  await sendTelegramAlert(
+                    `${mediaCaptionHtml}\n⚠️ <i>No se pudo descargar el binario de Graph API (${escapeTelegramHtml(dl.reason || "error")}).</i>`,
+                    { parseMode: "HTML", replyMarkup: inlineKeyboard }
+                  );
+                }
+              }
+
+              // Si un humano tomó control desde Telegram (`human_takeover`), registrar adjunto y NO pisar con Milo
+              if (muteVerdict.humanTakeoverActive) {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: `[Adjunto WhatsApp ${msg.type}: ${filename}${caption ? ` — "${caption.slice(0, 120)}"` : ""}]`,
+                  intentTag: looksLikeReceipt ? "comprobante_pendiente_verificacion" : "human_takeover_media",
+                  adId: adAttribution?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? null,
+                });
+                return;
+              }
+
+              await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
                 if (imgIntent === "product_reference_photo") {
                   const hermes = await generateHermesReply(
                     caption || "[Foto de envase/producto adjunta]",

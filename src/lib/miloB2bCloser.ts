@@ -181,6 +181,25 @@ export function applyNationalFreeShippingPricing(
   };
 }
 
+export type DeliveryModality =
+  | "PENDIENTE"
+  | "RETIRO_EN_LOCAL"
+  | "RETIRO_EN_LOCAL_CONFIRMADO"
+  | "ENTREGA_DOMICILIO_PEDERNALES"
+  | "ENVIO_NACIONAL";
+
+export type EscalationPaymentStatusBadge =
+  | "SIN_COMPROBANTE"
+  | "PAGO_LOCAL_POR_CONFIRMAR"
+  | "COMPROBANTE_ADJUNTO";
+
+export interface TranscriptMessageSnippet {
+  role: "user" | "assistant" | string;
+  content: string;
+  createdAt?: string | Date | null;
+  intentTag?: string | null;
+}
+
 export interface EscalationContextSnapshot {
   confirmedLines: BulkQuoteLine[];
   confirmedSummary: string;
@@ -196,6 +215,12 @@ export interface EscalationContextSnapshot {
   postEscalationReplyCount: number;
   lastRefreshedAt?: string | null;
   lastHumanInterventionAt?: string | null;
+  modalidadEntrega?: DeliveryModality | null;
+  comprobanteRecibido?: boolean;
+  paymentStatus?: EscalationPaymentStatusBadge | null;
+  lastSuggestedReply?: string | null;
+  lastReceiptMediaId?: string | null;
+  lastReceiptAt?: string | null;
 }
 
 export interface VerifiedEscalationPayload {
@@ -209,6 +234,11 @@ export interface VerifiedEscalationPayload {
   actionNeeded: string;
   shortClientLabel: string;
   clientMentionedFilters: boolean;
+  modalidadEntrega: DeliveryModality;
+  comprobanteRecibido: boolean;
+  paymentStatus: EscalationPaymentStatusBadge;
+  paymentStatusLabel: string;
+  isPedernalesLocal: boolean;
 }
 
 export interface PostEscalationUpdateResult {
@@ -875,7 +905,163 @@ export function buildLiveBulkPreCloseReply(params: {
 
 // ---------------------------------------------------------------------------
 // REGLA 4 — ESCALAMIENTO VERIFICADO Y HONESTO PARA EDWIN (TELEGRAM / WHATSAPP)
+// + COMPUERTA SEDE LOCAL PEDERNALES + COMPUERTA ANTI-PROMESA SIN COBRO (#115)
 // ---------------------------------------------------------------------------
+
+const PEDERNALES_LOCAL_ZONE_RX =
+  /\b(pedernales|cojim[ií]es|atahualpa|10\s+de\s+agosto|diez\s+de\s+agosto|v[ií]a\s+al\s+carmen|malec[oó]n|la\s+chorrera|pedernales\s+centro)\b/i;
+
+export function isPedernalesLocalZone(city?: string | null): boolean {
+  const clean = normalizeAscii(city || "").trim();
+  if (!clean) return false;
+  return PEDERNALES_LOCAL_ZONE_RX.test(clean);
+}
+
+export function detectDeliveryModality(params: {
+  city?: string | null;
+  text?: string | null;
+  existingModality?: DeliveryModality | null;
+}): DeliveryModality {
+  const normText = normalizeAscii(params.text || "");
+  const isLocal = isPedernalesLocalZone(params.city);
+
+  const confirmedPickupRx =
+    /\b(paso\s+(?:retirando|a\s+retirar|por\s+el\s+local)|voy\s+(?:al\s+local|a\s+retirar|a\s+la\s+tienda|retirando)|retiro\s+en\s+(?:el\s+)?(?:local|tienda|bodega)\s+(?:hoy|ahora|mas\s+tarde|con\s+(?:efectivo|tarjeta|transferencia))?|pago\s+en\s+(?:el\s+)?(?:local|caja)|voy\s+con\s+(?:efectivo|tarjeta))\b/;
+  const softPickupRx =
+    /\b(retiro\s+en\s+(?:el\s+)?(?:local|tienda|bodega)|retirar\s+en\s+(?:el\s+)?(?:local|tienda|bodega)|en\s+tienda|en\s+bodega)\b/;
+  const localDeliveryRx =
+    /\b(a\s+domicilio|entrega\s+(?:a\s+)?domicilio|delivery|envio\s+a\s+mi\s+(?:casa|taller|direccion)|me\s+(?:la|lo)\s+(?:traen|envian\s+aqui|vienen\s+a\s+instalar)|vengan\s+a\s+instalar)\b/;
+
+  if (isLocal) {
+    if (confirmedPickupRx.test(normText)) return "RETIRO_EN_LOCAL_CONFIRMADO";
+    if (softPickupRx.test(normText)) return "RETIRO_EN_LOCAL";
+    if (localDeliveryRx.test(normText)) return "ENTREGA_DOMICILIO_PEDERNALES";
+    if (
+      params.existingModality === "RETIRO_EN_LOCAL_CONFIRMADO" ||
+      params.existingModality === "RETIRO_EN_LOCAL" ||
+      params.existingModality === "ENTREGA_DOMICILIO_PEDERNALES"
+    ) {
+      return params.existingModality;
+    }
+    return "PENDIENTE";
+  }
+
+  if (params.city && normalizeAscii(params.city).trim().length > 0) {
+    return "ENVIO_NACIONAL";
+  }
+
+  if (confirmedPickupRx.test(normText)) return "RETIRO_EN_LOCAL_CONFIRMADO";
+  if (softPickupRx.test(normText)) return "RETIRO_EN_LOCAL";
+  return params.existingModality || "PENDIENTE";
+}
+
+export function resolveEscalationPaymentBadge(params: {
+  comprobanteRecibido?: boolean | null;
+  modalidadEntrega?: DeliveryModality | null;
+  orderPaymentStatus?: string | null;
+}): { status: EscalationPaymentStatusBadge; label: string } {
+  const orderPaidOrAttached =
+    params.orderPaymentStatus === "pending_verification" || params.orderPaymentStatus === "verified";
+  if (params.comprobanteRecibido || orderPaidOrAttached) {
+    return { status: "COMPROBANTE_ADJUNTO", label: "🟢 COMPROBANTE ADJUNTO" };
+  }
+  if (
+    params.modalidadEntrega === "RETIRO_EN_LOCAL" ||
+    params.modalidadEntrega === "RETIRO_EN_LOCAL_CONFIRMADO"
+  ) {
+    return { status: "PAGO_LOCAL_POR_CONFIRMAR", label: "🟡 PAGO EN LOCAL POR CONFIRMAR" };
+  }
+  return { status: "SIN_COMPROBANTE", label: "🔴 SIN COMPROBANTE" };
+}
+
+export function formatDeliveryModalityLabel(
+  modality: DeliveryModality,
+  city?: string | null
+): string {
+  switch (modality) {
+    case "RETIRO_EN_LOCAL_CONFIRMADO":
+      return "RETIRO EN LOCAL CONFIRMADO (efectivo / tarjeta / transferencia en caja)";
+    case "RETIRO_EN_LOCAL":
+      return "RETIRO EN LOCAL (efectivo / tarjeta / transferencia en caja)";
+    case "ENTREGA_DOMICILIO_PEDERNALES":
+      return "ENTREGA A DOMICILIO PEDERNALES (requiere pago confirmado previo)";
+    case "ENVIO_NACIONAL":
+      return city
+        ? `ENVÍO NACIONAL a ${city} (guía solo tras comprobante confirmado)`
+        : "ENVÍO NACIONAL (guía solo tras comprobante confirmado)";
+    default:
+      return isPedernalesLocalZone(city)
+        ? "PENDIENTE EN PEDERNALES (confirmar ¿Retiro en local o Domicilio?)"
+        : "PENDIENTE POR CONFIRMAR";
+  }
+}
+
+export function formatTimeHHMMEC(ts?: string | Date | null): string {
+  if (!ts) return "--:--";
+  const d = ts instanceof Date ? ts : new Date(String(ts));
+  if (Number.isNaN(d.getTime())) return "--:--";
+  try {
+    return new Intl.DateTimeFormat("es-EC", {
+      timeZone: "America/Guayaquil",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+  } catch {
+    return "--:--";
+  }
+}
+
+export function formatRecentTranscriptForAlert(
+  messages?: TranscriptMessageSnippet[] | null,
+  maxItems = 6
+): string {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return "• (Sin historial previo registrado todavía)";
+  }
+  const slice = messages.slice(-Math.max(1, maxItems));
+  return slice
+    .map((m) => {
+      const hhmm = formatTimeHHMMEC(m.createdAt);
+      const speaker =
+        m.role === "user"
+          ? "Cliente"
+          : m.intentTag === "human_telegram_reply" || m.intentTag === "human_admin_reply"
+          ? "Asesor"
+          : "Milo";
+      const cleanBody = String(m.content || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 210);
+      return `• [${hhmm}] ${speaker}: ${cleanBody || "(vacío)"}`;
+    })
+    .join("\n");
+}
+
+export function escapeTelegramHtml(raw: string): string {
+  return String(raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function buildEscalationInlineKeyboard(phoneDigits: string): Record<string, unknown> | undefined {
+  const digits = String(phoneDigits || "").replace(/[^\d]/g, "");
+  if (digits.length < 9) return undefined;
+  return {
+    inline_keyboard: [
+      [{ text: "📜 Ver últimos 15 msjs", callback_data: `lp:h:${digits}` }],
+      [
+        { text: "🏪 Preguntar: ¿Local o Domicilio?", callback_data: `lp:loc:${digits}` },
+        { text: "💳 Pedir Comprobante", callback_data: `lp:pay:${digits}` },
+      ],
+      [
+        { text: "✅ Aprobar Sugerido", callback_data: `lp:sug:${digits}` },
+        { text: "🤖 Devolver control a Milo", callback_data: `lp:bot:${digits}` },
+      ],
+    ],
+  };
+}
 
 function describeMissingFieldKeys(keys: string[]): string {
   const labels: Record<string, string> = {
@@ -884,6 +1070,10 @@ function describeMissingFieldKeys(keys: string[]): string {
     filtros_vehiculos: "Marca, modelo y año de vehículos (para cotizar filtros)",
     cantidades: "Cantidades y viscosidades exactas",
     flete: "Valor exacto de flete según destino y peso",
+    modalidad_entrega:
+      "Modalidad en Pedernales (¿Retiro en local con efectivo/tarjeta/transferencia o Entrega a domicilio con pago previo?)",
+    pago_en_local: "Confirmar hora de retiro y medio de pago en caja (efectivo, tarjeta o transferencia)",
+    comprobante_pago: "Comprobante de pago/transferencia (bloqueo activo antes de despachar mercadería)",
   };
   return keys.map((k) => labels[k] || k).join(" · ");
 }
@@ -902,10 +1092,30 @@ export function buildVerifiedEscalationPayload(params: {
   reasonOverride?: string;
   urgency?: "alta" | "media" | "baja";
   dispatchTimingPhrase?: string;
+  comprobanteRecibido?: boolean | null;
+  modalidadEntrega?: DeliveryModality | null;
+  orderPaymentStatus?: string | null;
 }): VerifiedEscalationPayload {
   const safeName = sanitizeCustomerName(params.customerName);
   const greetingPrefix = buildWarmEcuadorianGreeting(safeName);
-  const timing =
+  const isPedernalesLocal = isPedernalesLocalZone(params.city);
+  const modalidadEntrega = detectDeliveryModality({
+    city: params.city,
+    text: params.cleanMessage,
+    existingModality: params.modalidadEntrega ?? null,
+  });
+  const comprobanteRecibido = Boolean(
+    params.comprobanteRecibido ||
+      params.orderPaymentStatus === "pending_verification" ||
+      params.orderPaymentStatus === "verified"
+  );
+  const paymentBadge = resolveEscalationPaymentBadge({
+    comprobanteRecibido,
+    modalidadEntrega,
+    orderPaymentStatus: params.orderPaymentStatus ?? null,
+  });
+
+  const timingNational =
     params.dispatchTimingPhrase ||
     "dejarlo separado hoy en bodega y despacharlo en el primer turno hábil con foto de tu guía apenas salga a ruta";
 
@@ -918,23 +1128,27 @@ export function buildVerifiedEscalationPayload(params: {
     const internalMarginNote =
       params.bulkQuote.hiddenShippingMarkupUsd > 0
         ? ` [INTERNO EDWIN: base Pedernales ${formatUsd(params.bulkQuote.baseSubtotalUsd)} + ${formatUsd(params.bulkQuote.hiddenShippingMarkupUsd)} logístico oculto · ENVÍO GRATIS INCLUIDO]`
-        : " [Precio directo bodega Pedernales · envío gratis incluido]";
+        : " [Precio directo bodega Pedernales · sede local]";
     confirmedParts.push(
       `• Resumen: ${params.bulkQuote.compactLabel} → Total cotizado al cliente c/IVA: *${formatUsd(params.bulkQuote.subtotalUsd)}* (${params.bulkQuote.arithmeticBreakdown})${internalMarginNote}`
     );
   } else if (params.quotedTotalUsd !== null && params.quotedTotalUsd !== undefined) {
+    const scopeLabel = isPedernalesLocal
+      ? "precio sede Pedernales"
+      : "envío gratis incluido desde $35";
     confirmedParts.push(
-      `• ${params.selectedSkusLabel || "Cotización catálogo"} — Total c/IVA (envío gratis incluido desde $35): *${formatUsd(params.quotedTotalUsd)}*`
+      `• ${params.selectedSkusLabel || "Cotización catálogo"} — Total referencial c/IVA (${scopeLabel}): *${formatUsd(params.quotedTotalUsd)}*`
     );
   } else {
     confirmedParts.push(`• Solicitud cliente: "${normalizeBulkOrderText(params.cleanMessage).slice(0, 180)}"`);
   }
   if (params.city) confirmedParts.push(`• Destino confirmado: *${params.city}*`);
+  confirmedParts.push(`• Modalidad: *${formatDeliveryModalityLabel(modalidadEntrega, params.city)}*`);
   if (params.vehicleLabel) confirmedParts.push(`• Vehículo(s): *${params.vehicleLabel}*`);
   if (params.rucCedula) confirmedParts.push(`• RUC/CI: *${params.rucCedula}*`);
   if (safeName) confirmedParts.push(`• Nombre confirmado: *${safeName}*`);
 
-  // 2. Qué dato falta realmente (NO repetir cantidades si ya están en bulkQuote)
+  // 2. Qué dato falta realmente — COMPUERTA DURA ANTI-PROMESA SIN COBRO + SEDE LOCAL PEDERNALES
   const missingKeys: string[] = [];
   if (!params.city) missingKeys.push("ciudad");
   if (!safeName && !params.rucCedula) missingKeys.push("nombre_ruc");
@@ -944,11 +1158,32 @@ export function buildVerifiedEscalationPayload(params: {
   if (!params.bulkQuote && params.quotedTotalUsd == null) {
     missingKeys.push("cantidades");
   }
+  if (isPedernalesLocal) {
+    if (modalidadEntrega === "PENDIENTE") {
+      missingKeys.push("modalidad_entrega");
+    } else if (modalidadEntrega === "ENTREGA_DOMICILIO_PEDERNALES" && !comprobanteRecibido) {
+      missingKeys.push("comprobante_pago");
+    } else if (modalidadEntrega === "RETIRO_EN_LOCAL" && !comprobanteRecibido) {
+      missingKeys.push("pago_en_local");
+    }
+  } else if (!comprobanteRecibido) {
+    missingKeys.push("comprobante_pago");
+  }
 
-  const missingFieldsAsked =
-    missingKeys.length > 0
-      ? describeMissingFieldKeys(missingKeys)
-      : "Ningún dato comercial pendiente del cliente — listo para confirmar escala mayorista y despachar con envío gratis.";
+  // PROHIBICIÓN ABSOLUTA (#115): Jamás emitir "Ningún dato comercial pendiente / listo para despachar"
+  // si comprobanteRecibido === false y modalidadEntrega !== "RETIRO_EN_LOCAL_CONFIRMADO".
+  let missingFieldsAsked: string;
+  if (missingKeys.length > 0) {
+    missingFieldsAsked = describeMissingFieldKeys(missingKeys);
+  } else if (comprobanteRecibido) {
+    missingFieldsAsked =
+      "Comprobante adjunto — verificar acreditación real en Banco Pichincha antes de autorizar entrega o despacho.";
+  } else if (modalidadEntrega === "RETIRO_EN_LOCAL_CONFIRMADO") {
+    missingFieldsAsked =
+      "Retiro en local Pedernales confirmado — cobrar en caja (efectivo, tarjeta o transferencia) al entregar.";
+  } else {
+    missingFieldsAsked = describeMissingFieldKeys(["comprobante_pago"]);
+  }
 
   // 3. Motivo honesto y concreto
   const reason =
@@ -957,18 +1192,43 @@ export function buildVerifiedEscalationPayload(params: {
       ? "Flota B2B / vehículos pesados sin filtros mapeados"
       : params.bulkQuote
       ? `Pedido mayorista (${params.bulkQuote.totalUnits} canecas 20L: ${params.bulkQuote.compactLabel})`
-      : params.city && normalizeAscii(params.city) !== "pedernales"
+      : isPedernalesLocal
+      ? "Coordinar retiro en local o entrega urbana en Pedernales"
+      : params.city
       ? `Coordinar despacho nacional a ${params.city}`
       : "Atención comercial de asesor");
 
-  // 4. Mensaje humano sugerido 100% verificado contra lo que dijo el cliente
-  // PROHIBIDO mencionar filtros si el cliente NO mencionó filtros, PROHIBIDO revelar +$5 oculto y PROHIBIDO usar hashes como nombre.
+  // 4. Mensaje humano sugerido 100% verificado (CERO "foto de guía" en Pedernales, CERO despacho sin cobro)
+  const totalTxt =
+    params.bulkQuote
+      ? `${formatUsd(params.bulkQuote.subtotalUsd)} c/IVA`
+      : params.quotedTotalUsd !== null && params.quotedTotalUsd !== undefined
+      ? `${formatUsd(params.quotedTotalUsd)} c/IVA`
+      : "cotización de catálogo";
+
   let suggestedReply: string;
-  if (params.bulkQuote) {
+  if (isPedernalesLocal) {
+    // SEDE LOCAL PEDERNALES: PROHIBIDO hablar de guía interprovincial o prometer despacho sin cobro
+    if (comprobanteRecibido) {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Recibimos tu comprobante (${totalTxt}) y estamos verificando la acreditación en banco para coordinar tu entrega o retiro en Pedernales enseguida.`;
+    } else if (modalidadEntrega === "RETIRO_EN_LOCAL" || modalidadEntrega === "RETIRO_EN_LOCAL_CONFIRMADO") {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Te esperamos en nuestro local en Pedernales (Vía al Carmen, frente a la gasolinera, Lun–Sáb 08:00–18:00) para tu pedido (${totalTxt}). En caja aceptamos efectivo, tarjeta o transferencia. ¿A qué hora aproximada pasarías?`;
+    } else if (modalidadEntrega === "ENTREGA_DOMICILIO_PEDERNALES") {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Con gusto coordinamos tu entrega a domicilio en Pedernales (${totalTxt}). Para sacar la mercadería necesitamos confirmar el pago previo por transferencia (Banco Pichincha Cta. 2216090525 — Adrian Mosquera) y que nos envíes la foto del comprobante; si prefieres pagar en efectivo o tarjeta, puedes retirar directo en nuestro local (Vía al Carmen, frente a la gasolinera). ¿Cómo prefieres hacerlo?`;
+    } else {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Ya tengo tu consulta (${totalTxt}) en Pedernales. ¿Prefieres retirar en nuestro local (Vía al Carmen, frente a la gasolinera; aceptamos efectivo, tarjeta o transferencia en caja) o entrega a domicilio en Pedernales (previa confirmación de pago por transferencia)?`;
+    }
+  } else if (params.bulkQuote) {
     const orderDesc = `${params.bulkQuote.totalUnits} canecas MANNOL 20L (${params.bulkQuote.compactLabel}, total referencial ${formatUsd(params.bulkQuote.subtotalUsd)} c/IVA con ENVÍO GRATIS incluido)`;
-    const destClause = params.city
-      ? ` hacia ${params.city}`
-      : "";
+    const destClause = params.city ? ` hacia ${params.city}` : "";
     const filterClause = params.clientMentionedFilters
       ? params.vehicleLabel
         ? ` y reviso también los filtros exactos para ${params.vehicleLabel}`
@@ -982,37 +1242,45 @@ export function buildVerifiedEscalationPayload(params: {
     const closingClause =
       askParts.length > 0
         ? ` ¿Me confirmas ${askParts.join(" y ")} para enviarte la proforma oficial?`
-        : ` Enseguida te confirmo la mejor escala mayorista para ${timing}.`;
+        : comprobanteRecibido
+        ? ` Recibimos tu comprobante; apenas verifiquemos la acreditación procedemos a ${timingNational}.`
+        : ` Enseguida te confirmo la escala mayorista y datos de transferencia para, una vez recibido y verificado tu comprobante, ${timingNational}.`;
 
     suggestedReply =
       `${greetingPrefix}, soy el asesor comercial de LíderPro Pedernales. ` +
       `Ya tengo tu pedido de ${orderDesc}${destClause}${filterClause} listo para revisarte precio mayorista.${closingClause}`;
   } else {
     const cityTxt = params.city || "tu ciudad";
-    const totalTxt =
-      params.quotedTotalUsd !== null && params.quotedTotalUsd !== undefined
-        ? `${formatUsd(params.quotedTotalUsd)} c/IVA`
-        : "confirmado en catálogo";
     const filterNote =
       params.clientMentionedFilters || params.hasUnmappedHeavy
         ? " Estoy revisando los filtros exactos para tus unidades."
         : "";
-    suggestedReply =
-      `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
-      `Tu pedido (${totalTxt}, con ENVÍO GRATIS incluido a ${cityTxt}) ya está listo${filterNote} para ${timing}.`;
+    if (comprobanteRecibido) {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Recibimos tu comprobante (${totalTxt} hacia ${cityTxt}); apenas verifiquemos la acreditación procedemos a ${timingNational}.`;
+    } else {
+      suggestedReply =
+        `${greetingPrefix}, soy el asesor de LíderPro Pedernales. ` +
+        `Tu cotización (${totalTxt}, con ENVÍO GRATIS incluido a ${cityTxt}) está lista.${filterNote} ` +
+        `Para coordinar el despacho y enviarte foto de guía apenas salga, por favor confírmanos tu transferencia (Banco Pichincha Cta. 2216090525 — Adrian Mosquera) y envíanos la foto del comprobante.`;
+    }
   }
 
-  const howToHandle = params.bulkQuote
+  const howToHandle = isPedernalesLocal
+    ? `1) Cliente en sede local Pedernales: NO ofrecer guía interprovincial.\n` +
+      `2) Confirmar modalidad: Retiro en local (efectivo/tarjeta/transferencia en caja) vs Domicilio Pedernales (exigir comprobante verificado antes de sacar mercadería).`
+    : params.bulkQuote
     ? `1) Mantén coherencia con el total cotizado al cliente (${formatUsd(params.bulkQuote.subtotalUsd)} c/IVA con envío gratis incluido; base bodega ${formatUsd(params.bulkQuote.baseSubtotalUsd)}) y aplica escala mayorista real sin mencionar el ajuste logístico de $5.\n` +
-      `2) ${params.city ? `Coordina el despacho gratis a ${params.city} (sin nombrar flotas) y` : "Al recibir la ciudad de entrega,"} envía proforma oficial con factura SRI.`
+      `2) ${params.city ? `Envía proforma SRI y exige comprobante acreditado antes de despachar a ${params.city}.` : "Al recibir la ciudad de entrega, envía proforma oficial SRI y solicita comprobante previo al despacho."}`
     : `1) Revisa el resumen verificado sin contradecir precios de catálogo (envío gratis incluido desde $35).\n` +
-      `2) Coordina envío a tu ciudad / dirección acordada (sin nombrar flotas) y cierra con factura SRI.`;
+      `2) Exige comprobante verificado antes de despachar y emitir guía a ${params.city || "la ciudad acordada"}.`;
 
-  const actionNeeded = params.bulkQuote
-    ? `Validar escala mayorista sobre ${params.bulkQuote.compactLabel} (${formatUsd(params.bulkQuote.subtotalUsd)} c/IVA envío gratis incluido)${
-        params.city ? ` y coordinar despacho a ${params.city}` : " y esperar ciudad/RUC para proforma"
-      }.`
-    : `Atender ${reason}.`;
+  const actionNeeded = isPedernalesLocal
+    ? `Confirmar modalidad en Pedernales (${formatDeliveryModalityLabel(modalidadEntrega, params.city)}) y cobro (${paymentBadge.label}).`
+    : params.bulkQuote
+    ? `Validar escala mayorista sobre ${params.bulkQuote.compactLabel} (${formatUsd(params.bulkQuote.subtotalUsd)} c/IVA) y confirmar cobro (${paymentBadge.label}).`
+    : `Atender ${reason} (${paymentBadge.label}).`;
 
   return {
     reason,
@@ -1025,18 +1293,23 @@ export function buildVerifiedEscalationPayload(params: {
     actionNeeded,
     shortClientLabel: params.bulkQuote
       ? `la mejor escala mayorista y proforma para tus ${params.bulkQuote.totalUnits} canecas`
+      : isPedernalesLocal
+      ? "tu retiro en local o entrega en Pedernales"
       : params.city
-      ? `el valor exacto del envío a ${params.city}`
+      ? `el envío y cierre hacia ${params.city}`
       : "los detalles de tu pedido",
     clientMentionedFilters: params.clientMentionedFilters,
+    modalidadEntrega,
+    comprobanteRecibido,
+    paymentStatus: paymentBadge.status,
+    paymentStatusLabel: paymentBadge.label,
+    isPedernalesLocal,
   };
 }
 
 /**
- * Formatea el bloque oficial `🚨 ESCALAMIENTO MILO` con las 3 secciones obligatorias:
- *   ✅ CONFIRMADO POR CLIENTE:
- *   ❓ DATO FALTANTE QUE MILO YA LE PREGUNTÓ:
- *   💬 MENSAJE HUMANO SUGERIDO:
+ * Formatea el bloque oficial `🚨 ESCALAMIENTO MILO` (formato WhatsApp / texto plano)
+ * con estado real de cobro, modalidad, últimos 6 mensajes con hora exacta y mensaje sugerido.
  */
 export function formatVerifiedEscalationAlert(params: {
   urgency: "alta" | "media" | "baja";
@@ -1049,10 +1322,19 @@ export function formatVerifiedEscalationAlert(params: {
   missingFieldsAsked: string;
   suggestedReply: string;
   isUpdate?: boolean;
+  paymentStatusLabel?: string | null;
+  modalidadEntrega?: DeliveryModality | null;
+  recentMessages?: TranscriptMessageSnippet[] | null;
 }): string {
   const safeName = sanitizeCustomerName(params.customerName) || "Sin nombre confirmado";
   const cityLabel = params.city || "Por confirmar";
   const adTagLabel = params.adTag || "Orgánico";
+  const paymentLabel = params.paymentStatusLabel || "🔴 SIN COMPROBANTE";
+  const modalityLabel = formatDeliveryModalityLabel(
+    params.modalidadEntrega || (isPedernalesLocalZone(params.city) ? "PENDIENTE" : "ENVIO_NACIONAL"),
+    params.city
+  );
+  const transcriptBlock = formatRecentTranscriptForAlert(params.recentMessages, 6);
   const header = params.isUpdate
     ? `🔄 *ACTUALIZACIÓN ESCALAMIENTO MILO — [URGENCIA: ${params.urgency.toUpperCase()}]*`
     : `🚨 *ESCALAMIENTO MILO — [URGENCIA: ${params.urgency.toUpperCase()}]*`;
@@ -1060,10 +1342,67 @@ export function formatVerifiedEscalationAlert(params: {
   return (
     `${header}\n` +
     `*Cliente:* ${safeName} | ${params.contactRef} | ${cityLabel} | ${adTagLabel}\n` +
+    `💳 *ESTADO DE COBRO:* ${paymentLabel}\n` +
+    `📦 *MODALIDAD:* ${modalityLabel}\n` +
     `*Motivo:* ${params.reason}\n` +
     `✅ *CONFIRMADO POR CLIENTE:*\n${params.confirmedByClient}\n` +
     `❓ *DATO FALTANTE QUE MILO YA LE PREGUNTÓ:*\n• ${params.missingFieldsAsked}\n` +
+    `🗣️ *ÚLTIMOS 6 MENSAJES:*\n${transcriptBlock}\n` +
     `💬 *MENSAJE HUMANO SUGERIDO:*\n"${params.suggestedReply}"`
+  );
+}
+
+/**
+ * Versión HTML segura para Telegram Bot API (`parse_mode: "HTML"`).
+ * Inmune a `_`, `*`, `[` en textos reales de clientes y expone `Tel: 593...` para Reply nativo.
+ */
+export function formatVerifiedEscalationAlertHtml(params: {
+  urgency: "alta" | "media" | "baja";
+  customerName?: string | null;
+  phoneDigits?: string | null;
+  contactRef: string;
+  city?: string | null;
+  adTag?: string | null;
+  reason: string;
+  confirmedByClient: string;
+  missingFieldsAsked: string;
+  suggestedReply: string;
+  isUpdate?: boolean;
+  paymentStatusLabel?: string | null;
+  modalidadEntrega?: DeliveryModality | null;
+  recentMessages?: TranscriptMessageSnippet[] | null;
+  isSandboxTest?: boolean;
+}): string {
+  const safeName = sanitizeCustomerName(params.customerName) || "Sin nombre confirmado";
+  const cityLabel = params.city || "Por confirmar";
+  const adTagLabel = params.adTag || "Orgánico";
+  const paymentLabel = params.paymentStatusLabel || "🔴 SIN COMPROBANTE";
+  const modalityLabel = formatDeliveryModalityLabel(
+    params.modalidadEntrega || (isPedernalesLocalZone(params.city) ? "PENDIENTE" : "ENVIO_NACIONAL"),
+    params.city
+  );
+  const transcriptBlock = formatRecentTranscriptForAlert(params.recentMessages, 6);
+  const testPrefix = params.isSandboxTest ? "🧪 [PRUEBA CONTROLADA — NO ENVÍA A CLIENTA REAL]\n" : "";
+  const header = params.isUpdate
+    ? `🔄 <b>ACTUALIZACIÓN ESCALAMIENTO MILO — [URGENCIA: ${escapeTelegramHtml(params.urgency.toUpperCase())}]</b>`
+    : `🚨 <b>ESCALAMIENTO MILO — [URGENCIA: ${escapeTelegramHtml(params.urgency.toUpperCase())}]</b>`;
+  const phoneLine = params.phoneDigits
+    ? `<code>${escapeTelegramHtml(params.phoneDigits)}</code>`
+    : escapeTelegramHtml(params.contactRef);
+
+  const cleanConfirmed = params.confirmedByClient.replace(/\*/g, "");
+
+  return (
+    `${testPrefix}${header}\n` +
+    `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> ${phoneLine} | ${escapeTelegramHtml(cityLabel)} | ${escapeTelegramHtml(adTagLabel)}\n` +
+    `💳 <b>ESTADO DE COBRO:</b> ${escapeTelegramHtml(paymentLabel)}\n` +
+    `📦 <b>MODALIDAD:</b> ${escapeTelegramHtml(modalityLabel)}\n` +
+    `<b>Motivo:</b> ${escapeTelegramHtml(params.reason)}\n\n` +
+    `✅ <b>CONFIRMADO POR CLIENTE:</b>\n${escapeTelegramHtml(cleanConfirmed)}\n\n` +
+    `❓ <b>DATO FALTANTE / BLOQUEO:</b>\n• ${escapeTelegramHtml(params.missingFieldsAsked)}\n\n` +
+    `🗣️ <b>ÚLTIMOS 6 MENSAJES:</b>\n${escapeTelegramHtml(transcriptBlock)}\n\n` +
+    `💬 <b>MENSAJE HUMANO SUGERIDO:</b>\n"${escapeTelegramHtml(params.suggestedReply)}"\n\n` +
+    `<i>↩️ Haz Responder (Reply) a esta tarjeta para contestar directo desde WhatsApp Oficial de LíderPro (pausa a Milo 2h).</i>`
   );
 }
 
@@ -1105,6 +1444,12 @@ export function processPostEscalationPartialData(params: {
     postEscalationReplyCount: Number(params.existingContext?.postEscalationReplyCount || 0),
     lastRefreshedAt: params.existingContext?.lastRefreshedAt ?? null,
     lastHumanInterventionAt: params.existingContext?.lastHumanInterventionAt ?? null,
+    modalidadEntrega: params.existingContext?.modalidadEntrega ?? null,
+    comprobanteRecibido: Boolean(params.existingContext?.comprobanteRecibido),
+    paymentStatus: params.existingContext?.paymentStatus ?? null,
+    lastSuggestedReply: params.existingContext?.lastSuggestedReply ?? null,
+    lastReceiptMediaId: params.existingContext?.lastReceiptMediaId ?? null,
+    lastReceiptAt: params.existingContext?.lastReceiptAt ?? null,
   };
 
   const newFieldKeys: string[] = [];
@@ -1221,6 +1566,22 @@ export function processPostEscalationPartialData(params: {
     }
   }
 
+  // 6B. Modalidad de entrega en Pedernales (Retiro en local vs Domicilio)
+  const detectedModality = detectDeliveryModality({
+    city: updatedCity,
+    text,
+    existingModality: prevCtx.modalidadEntrega ?? null,
+  });
+  if (
+    isPedernalesLocalZone(updatedCity) &&
+    detectedModality !== "PENDIENTE" &&
+    detectedModality !== prevCtx.modalidadEntrega
+  ) {
+    prevCtx.modalidadEntrega = detectedModality;
+    prevCtx.collectedFields.modalidad = detectedModality;
+    newFieldKeys.push("modalidad_entrega");
+  }
+
   const hasNewData = newFieldKeys.length > 0;
 
   const updatedEscalation = buildVerifiedEscalationPayload({
@@ -1234,8 +1595,14 @@ export function processPostEscalationPartialData(params: {
     selectedSkusLabel: activeBulkQuote?.compactLabel ?? prevCtx.confirmedSummary,
     clientMentionedFilters,
     dispatchTimingPhrase: params.dispatchTimingPhrase,
+    comprobanteRecibido: prevCtx.comprobanteRecibido,
+    modalidadEntrega: prevCtx.modalidadEntrega ?? detectedModality,
   });
 
+  prevCtx.modalidadEntrega = updatedEscalation.modalidadEntrega;
+  prevCtx.comprobanteRecibido = updatedEscalation.comprobanteRecibido;
+  prevCtx.paymentStatus = updatedEscalation.paymentStatus;
+  prevCtx.lastSuggestedReply = updatedEscalation.suggestedReply;
   prevCtx.askedMissingFields = updatedEscalation.missingFieldKeys;
   if (hasNewData) {
     prevCtx.lastRefreshedAt = new Date().toISOString();

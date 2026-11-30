@@ -6,15 +6,24 @@ import { OFFICIAL_BANK_ACCOUNT } from "@/data/businessConfig";
 import { META_CONFIG } from "@/data/metaConfig";
 import {
   AFTER_HOURS_DISPATCH_PHRASE,
+  HUMAN_TAKEOVER_DEFAULT_MS,
+  isPedernalesLocalCity,
   isWithinSameDayDispatchWindowEC,
   sanitizeMiloLogisticsText,
 } from "@/lib/miloLogisticsPolicy";
 import {
+  buildEscalationInlineKeyboard,
   buildWarmEcuadorianGreeting,
   formatVerifiedEscalationAlert,
+  formatVerifiedEscalationAlertHtml,
+  resolveEscalationPaymentBadge,
   sanitizeCustomerName,
+  type DeliveryModality,
   type EscalationContextSnapshot,
+  type TranscriptMessageSnippet,
 } from "@/lib/miloB2bCloser";
+
+export { buildEscalationInlineKeyboard };
 import type { MiloHumanizerState, SalesCloseStatus } from "@/lib/miloHumanizerV2";
 
 export type { SalesCloseStatus };
@@ -158,6 +167,7 @@ export interface CustomerRecord {
   escalationSummary?: string | null;
   escalationUrgency?: EscalationUrgency | null;
   escalatedAt?: string | null;
+  humanTakeoverUntil?: string | null;
   salesCloseStatus?: SalesCloseStatus;
   closedPaidUsd?: number;
   closedPaidAt?: string | null;
@@ -468,6 +478,7 @@ async function getPool(): Promise<Pool | null> {
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS escalation_summary TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS escalation_urgency TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS escalated_at TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS human_takeover_until TIMESTAMPTZ;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS ad_id TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS ad_tag TEXT;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS ctwa_clid TEXT;
@@ -632,6 +643,7 @@ function mapPgCustomerRow(row: Record<string, unknown>): CustomerRecord {
     escalationSummary: typeof row.escalation_summary === "string" ? row.escalation_summary : null,
     escalationUrgency,
     escalatedAt: row.escalated_at ? new Date(String(row.escalated_at)).toISOString() : null,
+    humanTakeoverUntil: row.human_takeover_until ? new Date(String(row.human_takeover_until)).toISOString() : null,
     salesCloseStatus,
     closedPaidUsd: row.closed_paid_usd !== null && row.closed_paid_usd !== undefined ? Number(row.closed_paid_usd) : 0,
     closedPaidAt: row.closed_paid_at ? new Date(String(row.closed_paid_at)).toISOString() : null,
@@ -737,27 +749,83 @@ function mapPgOrderRow(row: Record<string, unknown>): OrderRecord {
   };
 }
 
-export async function sendTelegramAlert(text: string): Promise<boolean> {
+export interface TelegramAlertOptions {
+  parseMode?: "Markdown" | "HTML";
+  replyMarkup?: Record<string, unknown>;
+}
+
+export async function sendTelegramAlert(text: string, opts?: TelegramAlertOptions): Promise<boolean> {
   const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = (process.env.TELEGRAM_CHAT_ID || "").trim();
   if (!token || !chatId || !text.trim()) return false;
 
   try {
+    const payload: Record<string, unknown> = {
+      chat_id: chatId,
+      text: text.slice(0, 3950),
+      parse_mode: opts?.parseMode || "Markdown",
+      disable_web_page_preview: true,
+    };
+    if (opts?.replyMarkup) {
+      payload.reply_markup = opts.replyMarkup;
+    }
     const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: text.slice(0, 3900),
-        parse_mode: "Markdown",
-        disable_web_page_preview: true,
-      }),
-      signal: AbortSignal.timeout(3500),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     });
     return resp.ok;
   } catch {
     return false;
   }
+}
+
+export async function sendTelegramMediaAlert(params: {
+  buffer: Buffer;
+  mimeType: string;
+  filename: string;
+  captionHtml: string;
+  replyMarkup?: Record<string, unknown>;
+}): Promise<boolean> {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || "").trim();
+  if (!token || !chatId) return false;
+
+  const isImage = /^image\/(jpeg|jpg|png|webp)$/i.test(params.mimeType || "");
+  const tryUpload = async (method: "sendPhoto" | "sendDocument", fieldName: "photo" | "document"): Promise<boolean> => {
+    try {
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      const blob = new Blob([new Uint8Array(params.buffer)], {
+        type: params.mimeType || "application/octet-stream",
+      });
+      form.append(fieldName, blob, params.filename || (isImage ? "comprobante.jpg" : "comprobante.pdf"));
+      form.append("caption", params.captionHtml.slice(0, 1000));
+      form.append("parse_mode", "HTML");
+      if (params.replyMarkup) {
+        form.append("reply_markup", JSON.stringify(params.replyMarkup));
+      }
+      const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(10000),
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  if (isImage) {
+    if (await tryUpload("sendPhoto", "photo")) return true;
+  }
+  if (await tryUpload("sendDocument", "document")) return true;
+
+  return sendTelegramAlert(params.captionHtml, {
+    parseMode: "HTML",
+    replyMarkup: params.replyMarkup,
+  });
 }
 
 export async function getCustomer(phoneOrSession: string): Promise<CustomerRecord | null> {
@@ -771,7 +839,7 @@ export async function getCustomer(phoneOrSession: string): Promise<CustomerRecor
         `SELECT phone_or_session, name, active_vehicle, city, customer_type, last_quote, commercial_state,
                 ad_id, ad_tag, ctwa_clid, ad_headline, funnel_stage, last_followup_at, followup_count,
                 needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at,
-                sales_close_status, closed_paid_usd, closed_paid_at,
+                human_takeover_until, sales_close_status, closed_paid_usd, closed_paid_at,
                 last_inbound_nonce, last_inbound_at, last_claimed_nonce, last_replied_message_id, updated_at
          FROM customers WHERE phone_or_session = $1 LIMIT 1`,
         [key]
@@ -1866,6 +1934,10 @@ export async function flagCustomerHumanEscalation(input: {
   actionNeeded?: string | null;
   howToHandle?: string | null;
   suggestedReply?: string | null;
+  paymentStatusLabel?: string | null;
+  modalidadEntrega?: DeliveryModality | null;
+  comprobanteRecibido?: boolean | null;
+  recentMessages?: TranscriptMessageSnippet[] | null;
   sendLiveAlerts?: boolean;
   isUpdate?: boolean;
   forceRefresh?: boolean;
@@ -1967,17 +2039,50 @@ export async function flagCustomerHumanEscalation(input: {
   const digits = extractWaDigitsFromSession(key, input.customerPhone);
   const maskedPhone = maskWaDigitsForLog(digits, key);
   const clientContactPrivate = digits ? `https://wa.me/${digits}` : key;
+  const isPedernalesLocal = isPedernalesLocalCity(input.city);
   const quotedLine = [input.vehicleLabel, input.quotedSummary || safeSummary].filter(Boolean).join(" | ");
   const confirmedBlock =
     input.confirmedByClient?.trim() || `• ${quotedLine || "Consulta en curso"}`;
   const missingBlock =
     input.missingFieldsAsked?.trim() ||
     input.actionNeeded?.trim() ||
-    "Ciudad/sector de entrega y datos de facturación SRI";
+    (isPedernalesLocal
+      ? "Modalidad en Pedernales (¿Retiro en local con efectivo/tarjeta/transferencia o Entrega a domicilio con pago previo?) · Comprobante de pago"
+      : "Comprobante de transferencia (obligatorio antes de despachar y emitir guía)");
   const suggestedLine = sanitizeMiloLogisticsText(
     input.suggestedReply?.trim() ||
-      `${buildWarmEcuadorianGreeting(safeCustomerName)}, soy el asesor de LíderPro Pedernales. Ya revisé tu consulta completa para confirmarte el dato exacto y dejar listo tu pedido.`
+      (isPedernalesLocal
+        ? `${buildWarmEcuadorianGreeting(safeCustomerName)}, soy el asesor de LíderPro Pedernales. ¿Prefieres retirar en nuestro local (Vía al Carmen, frente a la gasolinera; aceptamos efectivo, tarjeta o transferencia) o entrega a domicilio en Pedernales (previo pago por transferencia)?`
+        : `${buildWarmEcuadorianGreeting(safeCustomerName)}, soy el asesor de LíderPro Pedernales. Ya revisé tu consulta completa para confirmarte el detalle y coordinar tu transferencia antes del despacho.`),
+    new Date(),
+    { isPedernalesLocal }
   );
+
+  let recentMessages: TranscriptMessageSnippet[] = Array.isArray(input.recentMessages)
+    ? input.recentMessages
+    : [];
+  if (recentMessages.length === 0) {
+    try {
+      const dbMsgs = await getRecentMessages(key, 6);
+      recentMessages = dbMsgs.map((m) => ({
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+        intentTag: m.intentTag,
+      }));
+    } catch {
+      recentMessages = [];
+    }
+  }
+
+  const modalidadEntrega: DeliveryModality =
+    input.modalidadEntrega || (isPedernalesLocal ? "PENDIENTE" : "ENVIO_NACIONAL");
+  const paymentBadge = input.paymentStatusLabel
+    ? input.paymentStatusLabel
+    : resolveEscalationPaymentBadge({
+        comprobanteRecibido: Boolean(input.comprobanteRecibido),
+        modalidadEntrega,
+      }).label;
 
   const buildAlertBody = (contactRef: string): string =>
     formatVerifiedEscalationAlert({
@@ -1991,7 +2096,27 @@ export async function flagCustomerHumanEscalation(input: {
       missingFieldsAsked: missingBlock,
       suggestedReply: suggestedLine,
       isUpdate: input.isUpdate,
+      paymentStatusLabel: paymentBadge,
+      modalidadEntrega,
+      recentMessages,
     });
+
+  const telegramHtmlBody = formatVerifiedEscalationAlertHtml({
+    urgency: safeUrgency,
+    customerName: safeCustomerName,
+    phoneDigits: digits || null,
+    contactRef: clientContactPrivate,
+    city: input.city,
+    adTag: input.adTag,
+    reason: safeReason,
+    confirmedByClient: confirmedBlock,
+    missingFieldsAsked: missingBlock,
+    suggestedReply: suggestedLine,
+    isUpdate: input.isUpdate,
+    paymentStatusLabel: paymentBadge,
+    modalidadEntrega,
+    recentMessages,
+  });
 
   const privateAlertText = buildAlertBody(clientContactPrivate);
   const alertPreviewMasked = buildAlertBody(maskedPhone);
@@ -2001,15 +2126,64 @@ export async function flagCustomerHumanEscalation(input: {
   if (allowLiveAlerts && !debounced) {
     escalationAlertDebounce.set(key, { reasonKey, sentAtMs: nowMs });
     const adminPhone = (process.env.ADMIN_NOTIFY_PHONE || "").replace(/[^\d]/g, "");
+    const inlineKeyboard = buildEscalationInlineKeyboard(digits);
     const [waOk, tgOk] = await Promise.all([
       adminPhone ? sendWhatsAppTextDirect(adminPhone, privateAlertText) : Promise.resolve(false),
-      sendTelegramAlert(alertPreviewMasked),
+      sendTelegramAlert(telegramHtmlBody, {
+        parseMode: "HTML",
+        replyMarkup: inlineKeyboard,
+      }),
     ]);
     adminWaSent = waOk;
     telegramSent = tgOk;
   }
 
   return { ok: true, adminWaSent, telegramSent, debounced, alertPreviewMasked };
+}
+
+export async function setCustomerHumanTakeover(
+  phoneOrSession: string,
+  durationMs: number = HUMAN_TAKEOVER_DEFAULT_MS
+): Promise<{ ok: boolean; humanTakeoverUntil: string }> {
+  const key = phoneOrSession.trim();
+  const safeMs = Math.max(60_000, Math.min(24 * 60 * 60 * 1000, Number(durationMs) || HUMAN_TAKEOVER_DEFAULT_MS));
+  const untilIso = new Date(Date.now() + safeMs).toISOString();
+  const nowIso = new Date().toISOString();
+  if (!key) return { ok: false, humanTakeoverUntil: untilIso };
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `INSERT INTO customers (phone_or_session, needs_human, human_takeover_until, updated_at)
+         VALUES ($1, TRUE, $2::timestamptz, NOW())
+         ON CONFLICT (phone_or_session) DO UPDATE SET
+           needs_human = TRUE,
+           human_takeover_until = $2::timestamptz,
+           commercial_state = jsonb_set(
+             COALESCE(customers.commercial_state, '{}'::jsonb),
+             '{escalationContext,lastHumanInterventionAt}',
+             to_jsonb($3::text),
+             true
+           ),
+           updated_at = NOW()`,
+        [key, untilIso, nowIso]
+      );
+      return { ok: true, humanTakeoverUntil: untilIso };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] setCustomerHumanTakeover fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  if (store.customers[key]) {
+    store.customers[key].needsHuman = true;
+    store.customers[key].humanTakeoverUntil = untilIso;
+    store.customers[key].updatedAt = nowIso;
+    persistFallbackStore(store);
+    return { ok: true, humanTakeoverUntil: untilIso };
+  }
+  return { ok: false, humanTakeoverUntil: untilIso };
 }
 
 export async function resolveCustomerHumanEscalation(phoneOrSession: string): Promise<{ ok: boolean }> {
@@ -2026,6 +2200,12 @@ export async function resolveCustomerHumanEscalation(phoneOrSession: string): Pr
              escalation_summary = NULL,
              escalation_urgency = NULL,
              escalated_at = NULL,
+             human_takeover_until = NULL,
+             commercial_state = CASE
+               WHEN commercial_state ? 'escalationContext' THEN
+                 commercial_state #- '{escalationContext,lastHumanInterventionAt}'
+               ELSE commercial_state
+             END,
              updated_at = NOW()
          WHERE phone_or_session = $1`,
         [key]
@@ -2043,6 +2223,7 @@ export async function resolveCustomerHumanEscalation(phoneOrSession: string): Pr
     store.customers[key].escalationSummary = null;
     store.customers[key].escalationUrgency = null;
     store.customers[key].escalatedAt = null;
+    store.customers[key].humanTakeoverUntil = null;
     persistFallbackStore(store);
     return { ok: true };
   }

@@ -1448,6 +1448,8 @@ export async function executeMiloToolCall(
       reasonOverride: motivo,
       urgency,
       dispatchTimingPhrase: getDispatchTimingPhraseEC(),
+      comprobanteRecibido: Boolean(ctx.commercialState.escalationContext?.comprobanteRecibido),
+      modalidadEntrega: ctx.commercialState.escalationContext?.modalidadEntrega ?? null,
     });
 
     ctx.commercialState.escalationContext = {
@@ -1465,7 +1467,12 @@ export async function executeMiloToolCall(
         ...(ctx.city ? { ciudad: ctx.city } : {}),
         ...(safeName ? { nombre: safeName } : {}),
         ...(ctx.rucCedula ? { ruc: ctx.rucCedula } : {}),
+        modalidad: verified.modalidadEntrega,
       },
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
+      paymentStatus: verified.paymentStatus,
+      lastSuggestedReply: verified.suggestedReply,
       postEscalationReplyCount: 0,
       lastRefreshedAt: new Date().toISOString(),
     };
@@ -1486,6 +1493,9 @@ export async function executeMiloToolCall(
       actionNeeded: verified.actionNeeded,
       howToHandle: verified.howToHandle,
       suggestedReply: verified.suggestedReply,
+      paymentStatusLabel: verified.paymentStatusLabel,
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
       sendLiveAlerts: ctx.sendLiveAlerts !== false,
     });
 

@@ -8,16 +8,19 @@ import {
   generateAndSaveWeeklyAudit,
   getAdminDashboardSnapshot,
   getCustomer,
+  getRecentMessages,
   insertMessage,
   rejectOrderPayment,
   resolveCustomerHumanEscalation,
   sendWhatsAppTextDirect,
+  setCustomerHumanTakeover,
   updateOrderStatus,
   upsertCustomer,
   type ChannelType,
   type OrderStatus,
 } from "@/lib/hermesDb";
 import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
+import { isPedernalesLocalCity, sanitizeMiloLogisticsText } from "@/lib/miloLogisticsPolicy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -85,6 +88,49 @@ export async function GET(req: NextRequest) {
       const onlyFix = searchParams.get("onlyFix") === "1" || searchParams.get("onlyFix") === "true";
       const dashboard = await getAdminDashboardSnapshot({ channel, onlyFix, days });
       return NextResponse.json({ ok: true, dashboard }, { status: 200 });
+    }
+
+    if (view === "history") {
+      const rawSession = (searchParams.get("sessionId") || "").trim();
+      const phoneRaw = (searchParams.get("phone") || "").replace(/[^\d]/g, "");
+      const sessionId = rawSession || (phoneRaw ? `wa:${phoneRaw}` : "");
+      if (!sessionId) {
+        return NextResponse.json({ ok: false, error: "Se requiere 'sessionId' o 'phone'." }, { status: 400 });
+      }
+      const limitRaw = Number(searchParams.get("limit") || "15");
+      const limit = Math.max(1, Math.min(30, Number.isFinite(limitRaw) ? limitRaw : 15));
+      const [customer, messages] = await Promise.all([
+        getCustomer(sessionId),
+        getRecentMessages(sessionId, limit),
+      ]);
+      return NextResponse.json(
+        {
+          ok: true,
+          sessionId,
+          customer: customer
+            ? {
+                name: customer.name,
+                city: customer.city,
+                needsHuman: Boolean(customer.needsHuman),
+                humanTakeoverUntil: customer.humanTakeoverUntil ?? null,
+                adTag: customer.adTag ?? null,
+                salesCloseStatus: customer.salesCloseStatus ?? "OPEN",
+                modalidadEntrega: customer.commercialState?.escalationContext?.modalidadEntrega ?? null,
+                comprobanteRecibido: Boolean(customer.commercialState?.escalationContext?.comprobanteRecibido),
+                paymentStatus: customer.commercialState?.escalationContext?.paymentStatus ?? null,
+                lastSuggestedReply: customer.commercialState?.escalationContext?.lastSuggestedReply ?? null,
+              }
+            : null,
+          messages: messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            intentTag: m.intentTag,
+            createdAt: m.createdAt,
+          })),
+        },
+        { status: 200 }
+      );
     }
 
     const notifyTelegram =
@@ -158,7 +204,93 @@ export async function PATCH(req: NextRequest) {
       quotedTotalUsd?: number | null;
       confirmedUsd?: number;
       intentTag?: string;
+      pauseHours?: number;
+      dryRun?: boolean;
+      fallbackMessage?: string;
     };
+
+    if (body.action === "telegram_bridge_reply" || body.action === "telegram_send_suggested") {
+      const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      if (!targetSession) {
+        return NextResponse.json({ ok: false, error: "Se requiere 'sessionId'." }, { status: 400 });
+      }
+      const existing = await getCustomer(targetSession);
+      const isPedernales = isPedernalesLocalCity(existing?.city);
+      let replyText = typeof body.message === "string" ? body.message.trim() : "";
+      if (body.action === "telegram_send_suggested" && !replyText) {
+        const storedSuggested = existing?.commercialState?.escalationContext?.lastSuggestedReply || "";
+        replyText = (storedSuggested || body.fallbackMessage || "").trim();
+      }
+      if (!replyText) {
+        return NextResponse.json(
+          { ok: false, error: "No hay mensaje para enviar ('message' o 'lastSuggestedReply' vacío)." },
+          { status: 400 }
+        );
+      }
+
+      if (body.action === "telegram_send_suggested") {
+        replyText = sanitizeMiloLogisticsText(replyText, new Date(), { isPedernalesLocal: isPedernales });
+      }
+
+      const pauseHoursRaw = Number(body.pauseHours ?? 2);
+      const pauseHours = Number.isFinite(pauseHoursRaw) ? Math.max(0.25, Math.min(24, pauseHoursRaw)) : 2;
+      const dryRun = Boolean(body.dryRun);
+      const waTarget = targetSession.startsWith("wa:") ? targetSession.slice(3).replace(/[^\d]/g, "") : "";
+      const whatsappSent = dryRun
+        ? true
+        : waTarget
+        ? await sendWhatsAppTextDirect(waTarget, replyText)
+        : false;
+
+      let humanTakeoverUntil: string | null = null;
+      if (whatsappSent && !dryRun) {
+        const takeover = await setCustomerHumanTakeover(targetSession, pauseHours * 60 * 60 * 1000);
+        humanTakeoverUntil = takeover.humanTakeoverUntil;
+        await insertMessage({
+          sessionId: targetSession,
+          channel: "whatsapp",
+          role: "assistant",
+          content: replyText,
+          intentTag: body.intentTag || "human_telegram_reply",
+          adId: existing?.adId ?? null,
+          adTag: existing?.adTag ?? null,
+          ctwaClid: existing?.ctwaClid ?? null,
+        });
+      }
+
+      return NextResponse.json(
+        {
+          ok: whatsappSent,
+          sessionId: targetSession,
+          customerName: existing?.name || null,
+          city: existing?.city || null,
+          sentText: replyText,
+          whatsappSent,
+          dryRun,
+          humanTakeoverUntil,
+          pauseHours,
+        },
+        { status: whatsappSent ? 200 : 502 }
+      );
+    }
+
+    if (body.action === "telegram_return_to_milo") {
+      const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      if (!targetSession) {
+        return NextResponse.json({ ok: false, error: "Se requiere 'sessionId'." }, { status: 400 });
+      }
+      const existing = await getCustomer(targetSession);
+      const res = await resolveCustomerHumanEscalation(targetSession);
+      return NextResponse.json(
+        {
+          ok: true,
+          sessionId: targetSession,
+          customerName: existing?.name || null,
+          returnedToMilo: res.ok,
+        },
+        { status: 200 }
+      );
+    }
 
     if (body.action === "confirm_close_paid") {
       const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";

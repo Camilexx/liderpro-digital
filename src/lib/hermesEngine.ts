@@ -621,6 +621,8 @@ function evaluateDeterministicEscalationSignal(params: {
   bulkQuote?: BulkCatalogQuote | null;
   clientMentionedFilters?: boolean;
   rucCedula?: string | null;
+  comprobanteRecibido?: boolean;
+  modalidadEntrega?: import("@/lib/miloB2bCloser").DeliveryModality | null;
 }): {
   reason: string;
   urgency: EscalationUrgency;
@@ -631,6 +633,10 @@ function evaluateDeterministicEscalationSignal(params: {
   actionNeeded: string;
   howToHandle: string;
   suggestedReply: string;
+  modalidadEntrega: import("@/lib/miloB2bCloser").DeliveryModality;
+  comprobanteRecibido: boolean;
+  paymentStatus: import("@/lib/miloB2bCloser").EscalationPaymentStatusBadge;
+  paymentStatusLabel: string;
 } | null {
   const norm = normalizeBulkOrderText(params.cleanMessage);
 
@@ -714,6 +720,8 @@ function evaluateDeterministicEscalationSignal(params: {
       reasonOverride: "Caso urgente / solicitud directa de atención humana",
       urgency: "alta",
       dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: params.modalidadEntrega ?? null,
     });
     return {
       reason: verified.reason,
@@ -725,6 +733,10 @@ function evaluateDeterministicEscalationSignal(params: {
       actionNeeded: verified.actionNeeded,
       howToHandle: verified.howToHandle,
       suggestedReply: verified.suggestedReply,
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
+      paymentStatus: verified.paymentStatus,
+      paymentStatusLabel: verified.paymentStatusLabel,
     };
   }
 
@@ -742,6 +754,8 @@ function evaluateDeterministicEscalationSignal(params: {
       hasUnmappedHeavy,
       urgency: "alta",
       dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: params.modalidadEntrega ?? null,
     });
     return {
       reason: verified.reason,
@@ -753,6 +767,10 @@ function evaluateDeterministicEscalationSignal(params: {
       actionNeeded: verified.actionNeeded,
       howToHandle: verified.howToHandle,
       suggestedReply: verified.suggestedReply,
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
+      paymentStatus: verified.paymentStatus,
+      paymentStatusLabel: verified.paymentStatusLabel,
     };
   }
 
@@ -777,6 +795,8 @@ function evaluateDeterministicEscalationSignal(params: {
       reasonOverride: `Confirmar flete exacto a ${cityLabel}`,
       urgency: "alta",
       dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: params.modalidadEntrega ?? null,
     });
     return {
       reason: `Confirmar flete exacto a ${cityLabel}`,
@@ -787,7 +807,11 @@ function evaluateDeterministicEscalationSignal(params: {
       missingFieldKeys: verified.missingFieldKeys,
       actionNeeded: `Confirmar valor exacto de flete a ${cityLabel} para ${vehicleLabel || "el kit"} (producto ${totalTxt}).`,
       howToHandle: neutralCopy.howToHandle,
-      suggestedReply: neutralCopy.suggestedReply,
+      suggestedReply: verified.suggestedReply,
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
+      paymentStatus: verified.paymentStatus,
+      paymentStatusLabel: verified.paymentStatusLabel,
     };
   }
 
@@ -805,6 +829,8 @@ function evaluateDeterministicEscalationSignal(params: {
       reasonOverride: "Solicitud de descuento especial o excepción de pago",
       urgency: "media",
       dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: params.modalidadEntrega ?? null,
     });
     return {
       reason: "Solicitud de descuento especial o excepción de pago",
@@ -818,6 +844,10 @@ function evaluateDeterministicEscalationSignal(params: {
         `1) Revisa el historial del cliente y el margen del pedido antes de aprobar excepciones.\n` +
         `2) Responde resaltando garantía original, factura SRI y seguimiento de envío.`,
       suggestedReply: verified.suggestedReply,
+      modalidadEntrega: verified.modalidadEntrega,
+      comprobanteRecibido: verified.comprobanteRecibido,
+      paymentStatus: verified.paymentStatus,
+      paymentStatusLabel: verified.paymentStatusLabel,
     };
   }
 
@@ -1338,6 +1368,8 @@ export async function generateHermesReply(
       bulkQuote,
       clientMentionedFilters,
       rucCedula,
+      comprobanteRecibido: Boolean(prevState.escalationContext?.comprobanteRecibido),
+      modalidadEntrega: prevState.escalationContext?.modalidadEntrega ?? null,
     });
     if (detEsc) {
       const quotedSummary = bulkQuote
@@ -1363,10 +1395,26 @@ export async function generateHermesReply(
           ...(toolCtx.city ? { ciudad: toolCtx.city } : {}),
           ...(toolCtx.customerName ? { nombre: toolCtx.customerName } : {}),
           ...(rucCedula ? { ruc: rucCedula } : {}),
+          modalidad: detEsc.modalidadEntrega,
         },
+        modalidadEntrega: detEsc.modalidadEntrega,
+        comprobanteRecibido: detEsc.comprobanteRecibido,
+        paymentStatus: detEsc.paymentStatus,
+        lastSuggestedReply: detEsc.suggestedReply,
         postEscalationReplyCount: 0,
         lastRefreshedAt: new Date().toISOString(),
       };
+
+      const escTranscript = [
+        ...dbHistory.slice(-5).map((m) => ({
+          role: m.role,
+          content: m.content,
+          createdAt: m.createdAt,
+          intentTag: m.intentTag,
+        })),
+        { role: "user" as const, content: cleanMessage, createdAt: new Date().toISOString(), intentTag: null },
+        { role: "assistant" as const, content: finalReply, createdAt: new Date().toISOString(), intentTag: "escalamiento_humano" },
+      ].slice(-6);
 
       const esc = await flagCustomerHumanEscalation({
         phoneOrSession: sessionId,
@@ -1384,6 +1432,10 @@ export async function generateHermesReply(
         actionNeeded: detEsc.actionNeeded,
         howToHandle: detEsc.howToHandle,
         suggestedReply: detEsc.suggestedReply,
+        paymentStatusLabel: detEsc.paymentStatusLabel,
+        modalidadEntrega: detEsc.modalidadEntrega,
+        comprobanteRecibido: detEsc.comprobanteRecibido,
+        recentMessages: escTranscript,
         sendLiveAlerts: shouldPersist,
       });
       toolCtx.escalatedToHuman = true;

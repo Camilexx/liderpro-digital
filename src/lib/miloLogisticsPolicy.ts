@@ -17,32 +17,65 @@ export const AFTER_HOURS_DISPATCH_PHRASE =
 export const SAME_DAY_DISPATCH_PHRASE = "despacharlo hoy mismo con foto de tu guía apenas salga a ruta";
 
 export const HUMAN_ESCALATION_MUTE_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const HUMAN_TAKEOVER_DEFAULT_MS = 2 * 60 * 60 * 1000;
+
+const PEDERNALES_LOCAL_ZONES_RX =
+  /\b(pedernales|cojim[ií]es|atahualpa|10\s+de\s+agosto|diez\s+de\s+agosto|v[ií]a\s+al\s+carmen|malec[oó]n|la\s+chorrera|pedernales\s+centro)\b/i;
+
+/**
+ * True cuando la ciudad/sector corresponde a sede local Pedernales o zonas urbanas cercanas.
+ * En zona local está PROHIBIDO hablar de "foto de guía" o "despacho interprovincial".
+ */
+export function isPedernalesLocalCity(city?: string | null): boolean {
+  const raw = String(city || "").trim();
+  if (!raw) return false;
+  const ascii = raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  return PEDERNALES_LOCAL_ZONES_RX.test(ascii);
+}
 
 export interface HumanMuteState {
   needsHuman?: boolean | null;
   escalatedAt?: string | Date | null;
   lastHumanInterventionAt?: string | Date | null;
+  humanTakeoverUntil?: string | Date | null;
 }
 
 export interface HumanMuteVerdict {
   muted: boolean;
   reason: string | null;
+  humanTakeoverActive?: boolean;
 }
 
 /**
  * HUMAN_ESCALATION_MUTE_LOCK:
- * Bloquea 100% cualquier respuesta automática o seguimiento si la sesión tiene escalamiento activo
- * o recibió escalamiento/intervención manual en las últimas 24h (jamás pisar una venta caliente).
+ * Bloquea 100% cualquier respuesta automática o seguimiento si la sesión tiene escalamiento activo,
+ * intervención humana reciente (24h) o `human_takeover` activo desde Telegram (2h).
  */
 export function evaluateHumanEscalationMuteLock(
   state: HumanMuteState | null | undefined,
   now: Date = new Date()
 ): HumanMuteVerdict {
-  if (!state) return { muted: false, reason: null };
-  if (state.needsHuman === true) {
-    return { muted: true, reason: "HUMAN_ESCALATION_MUTE_LOCK:needs_human_active" };
-  }
+  if (!state) return { muted: false, reason: null, humanTakeoverActive: false };
   const nowMs = now.getTime();
+  if (state.humanTakeoverUntil) {
+    const untilMs =
+      state.humanTakeoverUntil instanceof Date
+        ? state.humanTakeoverUntil.getTime()
+        : Date.parse(String(state.humanTakeoverUntil));
+    if (Number.isFinite(untilMs) && untilMs > nowMs) {
+      return {
+        muted: true,
+        reason: "HUMAN_ESCALATION_MUTE_LOCK:human_takeover_active",
+        humanTakeoverActive: true,
+      };
+    }
+  }
+  if (state.needsHuman === true) {
+    return { muted: true, reason: "HUMAN_ESCALATION_MUTE_LOCK:needs_human_active", humanTakeoverActive: false };
+  }
   for (const [label, raw] of [
     ["escalated_within_24h", state.escalatedAt],
     ["manual_intervention_within_24h", state.lastHumanInterventionAt],
@@ -50,10 +83,14 @@ export function evaluateHumanEscalationMuteLock(
     if (!raw) continue;
     const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
     if (Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < HUMAN_ESCALATION_MUTE_WINDOW_MS) {
-      return { muted: true, reason: `HUMAN_ESCALATION_MUTE_LOCK:${label}` };
+      return {
+        muted: true,
+        reason: `HUMAN_ESCALATION_MUTE_LOCK:${label}`,
+        humanTakeoverActive: label === "manual_intervention_within_24h",
+      };
     }
   }
-  return { muted: false, reason: null };
+  return { muted: false, reason: null, humanTakeoverActive: false };
 }
 
 export interface EcuadorClock {
@@ -94,10 +131,15 @@ export function getDispatchTimingPhraseEC(now: Date = new Date()): string {
 }
 
 /**
- * Neutraliza cualquier mención a flotas/cooperativas/couriers específicos y elimina promesas
- * de "despacho hoy mismo" cuando la hora real en America/Guayaquil supera el corte hábil.
+ * Neutraliza cualquier mención a flotas/cooperativas/couriers específicos, elimina promesas
+ * de "despacho hoy mismo" cuando la hora real en America/Guayaquil supera el corte hábil,
+ * y prohíbe menciones a "foto de guía / envío interprovincial" cuando el destino es Pedernales local.
  */
-export function sanitizeMiloLogisticsText(raw: string, now: Date = new Date()): string {
+export function sanitizeMiloLogisticsText(
+  raw: string,
+  now: Date = new Date(),
+  opts?: { isPedernalesLocal?: boolean }
+): string {
   let text = String(raw || "");
 
   // 1. Neutralidad de Transporte (cero menciones a cooperativas, Servientrega, Tramaco o flotas)
@@ -114,12 +156,30 @@ export function sanitizeMiloLogisticsText(raw: string, now: Date = new Date()): 
     .replace(/\benv[ií]o\s+mediante\s+despacho\s+nacional\s+coordinado\b/gi, "despacho nacional coordinado")
     .replace(/\bmediante\s+despacho\s+nacional\s+coordinado\s+mediante\s+despacho\s+nacional\s+coordinado\b/gi, "mediante despacho nacional coordinado");
 
+  // 1B. Compuerta Sede Local Pedernales: prohibido hablar de guía de ruta / despacho interprovincial
+  if (opts?.isPedernalesLocal) {
+    text = text
+      .replace(
+        /\bcon\s+foto\s+de\s+(?:tu\s+)?gu[ií]a(?:\s+de\s+(?:ruta|env[ií]o|despacho))?(?:\s+apenas\s+salga\s+a\s+ruta)?/gi,
+        "en nuestro local o entrega urbana en Pedernales"
+      )
+      .replace(
+        /\b(?:foto\s+de\s+(?:tu\s+)?gu[ií]a(?:\s+de\s+(?:ruta|env[ií]o|despacho))?|gu[ií]a\s+de\s+(?:despacho|ruta|env[ií]o)(?:\s+interprovincial)?|transporte\s+interprovincial|despacho\s+nacional\s+coordinado)\b/gi,
+        "retiro en local o entrega urbana en Pedernales"
+      );
+  }
+
   // 2. Reloj Real America/Guayaquil: fuera de corte prohibido prometer despacho/embalaje "hoy mismo"
   if (!isWithinSameDayDispatchWindowEC(now)) {
     text = text
       .replace(
         /\b(?:para\s+)?(?:despacharlo|despach[aá]rtelo|despachamos|envi[aá]rtelo|enviarlo|embalar(?:lo)?|salir\s+a\s+despachar)\s+hoy\s+mismo\b(?:\s+con\s+gu[ií]a)?/gi,
-        (m) => (/^para\s+/i.test(m) ? `para ${AFTER_HOURS_DISPATCH_PHRASE}` : AFTER_HOURS_DISPATCH_PHRASE)
+        (m) => {
+          const phrase = opts?.isPedernalesLocal
+            ? "dejarlo separado hoy en bodega y coordinar el retiro en local o entrega urbana en el primer turno hábil"
+            : AFTER_HOURS_DISPATCH_PHRASE;
+          return /^para\s+/i.test(m) ? `para ${phrase}` : phrase;
+        }
       )
       .replace(
         /\bembala\s+tu\s+pedido\s+hoy\s+mismo\b/gi,

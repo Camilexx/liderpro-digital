@@ -879,9 +879,11 @@ export function runMiloHumanizerTurn(params: {
         `¿Te armo el kit completo o litros sueltos?`;
     } else {
       intentTag = "comprobante_pendiente_verificacion";
-      rawBubble =
-        "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
-        "y apenas se acredite coordinamos el despacho con foto de tu guía.";
+      rawBubble = isPedernales
+        ? "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
+          "y apenas se acredite coordinamos tu retiro en local o entrega urbana en Pedernales."
+        : "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
+          "y apenas se acredite coordinamos el despacho con foto de tu guía.";
     }
   }
   // 2. Solicitud de foto real del envase
@@ -959,15 +961,15 @@ export function runMiloHumanizerTurn(params: {
     intentTag = "cotizacion_bateria";
     skusUsed = ["03042-FE", "02742HPIS4"];
     state.quoted_total_usd = 90.5;
-    const veh = state.vehiculo_modelo || "tu vehículo";
+    const veh = state.vehiculo_modelo ? `tu ${state.vehiculo_modelo}` : "tu vehículo";
     if (state.battery_brand === "bosch") {
       rawBubble =
-        `Para tu ${veh}, la Bosch S4 55Ah sale $112.50 entregando usada ($120 sin usada) ` +
-        `con instalación y chequeo de alternador gratis en Pedernales. ¿Entregas la batería usada?`;
+        `Para ${veh}, la Bosch S4 55Ah sale $112.50 entregando usada ($120 sin usada) ` +
+        `con instalación y chequeo de alternador gratis en Pedernales. ¿Retiras en local (efectivo/tarjeta) o prefieres a domicilio (previo pago)?`;
     } else {
       rawBubble =
-        `Para tu ${veh}: Batería Ecuador 55Ah en $90.50 con usada ($97 sin usada) y Bosch S4 en ` +
-        `$112.50 ($120 sin usada), con instalación gratis en Pedernales. ¿Cuál prefieres?`;
+        `Para ${veh}: Batería Ecuador 55Ah en $90.50 con usada ($97 sin usada) y Bosch S4 en ` +
+        `$112.50 ($120 sin usada), con instalación gratis en Pedernales. ¿Retiras en local o prefieres a domicilio?`;
     }
   }
   // 6B. Pedidos mixtos generales (canecas + cuartos/litros/galones resueltos dinámicamente sobre 426 SKUs)

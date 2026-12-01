@@ -153,7 +153,7 @@ export function QuoteBasketProvider({ children }: { children: React.ReactNode })
     });
 
     const encoded = encodeURIComponent(lines.join("\n"));
-    const phone = BUSINESS_CONFIG.pedernalesDirectNumber || "593983893231";
+    const phone = BUSINESS_CONFIG.whatsappMasterNumber || "593967489002";
     const url = `https://wa.me/${phone}?text=${encoded}`;
     window.open(url, "_blank");
   };

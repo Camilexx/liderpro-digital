@@ -480,7 +480,7 @@ export default function CatalogExplorer() {
         </div>
 
         <a
-          href={`https://wa.me/593983893231?text=${encodeURIComponent(
+          href={`https://wa.me/593967489002?text=${encodeURIComponent(
             `Hola LiderPro Pedernales, estoy buscando en el catálogo (${activeContextDescription || "Aceite y Filtro"}) y quiero saber exactamente qué Combo Cambio Mannol necesita mi vehículo.`
           )}`}
           target="_blank"
@@ -557,7 +557,7 @@ export default function CatalogExplorer() {
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
             <a
-              href={`https://wa.me/593983893231?text=${encodeURIComponent(
+              href={`https://wa.me/593967489002?text=${encodeURIComponent(
                 `Hola LiderPro Pedernales, busqué "${searchTerm}" en la página web y necesito saber el producto o Combo Cambio Mannol exacto para mi vehículo.`
               )}`}
               target="_blank"

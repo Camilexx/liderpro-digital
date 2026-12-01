@@ -35,7 +35,10 @@ export interface CatalogPricingRow {
   category?: string;
   name: string;
   presentation?: string;
+  base_price_no_iva?: number;
+  price_with_iva_raw?: number;
   quoted_pvp_iva: number;
+  retail_hidden?: boolean;
 }
 
 export interface OrderLineSpec {
@@ -989,29 +992,59 @@ export function runMiloHumanizerTurn(params: {
         `Si sumas filtro o aditivo hasta $35 llevas envío gratis en <48h. ¿Llevas 10W-30 o 20W-50?`;
     }
   }
-  // 6. Baterías (cotiza directo sin pedir grupo dos veces; responde amperajes reales si los preguntan)
+  // 6. Baterías (cálculo dinámico 100% desde catálogo oficial SRI: Bosch 25%/20%, Ecuador 35%/30% — CERO precios quemados)
   else if (
     state.wants_battery ||
     /^\s*(42|45|55|62)\s*$/.test(low) ||
     /\b(amper[ia]o?s?|amperaje)\b/i.test(low)
   ) {
     intentTag = "cotizacion_bateria";
-    skusUsed = ["03042-FE", "02742HPIS4"];
-    state.quoted_total_usd = 90.5;
     const rawVeh = (state.vehiculo_modelo || "").replace(/^tu\s+/i, "").trim();
     const veh = rawVeh ? `tu ${rawVeh}` : "tu vehículo";
-    if (/\b(amper[ia]o?s?|amperaje)\b/i.test(low) && !rawVeh) {
+    const vNormBat = rawVeh.toLowerCase();
+    const isPickupBat = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
+      vNormBat
+    );
+    const isTruckBat = /\b(hino|dutro|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo)\b/.test(vNormBat);
+
+    const ecSku = isTruckBat ? "03027-HP" : isPickupBat ? "03024-FE" : "03042-FE";
+    const boSku = isTruckBat ? "02727HPS4" : isPickupBat ? "02724HPS4" : "02742HPIS4";
+    const ecRow = skuMap.get(ecSku) || skuMap.get("03042-FE");
+    const boRow = skuMap.get(boSku) || skuMap.get("02742HPIS4");
+
+    const calcExactBattery = (row: CatalogPricingRow | undefined, isBosch: boolean) => {
+      if (!row) return null;
+      const baseNoIva =
+        typeof row.base_price_no_iva === "number" && row.base_price_no_iva > 0
+          ? row.base_price_no_iva
+          : Number(((row.price_with_iva_raw || row.quoted_pvp_iva) / 1.15).toFixed(2));
+      const baseCents = Math.round(baseNoIva * 100);
+      const dConPct = isBosch ? 25 : 35;
+      const dSinPct = isBosch ? 20 : 30;
+      const conUsada = Math.round((baseCents * (100 - dConPct) * 115) / 10000) / 100;
+      const sinUsada = Math.round((baseCents * (100 - dSinPct) * 115) / 10000) / 100;
+      return { sku: row.sku, amp: row.presentation || (isPickupBat ? "65Ah" : "55Ah"), conUsada, sinUsada };
+    };
+
+    const ecCalc = calcExactBattery(ecRow, false);
+    const boCalc = calcExactBattery(boRow, true);
+    skusUsed = [ecCalc?.sku, boCalc?.sku].filter((s): s is string => Boolean(s));
+    state.quoted_total_usd = state.battery_brand === "bosch"
+      ? (boCalc?.conUsada ?? null)
+      : (ecCalc?.conUsada ?? boCalc?.conUsada ?? null);
+
+    if (/\b(amper[ia]o?s?|amperaje)\b/i.test(low) && !rawVeh && ecCalc) {
       rawBubble =
-        `Manejamos Baterías Ecuador y Bosch S4 desde 45Ah hasta 95Ah (ej. 55Ah desde $90.50 con usada e instalación gratis en Pedernales). ` +
-        `¿Para qué vehículo y año la necesitas?`;
-    } else if (state.battery_brand === "bosch") {
+        `Manejamos Baterías Ecuador (-35% con usada / -30% sin usada) y Bosch (-25% con usada / -20% sin usada) de 42Ah a 160Ah; ej. ${ecCalc.amp} desde $${ecCalc.conUsada.toFixed(2)} c/IVA e instalación gratis en Pedernales. ¿Para qué vehículo y año?`;
+    } else if (state.battery_brand === "bosch" && boCalc) {
       rawBubble =
-        `Para ${veh}, la Bosch S4 55Ah sale $112.50 entregando usada ($120 sin usada) ` +
-        `con instalación y chequeo de alternador gratis en Pedernales. ¿Retiras en local o prefieres a domicilio?`;
+        `Para ${veh}, la Bosch S4 ${boCalc.amp} sale $${boCalc.conUsada.toFixed(2)} entregando usada (-25%) o $${boCalc.sinUsada.toFixed(2)} sin usada (-20%) c/IVA, con instalación gratis en Pedernales. ¿Retiras en local o domicilio?`;
+    } else if (ecCalc && boCalc) {
+      rawBubble =
+        `Para ${veh}: Batería Ecuador ${ecCalc.amp} en $${ecCalc.conUsada.toFixed(2)} con usada ($${ecCalc.sinUsada.toFixed(2)} sin usada) y Bosch S4 ${boCalc.amp} en $${boCalc.conUsada.toFixed(2)} ($${boCalc.sinUsada.toFixed(2)} sin usada) c/IVA, instalación gratis en Pedernales. ¿Cuál prefieres?`;
     } else {
       rawBubble =
-        `Para ${veh}: Batería Ecuador 55Ah en $90.50 con usada ($97 sin usada) y Bosch S4 en ` +
-        `$112.50 ($120 sin usada), con instalación gratis en Pedernales. ¿Retiras en local o prefieres a domicilio?`;
+        `Manejamos Baterías Ecuador (-35% con usada / -30% sin usada) y Bosch (-25% con usada / -20% sin usada) con instalación gratis en Pedernales. ¿Para qué vehículo y año?`;
     }
   }
   // 6B. Pedidos mixtos generales (canecas + cuartos/litros/galones resueltos dinámicamente sobre 426 SKUs)

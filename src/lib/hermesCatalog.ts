@@ -1,5 +1,6 @@
 import privatePricing from "@/data/privatePricing.server.json";
 import { VEHICLE_DATABASE, type VehicleMake, type VehicleModelItem } from "@/data/vehicles";
+import { computeBatteryBilling } from "@/lib/batteryBilling";
 import type {
   CartItem,
   CommercialState,
@@ -605,37 +606,15 @@ export interface BatteryDiscountPricing {
 }
 
 export function computeBatteryDiscountPricing(item: CatalogPricingItem): BatteryDiscountPricing | null {
-  if (!item || !item.sku || item.sku === "ECOVLBAT") return null;
-  const skuUpper = item.sku.toUpperCase();
-  const brandNorm = normalizeText(item.brand || "");
-  const catNorm = normalizeText(item.category || "");
-  const nameNorm = normalizeText(item.name || "");
-  const isBattery =
-    catNorm === "baterias" ||
-    /\bbateria\b/.test(nameNorm) ||
-    skuUpper.startsWith("030") ||
-    skuUpper.startsWith("027") ||
-    skuUpper === "42HPS4";
-  if (!isBattery) return null;
-
-  const isEcuador = brandNorm.includes("ecuador") || skuUpper.startsWith("030");
-  const isBosch = brandNorm.includes("bosch") || skuUpper.startsWith("027") || skuUpper === "42HPS4";
-  if (!isEcuador && !isBosch) return null;
-
-  const listPriceIva = resolveCatalogPriceIva(item);
-  if (listPriceIva <= 0) return null;
-
-  const batteryBrand: "ecuador" | "bosch" = isEcuador ? "ecuador" : "bosch";
-  const discountPctWithTradeIn = isEcuador ? 35 : 25;
-  const discountPctWithoutTradeIn = isEcuador ? 30 : 20;
-
+  const billed = computeBatteryBilling(item);
+  if (!billed) return null;
   return {
-    listPriceIva,
-    batteryBrand,
-    discountPctWithTradeIn,
-    discountPctWithoutTradeIn,
-    priceWithTradeIn: commercialCeil(listPriceIva * (1 - discountPctWithTradeIn / 100)),
-    priceWithoutTradeIn: commercialCeil(listPriceIva * (1 - discountPctWithoutTradeIn / 100)),
+    listPriceIva: billed.listPriceIva,
+    batteryBrand: billed.batteryBrand,
+    discountPctWithTradeIn: billed.discountPctWithTradeIn,
+    discountPctWithoutTradeIn: billed.discountPctWithoutTradeIn,
+    priceWithTradeIn: billed.priceWithTradeIn,
+    priceWithoutTradeIn: billed.priceWithoutTradeIn,
   };
 }
 

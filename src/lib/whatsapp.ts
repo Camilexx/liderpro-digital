@@ -42,20 +42,18 @@ export function buildDirectWhatsAppLink(
 }
 
 export function buildPedernalesDirectLink(
-  text: string = "Hola LiderPro Mostrador Pedernales, deseo consultar disponibilidad y precios en el local."
+  text: string = "Hola LiderPro Pedernales (Mostrador), deseo consultar disponibilidad y precios en el local."
 ): string {
-  const phone = BUSINESS_CONFIG.pedernalesDirectNumber || "593983893231";
+  const phone = BUSINESS_CONFIG.whatsappMasterNumber || "593967489002";
   return `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
 }
 
 export function buildWhatsAppLink(
   action: WhatsAppActionType,
   context: WhatsAppContext = {},
-  preferDirectLocal: boolean = false
+  _preferDirectLocal: boolean = false
 ): string {
-  const phone = preferDirectLocal
-    ? BUSINESS_CONFIG.pedernalesDirectNumber || "593983893231"
-    : BUSINESS_CONFIG.whatsappMasterNumber || "593967489002";
+  const phone = BUSINESS_CONFIG.whatsappMasterNumber || "593967489002";
 
   if (context.text) {
     return `https://wa.me/${phone}?text=${encodeURIComponent(context.text)}`;

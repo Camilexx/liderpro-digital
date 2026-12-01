@@ -73,7 +73,7 @@ test("Orden #122 — Meta Ad referral completo (source_id + headline + body) + '
   });
   assert.equal(t1.escalated, false, "NO debe escalar en Turno 1 solo por la palabra 'urgente'");
   assert.doesNotMatch(t1.reply, /\btu\s+tu\b/i, "Cero tartamudeo 'tu tu'");
-  assert.match(t1.reply, /\$90\.50/, "Debe dar precio exacto entregando usada");
+  assert.match(t1.reply, /\$89\.74/, "Debe dar precio exacto SRI entregando usada ($89.74 para 03042-FE -35%)");
 
   const t2 = runMiloHumanizerTurn({
     sessionId: "wa:593900000099",

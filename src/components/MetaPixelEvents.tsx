@@ -2,9 +2,42 @@
 
 import { useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
+import { emitSingleDedupMetaContact } from "@/lib/analytics";
+
+const ATTRIB_STORAGE_KEY = "lp_meta_attrib_v1";
+const ATTRIB_KEYS = ["fbclid", "utm_source", "utm_medium", "utm_campaign", "utm_content", "ad_id"] as const;
 
 function createEventId(prefix: string): string {
   return `lp_${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function captureAndPersistAttribution(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  let stored: Record<string, string> = {};
+  try {
+    const raw = window.sessionStorage.getItem(ATTRIB_STORAGE_KEY);
+    if (raw) stored = JSON.parse(raw) as Record<string, string>;
+  } catch {
+    stored = {};
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  let changed = false;
+  for (const k of ATTRIB_KEYS) {
+    const v = (params.get(k) || "").trim();
+    if (v && stored[k] !== v) {
+      stored[k] = v;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      window.sessionStorage.setItem(ATTRIB_STORAGE_KEY, JSON.stringify(stored));
+    } catch {
+      // sessionStorage bloqueado en navegación privada
+    }
+  }
+  return stored;
 }
 
 function resolveRouteViewContent(pathname: string): { content_name: string; content_category: string } | null {
@@ -27,6 +60,26 @@ export default function MetaPixelEvents() {
   const isFirstRender = useRef(true);
 
   useEffect(() => {
+    const attrib = captureAndPersistAttribution();
+    // Si navegó internamente sin query params pero traía fbclid/utm/ad_id en sesión, preservar en URL
+    if (Object.keys(attrib).length > 0 && typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        let mutated = false;
+        for (const k of ATTRIB_KEYS) {
+          if (attrib[k] && !url.searchParams.has(k)) {
+            url.searchParams.set(k, attrib[k]);
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+        }
+      } catch {
+        // Ignorar errores de history API
+      }
+    }
+
     const fbq = (window as unknown as { fbq?: (...args: unknown[]) => void }).fbq;
     if (typeof fbq !== "function") return;
 
@@ -53,19 +106,60 @@ export default function MetaPixelEvents() {
       const anchor = target?.closest?.("a");
       if (!anchor) return;
       const href = anchor.getAttribute("href") || "";
+
+      // 1. Propagar fbclid / utm_campaign / ad_id en enlaces internos del sitio
+      if (href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/#")) {
+        const attrib = captureAndPersistAttribution();
+        if (Object.keys(attrib).length > 0) {
+          try {
+            const nextUrl = new URL(href, window.location.origin);
+            let changed = false;
+            for (const k of ATTRIB_KEYS) {
+              if (attrib[k] && !nextUrl.searchParams.has(k)) {
+                nextUrl.searchParams.set(k, attrib[k]);
+                changed = true;
+              }
+            }
+            if (changed) {
+              anchor.setAttribute("href", `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
+            }
+          } catch {
+            // No bloquear navegación
+          }
+        }
+        return;
+      }
+
       if (!/(wa\.me|api\.whatsapp\.com|^tel:)/i.test(href)) return;
 
-      const fbq = (window as unknown as { fbq?: (...args: unknown[]) => void }).fbq;
-      if (typeof fbq !== "function") return;
+      // 2. Enlaces WhatsApp: propagar contexto de campaña/anuncio en ?text= sin duplicar
+      if (/(wa\.me|api\.whatsapp\.com)/i.test(href)) {
+        const attrib = captureAndPersistAttribution();
+        const tagPart = attrib.ad_id
+          ? `[AD-${attrib.ad_id}]`
+          : attrib.utm_campaign
+          ? `[WEB-${attrib.utm_campaign.slice(0, 28)}]`
+          : "";
+        if (tagPart) {
+          try {
+            const waUrl = new URL(href);
+            const curText = waUrl.searchParams.get("text") || "Hola LiderPro Pedernales, deseo cotizar.";
+            if (!curText.includes(tagPart)) {
+              waUrl.searchParams.set("text", `${tagPart} ${curText}`);
+              anchor.setAttribute("href", waUrl.toString());
+            }
+          } catch {
+            // Mantener href intacto
+          }
+        }
+      }
 
-      const eid = createEventId("wa_link");
-      const data = {
+      // 3. Emitir exactamente 1 evento Contact deduplicado (0 Lead falsos en frontend)
+      emitSingleDedupMetaContact({
         content_name: href.startsWith("tel:") ? "Telefono_Directo" : "WhatsApp_Directo",
         content_category: "Contacto_Directo",
-        currency: "USD",
-      };
-      fbq("track", "Contact", data, { eventID: `${eid}_ct` });
-      fbq("track", "Lead", data, { eventID: `${eid}_ld` });
+        eventIdPrefix: "wa_link",
+      });
     };
 
     document.addEventListener("click", onDocClick, true);

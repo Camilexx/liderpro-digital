@@ -437,7 +437,7 @@ export default function HomePage() {
                 <span>Local: 098 389 3231</span>
               </a>
               <a
-                href="https://wa.me/593983893231?text=Hola%20LiderPro%20Pedernales%2C%20deseo%20consultar%20disponibilidad%20de%20Bater%C3%ADas%20Ecuador%20y%20aceites%20Mannol."
+                href="https://wa.me/593967489002?text=Hola%20LiderPro%20Pedernales%20(Mostrador)%2C%20deseo%20consultar%20disponibilidad%20de%20Bater%C3%ADas%20Ecuador%20y%20aceites%20Mannol."
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn-whatsapp !py-2.5 !px-4 text-xs font-black shadow-md flex items-center justify-center gap-2 text-center"

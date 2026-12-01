@@ -269,7 +269,7 @@ export default function Header() {
 
           <div className="pt-2 grid grid-cols-2 gap-2">
             <a
-              href="https://wa.me/593983893231?text=Hola%20LiderPro%20Pedernales%2C%20deseo%20consultar%20disponibilidad%20en%20el%20local."
+              href="https://wa.me/593967489002?text=Hola%20LiderPro%20Pedernales%20(Mostrador)%2C%20deseo%20consultar%20disponibilidad%20en%20el%20local."
               target="_blank"
               rel="noopener noreferrer"
               className="py-2.5 px-3 bg-[#0A3B8C] hover:bg-blue-800 text-[#FFC500] text-[11px] font-black rounded-xl flex items-center justify-center gap-1.5 shadow-md border border-[#FFC500]/30 text-center"

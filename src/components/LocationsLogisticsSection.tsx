@@ -82,7 +82,7 @@ export default function LocationsLogisticsSection() {
 
             <div className="space-y-2">
               <a
-                href="https://wa.me/593983893231?text=Hola%20LiderPro%20Pedernales%2C%20deseo%20comunicarme%20directamente%20con%20el%20mostrador%20local."
+                href="https://wa.me/593967489002?text=Hola%20LiderPro%20Pedernales%20(Mostrador)%2C%20deseo%20comunicarme%20directamente%20con%20el%20mostrador%20local."
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={() => trackEvent("branch_view", { branch: "pedernales_local" })}

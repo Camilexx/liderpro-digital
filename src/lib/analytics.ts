@@ -35,14 +35,52 @@ export interface AnalyticsPayload {
   [key: string]: unknown;
 }
 
+interface LpContactDedupState {
+  lastTs: number;
+  lastEventId: string;
+}
+
+/**
+ * Emite exactamente 1 evento estándar `Contact` deduplicado en ventana de 1.5s
+ * para evitar doble disparo entre `analytics.ts` y `MetaPixelEvents.tsx`.
+ * `QualifiedLead` y `Purchase` quedan reservados exclusivamente al backend Meta CAPI.
+ */
+export function emitSingleDedupMetaContact(payload: {
+  content_name: string;
+  content_category: string;
+  eventIdPrefix?: string;
+}): string | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    fbq?: (...args: unknown[]) => void;
+    __LP_LAST_CONTACT_TRACK?: LpContactDedupState;
+  };
+  if (typeof w.fbq !== "function") return null;
+
+  const now = Date.now();
+  const prev = w.__LP_LAST_CONTACT_TRACK;
+  if (prev && now - prev.lastTs < 1500) {
+    return prev.lastEventId;
+  }
+
+  const eventId = `lp_${payload.eventIdPrefix || "contact"}_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  w.__LP_LAST_CONTACT_TRACK = { lastTs: now, lastEventId: eventId };
+
+  w.fbq(
+    "track",
+    "Contact",
+    {
+      content_name: payload.content_name,
+      content_category: payload.content_category,
+      currency: "USD",
+    },
+    { eventID: eventId }
+  );
+  return eventId;
+}
+
 export function trackEvent(eventName: AnalyticsEventName, payload: AnalyticsPayload = {}): void {
   if (typeof window === "undefined") return;
-
-  // Log in development for audit & verification
-  if (process.env.NODE_ENV !== "production") {
-    // Development audit log
-    // console.log(`[LiderPro Analytics] ${eventName}:`, payload);
-  }
 
   // Google Analytics 4 (gtag.js) safe hook
   if (typeof (window as unknown as { gtag?: (...args: unknown[]) => void }).gtag === "function") {
@@ -59,11 +97,12 @@ export function trackEvent(eventName: AnalyticsEventName, payload: AnalyticsPayl
     });
   }
 
-  // Meta Pixel safe standard + custom events with deterministic eventID for CAPI dedup
+  // Meta Pixel limpio sin doble disparo (Orden #125):
+  // - product_view -> ViewContent
+  // - clics WhatsApp/teléfono -> 1 único evento Contact deduplicado (0 Lead falsos en frontend)
   const fb = window as unknown as { fbq?: (...args: unknown[]) => void };
   if (typeof fb.fbq === "function") {
     const eventId = `lp_${eventName}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    fb.fbq("trackCustom", eventName, payload, { eventID: eventId });
 
     if (eventName === "product_view") {
       fb.fbq(
@@ -78,9 +117,10 @@ export function trackEvent(eventName: AnalyticsEventName, payload: AnalyticsPayl
         },
         { eventID: `${eventId}_vc` }
       );
+      return;
     }
 
-    const contactLeadEvents = new Set<AnalyticsEventName>([
+    const contactEvents = new Set<AnalyticsEventName>([
       "whatsapp_click",
       "whatsapp_product",
       "whatsapp_vehicle",
@@ -95,14 +135,12 @@ export function trackEvent(eventName: AnalyticsEventName, payload: AnalyticsPayl
       "lead_created",
       "call_click",
     ]);
-    if (contactLeadEvents.has(eventName)) {
-      const stdPayload = {
+    if (contactEvents.has(eventName)) {
+      emitSingleDedupMetaContact({
         content_name: String(payload.item || payload.location || eventName),
         content_category: String(payload.line || payload.category || "WhatsApp_LiderPro"),
-        currency: "USD",
-      };
-      fb.fbq("track", "Contact", stdPayload, { eventID: `${eventId}_ct` });
-      fb.fbq("track", "Lead", stdPayload, { eventID: `${eventId}_ld` });
+        eventIdPrefix: "wa_ct",
+      });
     }
   }
 }

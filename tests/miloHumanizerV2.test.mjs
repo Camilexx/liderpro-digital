@@ -272,8 +272,8 @@ test("Replay de los 20 chats históricos reales en TypeScript: 100% <=280c, 0 re
     const joined = replies.join(" ").toLowerCase();
     // Invariantes forenses exactos por caso real crítico:
     if (chat.id === "wa:****7234") {
-      // 9L = 7L ($92.50) + 2x1L ($29.00) + $5 nacional = $126.50
-      assert.ok(joined.includes("126.50"), `Ranger 9L debe cotizar $126.50, recibido: ${joined}`);
+      // 9L = 7L ($92.50) + 2x1L ($14.15 exacto SRI = $28.30) + $5 nacional = $125.80
+      assert.ok(joined.includes("125.80"), `Ranger 9L debe cotizar $125.80 exacto SRI, recibido: ${joined}`);
       assert.equal(state.litros_totales, 9);
     }
     if (chat.id === "wa:****5203") {
@@ -293,7 +293,7 @@ test("Replay de los 20 chats históricos reales en TypeScript: 100% <=280c, 0 re
     }
     if (chat.id === "wa:****4063") {
       assert.ok(!joined.includes("038lub-pc10w30-0100"), "SKU falso Valvoline no permitido");
-      assert.ok(joined.includes("5.90"), "Valvoline 10W-30 solo en litro $5.90");
+      assert.ok(joined.includes("5.55"), "Valvoline 10W-30 solo en litro $5.55 exacto SRI");
     }
     if (chat.id === "wa:****2516") {
       assert.ok(!joined.includes("filtro de fanaro"), "Alucinación filtro de fanaro prohibida");

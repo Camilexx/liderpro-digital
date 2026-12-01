@@ -48,8 +48,8 @@ test("Blind #1: 0W-20 Híbrido Toyota Corolla Cross en Manta — honesto sin sto
   assert.ok(low.includes("no tenemos 0w-20"), `Debe ser honesto sobre 0W-20 sin stock: ${last.reply}`);
   assert.ok(!low.includes("15w-40"), `Jamás 15W-40 diésel en híbrido: ${last.reply}`);
   assert.ok(low.includes("5w-30"), `Debe ofrecer alternativa real 5W-30: ${last.reply}`);
-  // 012MN7709-4 ($62.90) + $5.00 nacional Manta = $67.90
-  assert.equal(last.quotedTotalUsd, 67.9);
+  // 012MN7709-4 ($62.85 exacto SRI) + $5.00 nacional Manta = $67.85
+  assert.equal(last.quotedTotalUsd, 67.85);
   assert.deepEqual(last.skusUsed, ["012MN7709-4"]);
 });
 
@@ -66,7 +66,7 @@ test("Blind #2: 0W-20 Gasolina Honda Civic en Machala — honesto sin stock 0W-2
   assert.deepEqual(last.skusUsed, ["COMBO-MANNOL-1B"]);
 });
 
-test("Blind #3: 10W-30 MANNOL gasolina Kia Sportage en Ambato — SKU 10W-30 real (no 10W-40) $42.50", () => {
+test("Blind #3: 10W-30 MANNOL gasolina Kia Sportage en Ambato — SKU 10W-30 real (no 10W-40) $42.05", () => {
   const { last } = runBlindChat("wa:blind-03", [
     "Quiero aceite 10W-30 Mannol para Kia Sportage 2018 gasolina",
     "Para Ambato",
@@ -75,24 +75,24 @@ test("Blind #3: 10W-30 MANNOL gasolina Kia Sportage en Ambato — SKU 10W-30 rea
   assert.ok(low.includes("10w-30"), `Debe cotizar 10W-30 real: ${last.reply}`);
   assert.ok(!low.includes("10w-40"), `No debe sustituir 10W-30 por 10W-40: ${last.reply}`);
   assert.ok(!low.includes("15w-40"), `Jamás 15W-40 a gasolina: ${last.reply}`);
-  // 012MN7512-4A ($37.50) + $5.00 nacional Ambato = $42.50
-  assert.equal(last.quotedTotalUsd, 42.5);
+  // 012MN7512-4A ($37.05 exacto SRI) + $5.00 nacional Ambato = $42.05
+  assert.equal(last.quotedTotalUsd, 42.05);
   assert.deepEqual(last.skusUsed, ["012MN7512-4A"]);
 });
 
-test("Blind #4: 10W-30 Mobil 6 litros gasolina Nissan Frontier en Loja — matemática exacta $47.90", () => {
+test("Blind #4: 10W-30 Mobil 6 litros gasolina Nissan Frontier en Loja — matemática exacta SRI $47.65", () => {
   const { last } = runBlindChat("wa:blind-04", [
     "Busco Mobil 10W-30 para Nissan Frontier gasolina, lleva 6 litros, envío a Loja",
   ]);
   const low = last.reply.toLowerCase();
   assert.ok(low.includes("mobil") && low.includes("10w-30"), `Debe respetar marca Mobil 10W-30: ${last.reply}`);
   assert.ok(!low.includes("15w-40"));
-  // 015MS04-10W30 ($27.90, 4L) + 2 * 015MS12-10W30 ($7.50) = $42.90 + $5.00 Loja = $47.90
-  assert.equal(last.quotedTotalUsd, 47.9);
+  // 015MS04-10W30 ($27.85 exacto SRI, 4L) + 2 * 015MS12-10W30 ($7.40 exacto SRI) = $42.65 + $5.00 Loja = $47.65
+  assert.equal(last.quotedTotalUsd, 47.65);
   assert.deepEqual(last.skusUsed, ["015MS04-10W30", "015MS12-10W30"]);
 });
 
-test("Blind #5: ATF Dexron VI 4 litros para caja automática en Ibarra — $71.00 c/IVA y envío gratis", () => {
+test("Blind #5: ATF Dexron VI 4 litros para caja automática en Ibarra — $69.80 exacto SRI c/IVA y envío gratis", () => {
   const { last } = runBlindChat("wa:blind-05", [
     "Hola, necesito 4 litros de aceite ATF Dexron VI para caja automática",
     "Soy de Ibarra",
@@ -100,20 +100,20 @@ test("Blind #5: ATF Dexron VI 4 litros para caja automática en Ibarra — $71.0
   const low = last.reply.toLowerCase();
   assert.equal(last.intentTag, "cotizacion_atf_cvt");
   assert.ok(low.includes("dexron vi"));
-  // LP-LUR-031 ($16.50 * 4 = $66.00) + $5.00 nacional Ibarra = $71.00
-  assert.equal(last.quotedTotalUsd, 71.0);
+  // LP-LUR-031 ($16.20 exacto SRI * 4 = $64.80) + $5.00 nacional Ibarra = $69.80
+  assert.equal(last.quotedTotalUsd, 69.8);
   assert.deepEqual(last.skusUsed, ["LP-LUR-031"]);
 });
 
-test("Blind #6: ATF Dexron III 2 litros en Manta (<$35) — $23.80 sin recargo oculto +$5", () => {
+test("Blind #6: ATF Dexron III 2 litros en Manta (<$35) — $23.70 exacto SRI sin recargo oculto +$5", () => {
   const { last } = runBlindChat("wa:blind-06", [
     "Precio de 2 litros de ATF Dexron III para Manta",
   ]);
   const low = last.reply.toLowerCase();
   assert.equal(last.intentTag, "cotizacion_atf_cvt");
   assert.ok(low.includes("dexron iii"));
-  // LP-LUR-030 ($11.90 * 2 = $23.80) < $35 => SIN recargo +$5
-  assert.equal(last.quotedTotalUsd, 23.8);
+  // LP-LUR-030 ($11.85 exacto SRI * 2 = $23.70) < $35 => SIN recargo +$5
+  assert.equal(last.quotedTotalUsd, 23.7);
   assert.deepEqual(last.skusUsed, ["LP-LUR-030"]);
 });
 
@@ -130,7 +130,7 @@ test("Blind #7: Moto 4T Pulsar 200 Motul 10W-40 3 litros en Machala — $24.00 J
   assert.deepEqual(last.skusUsed, ["LP-LUR-002-4"]);
 });
 
-test("Blind #8: Moto 4T MANNOL 10W-40 4 litros en Ambato — $63.00 c/IVA y envío gratis", () => {
+test("Blind #8: Moto 4T MANNOL 10W-40 4 litros en Ambato — $62.60 exacto SRI c/IVA y envío gratis", () => {
   const { last } = runBlindChat("wa:blind-08", [
     "Tienen aceite 4 tiempos Mannol 10W-40 para moto? Quiero 4 litros",
     "Estoy en Ambato",
@@ -139,31 +139,31 @@ test("Blind #8: Moto 4T MANNOL 10W-40 4 litros en Ambato — $63.00 c/IVA y env�
   assert.equal(last.intentTag, "cotizacion_moto_4t");
   assert.ok(low.includes("4-takt") || low.includes("4t"));
   assert.ok(!low.includes("15w-40"));
-  // LP-LUR-015 ($14.50 * 4 = $58.00) + $5.00 Ambato = $63.00
-  assert.equal(last.quotedTotalUsd, 63.0);
+  // LP-LUR-015 ($14.40 exacto SRI * 4 = $57.60) + $5.00 Ambato = $62.60
+  assert.equal(last.quotedTotalUsd, 62.6);
   assert.deepEqual(last.skusUsed, ["LP-LUR-015"]);
 });
 
-test("Blind #9: Pedido mixto canecas + cuartos en Loja (2 canecas 15W-40 + 4 cuartos 5W-30 = $305.00)", () => {
+test("Blind #9: Pedido mixto canecas + cuartos en Loja (2 canecas 15W-40 + 4 cuartos 5W-30 = $304.80 exacto SRI)", () => {
   const { last } = runBlindChat("wa:blind-09", [
     "Necesito 2 canecas 15W-40 y 4 cuartos 5W-30 para taller en Loja",
   ]);
   assert.equal(last.intentTag, "cotizacion_mixed_order");
-  // 2 * COMBO-MANNOL-3A ($125.00) + 4 * 012MN7914-1A ($12.50) = $300.00 + $5.00 Loja = $305.00
-  assert.equal(last.quotedTotalUsd, 305.0);
+  // 2 * COMBO-MANNOL-3A ($125.00) + 4 * 012MN7914-1A ($12.45 exacto SRI) = $299.80 + $5.00 Loja = $304.80
+  assert.equal(last.quotedTotalUsd, 304.8);
   assert.deepEqual(last.skusUsed, ["COMBO-MANNOL-3A", "012MN7914-1A"]);
   assert.equal(last.state.sales_close_status, "ESCALATED_UNCONFIRMED");
 });
 
-test("Blind #10: Pedido mixto caneca + cuartos multi-turno Ibarra ($202.50) vs Pedernales ($197.50)", () => {
+test("Blind #10: Pedido mixto caneca + cuartos multi-turno Ibarra ($201.30) vs Pedernales ($196.30 exacto SRI)", () => {
   const { results, last } = runBlindChat("wa:blind-10-ibarra", [
     "Cotízame 1 caneca 10W-40 y 6 cuartos 10W-30",
     "Envío a Ibarra",
   ]);
-  // Turno 1 sin ciudad: 1 * COMBO-MANNOL-3B ($128.50) + 6 * 012MN7512-1A ($11.50) = $197.50
-  assert.equal(results[0].quotedTotalUsd, 197.5);
-  // Turno 2 Ibarra: $197.50 + $5.00 nacional = $202.50
-  assert.equal(last.quotedTotalUsd, 202.5);
+  // Turno 1 sin ciudad: 1 * COMBO-MANNOL-3B ($128.50) + 6 * 012MN7512-1A ($11.30 exacto SRI) = $196.30
+  assert.equal(results[0].quotedTotalUsd, 196.3);
+  // Turno 2 Ibarra: $196.30 + $5.00 nacional = $201.30
+  assert.equal(last.quotedTotalUsd, 201.3);
   assert.deepEqual(last.skusUsed, ["COMBO-MANNOL-3B", "012MN7512-1A"]);
   assert.equal(last.state.sales_close_status, "ESCALATED_UNCONFIRMED");
 
@@ -171,7 +171,7 @@ test("Blind #10: Pedido mixto caneca + cuartos multi-turno Ibarra ($202.50) vs P
   const ped = runBlindChat("wa:blind-10-pedernales", [
     "Cotízame 1 caneca 10W-40 y 6 cuartos 10W-30 para Pedernales",
   ]);
-  assert.equal(ped.last.quotedTotalUsd, 197.5);
+  assert.equal(ped.last.quotedTotalUsd, 196.3);
 });
 
 test("Concurrencia Serverless (Postgres Atomic Debouncer): 4 requests paralelos sin RAM compartida -> 3 superseded, 1 ganador", async () => {
@@ -256,7 +256,7 @@ test("Concurrencia Serverless (Postgres Atomic Debouncer): 4 requests paralelos 
   assert.equal(winners[0].nonce, 4);
   assert.equal(winners[0].messageCount, 4);
   assert.equal(winners[0].consolidatedText, "Toyota Corolla Cross\n2023\nhíbrido 0W-20\nManta");
-  assert.equal(winners[0].turn.quotedTotalUsd, 67.9);
+  assert.equal(winners[0].turn.quotedTotalUsd, 67.85);
   assert.ok(winners[0].turn.bubbles.length <= 2);
   assert.ok(winners[0].turn.maxBubbleChars <= MAX_BUBBLE_CHARS);
 

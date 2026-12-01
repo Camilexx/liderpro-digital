@@ -5,22 +5,59 @@ import { usePathname } from "next/navigation";
 import { emitSingleDedupMetaContact } from "@/lib/analytics";
 
 const ATTRIB_STORAGE_KEY = "lp_meta_attrib_v1";
+const ATTRIB_LS_KEY = "lp_meta_attrib_7d_v1";
+const ATTRIB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 días exactos
 const ATTRIB_KEYS = ["fbclid", "utm_source", "utm_medium", "utm_campaign", "utm_content", "ad_id"] as const;
 
 function createEventId(prefix: string): string {
   return `lp_${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function setFbcCookieIfFbclid(fbclid: string): void {
+  if (!fbclid || typeof document === "undefined") return;
+  try {
+    const existing = document.cookie.split(";").map((c) => c.trim()).find((c) => c.startsWith("_fbc="));
+    if (existing && existing.includes(fbclid)) return;
+    const fbcVal = `fb.1.${Date.now()}.${fbclid}`;
+    const maxAgeSec = 7 * 24 * 60 * 60;
+    document.cookie = `_fbc=${encodeURIComponent(fbcVal)}; path=/; max-age=${maxAgeSec}; SameSite=Lax`;
+  } catch {
+    // cookie bloqueada
+  }
+}
+
 function captureAndPersistAttribution(): Record<string, string> {
   if (typeof window === "undefined") return {};
   let stored: Record<string, string> = {};
+  const now = Date.now();
+
+  // 1. Leer persistencia 7 días desde localStorage (si no ha expirado)
   try {
-    const raw = window.sessionStorage.getItem(ATTRIB_STORAGE_KEY);
-    if (raw) stored = JSON.parse(raw) as Record<string, string>;
+    const rawLs = window.localStorage.getItem(ATTRIB_LS_KEY);
+    if (rawLs) {
+      const parsed = JSON.parse(rawLs) as { data?: Record<string, string>; expiresAt?: number };
+      if (parsed && parsed.data && typeof parsed.expiresAt === "number" && parsed.expiresAt > now) {
+        stored = { ...parsed.data };
+      } else {
+        window.localStorage.removeItem(ATTRIB_LS_KEY);
+      }
+    }
   } catch {
-    stored = {};
+    // localStorage bloqueado
   }
 
+  // 2. Fusionar con sessionStorage actual (tiene precedencia sobre localStorage anterior)
+  try {
+    const raw = window.sessionStorage.getItem(ATTRIB_STORAGE_KEY);
+    if (raw) {
+      const sess = JSON.parse(raw) as Record<string, string>;
+      stored = { ...stored, ...sess };
+    }
+  } catch {
+    // sessionStorage bloqueado
+  }
+
+  // 3. Capturar nuevos parámetros desde URL actual
   const params = new URLSearchParams(window.location.search);
   let changed = false;
   for (const k of ATTRIB_KEYS) {
@@ -30,11 +67,24 @@ function captureAndPersistAttribution(): Record<string, string> {
       changed = true;
     }
   }
-  if (changed) {
+
+  if (stored.fbclid) {
+    setFbcCookieIfFbclid(stored.fbclid);
+  }
+
+  if (changed || Object.keys(stored).length > 0) {
     try {
       window.sessionStorage.setItem(ATTRIB_STORAGE_KEY, JSON.stringify(stored));
     } catch {
       // sessionStorage bloqueado en navegación privada
+    }
+    try {
+      window.localStorage.setItem(
+        ATTRIB_LS_KEY,
+        JSON.stringify({ data: stored, savedAt: now, expiresAt: now + ATTRIB_TTL_MS })
+      );
+    } catch {
+      // localStorage bloqueado en navegación privada
     }
   }
   return stored;

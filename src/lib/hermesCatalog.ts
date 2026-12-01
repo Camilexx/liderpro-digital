@@ -1,6 +1,6 @@
 import privatePricing from "@/data/privatePricing.server.json";
 import { VEHICLE_DATABASE, type VehicleMake, type VehicleModelItem } from "@/data/vehicles";
-import { computeBatteryBilling } from "@/lib/batteryBilling";
+import { computeBatteryBilling, computeExactSriCatalogPrice } from "@/lib/batteryBilling";
 import type {
   CartItem,
   CommercialState,
@@ -251,13 +251,9 @@ export function commercialCeil(value: number): number {
   return dollars + 1;
 }
 
+/** Precio exacto SRI unificado (Orden #127 — cero redondeo comercial inflado; Excel == Web == Milo == Caja Titi) */
 export function resolveCatalogPriceIva(item: CatalogPricingItem): number {
-  if (typeof item.quoted_pvp_iva === "number" && item.quoted_pvp_iva > 0) {
-    return commercialCeil(item.quoted_pvp_iva);
-  }
-  const base = Number(item.base_price_no_iva || 0);
-  if (base <= 0) return 0;
-  return commercialCeil(base * 1.15);
+  return computeExactSriCatalogPrice(item);
 }
 
 export function sumExactPricesIva(prices: number[]): number {

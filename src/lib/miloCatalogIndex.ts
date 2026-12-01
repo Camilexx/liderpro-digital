@@ -1,4 +1,5 @@
 import privatePricing from "@/data/privatePricing.server.json";
+import { computeExactSriCatalogPrice } from "@/lib/batteryBilling";
 import type { VehicleProfile } from "@/lib/hermesDb";
 
 export type MiloSubCategory =
@@ -75,11 +76,7 @@ export function commercialCeilLocal(value: number): number {
 }
 
 function resolvePrice(item: RawPricingEntry): number {
-  if (typeof item.quoted_pvp_iva === "number" && item.quoted_pvp_iva > 0) {
-    return commercialCeilLocal(item.quoted_pvp_iva);
-  }
-  const base = Number(item.base_price_no_iva || 0);
-  return base > 0 ? commercialCeilLocal(base * 1.15) : 0;
+  return computeExactSriCatalogPrice(item);
 }
 
 const SPECIFIC_SYNONYMS_AND_FUNCTIONS: Array<{
@@ -530,7 +527,12 @@ export function resolveMulticategoryCatalogQuery(
         : ["LP-MAN-052", "LP-MAN-036", "LP-MAN-043"];
       pushUnique(pickBySkus(skus), "aditivos_combustible");
       if (!vehicleIsDiesel && /\bhumo\s+negro\b/.test(norm)) {
-        notes.push("Para gasolina recomendamos Limpia Inyectores Gasolina (LP-MAN-052 $4.50) o Burning Booster (LP-MAN-036 $7.90); si el vehículo es diésel también tenemos Limpiador Inyectores Diésel (LP-MAN-051 $4.50).");
+        const pGas = BY_SKU_INDEX.get("LP-MAN-052")?.priceIva;
+        const pBurn = BY_SKU_INDEX.get("LP-MAN-036")?.priceIva;
+        const pDie = BY_SKU_INDEX.get("LP-MAN-051")?.priceIva;
+        notes.push(
+          `Para gasolina recomendamos Limpia Inyectores Gasolina (LP-MAN-052 $${(pGas ?? 4.3).toFixed(2)}) o Burning Booster (LP-MAN-036 $${(pBurn ?? 7.85).toFixed(2)}); si el vehículo es diésel también tenemos Limpiador Inyectores Diésel (LP-MAN-051 $${(pDie ?? 4.3).toFixed(2)}).`
+        );
       }
     }
   }

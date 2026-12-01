@@ -8,6 +8,9 @@ import {
   OFFICIAL_BATTERY_DISCOUNT_RATES,
   classifyBatteryBrand,
   computeBatteryBilling,
+  computeExactSriPriceIva,
+  computeExactSriCatalogPrice,
+  resolveUnifiedCatalogPricing,
   resolveRecommendedBatteryPair,
 } from "../src/lib/batteryBilling.ts";
 import { runMiloHumanizerTurn } from "../src/lib/miloHumanizerV2.ts";
@@ -111,4 +114,47 @@ test("CANDADO BLOQUEANTE #125 — Milo cotiza dinámicamente sin precios quemado
   assert.match(tBosch.reply, /\$112\.33/, `Debe cotizar Bosch 42 S4 exacto $112.33 (-25%), obtuvo: ${tBosch.reply}`);
   assert.match(tBosch.reply, /\$119\.82/, `Debe cotizar Bosch 42 S4 sin usada $119.82 (-20%), obtuvo: ${tBosch.reply}`);
   assert.doesNotMatch(tBosch.reply, /30%.*bosch|bosch.*30%/i, "Jamás ofrecer 30% en Bosch");
+});
+
+test("CANDADO BLOQUEANTE #127 — Paridad 4 Capas (Excel == Web == QuoteBasket == Milo == Caja SRI, $0.00 varianza)", () => {
+  // 1. Todos los 426 SKUs cumplen exactitud SRI al centavo (cero commercialCeil markup inflado)
+  assert.equal(catalog.length, 426, `Esperados 426 SKUs, encontrados ${catalog.length}`);
+  for (const row of catalog) {
+    const unified = resolveUnifiedCatalogPricing(row);
+    assert.ok(unified, `Debe resolver precio unificado para SKU ${row.sku}`);
+    const sri = computeExactSriCatalogPrice(row);
+    if (!String(row.sku).toUpperCase().startsWith("COMBO-")) {
+      const expected = computeExactSriPriceIva(row.base_price_no_iva);
+      assert.equal(sri, expected, `SKU ${row.sku}: sri=${sri} vs base*1.15=${expected}`);
+      assert.equal(row.quoted_pvp_iva, expected, `SKU ${row.sku}: quoted_pvp_iva debe cuadrar al centavo SRI (0 commercialCeil)`);
+    } else {
+      assert.equal(row.quoted_pvp_iva, row.price_with_iva_raw, `Combo ${row.sku}: quoted_pvp_iva == price_with_iva_raw`);
+    }
+  }
+
+  // 2. Paridad byte-a-byte con espejos locales de operación (si existen en VPS)
+  const mainRaw = fs.readFileSync(path.join(__dirname, "../src/data/privatePricing.server.json"), "utf8");
+  for (const mirrorRel of [
+    "../../01-liderpro-pedernales/config/private_pricing_catalog.json",
+    "../../01-liderpro-pedernales/whatsapp-mcp-server/private_pricing_catalog.json",
+  ]) {
+    const abs = path.resolve(__dirname, mirrorRel);
+    if (fs.existsSync(abs)) {
+      assert.equal(fs.readFileSync(abs, "utf8"), mainRaw, `Espejo ${mirrorRel} debe ser idéntico byte-a-byte`);
+    }
+  }
+
+  // 3. Verificación estática de cableado en las 4 capas (Web QuoteMeter + QuoteBasket + hermesCatalog + miloCatalogIndex)
+  const quoteMeterSrc = fs.readFileSync(path.join(__dirname, "../src/app/api/quote-meter/route.ts"), "utf8");
+  const basketCtxSrc = fs.readFileSync(path.join(__dirname, "../src/context/QuoteBasketContext.tsx"), "utf8");
+  const basketDrawerSrc = fs.readFileSync(path.join(__dirname, "../src/components/QuoteBasketDrawer.tsx"), "utf8");
+  const hermesCatSrc = fs.readFileSync(path.join(__dirname, "../src/lib/hermesCatalog.ts"), "utf8");
+  const miloIdxSrc = fs.readFileSync(path.join(__dirname, "../src/lib/miloCatalogIndex.ts"), "utf8");
+
+  assert.ok(quoteMeterSrc.includes("resolveUnifiedCatalogPricing"), "quote-meter/route.ts debe usar resolveUnifiedCatalogPricing");
+  assert.ok(!quoteMeterSrc.includes("function commercialCeil"), "quote-meter/route.ts NO debe aplicar commercialCeil");
+  assert.ok(basketCtxSrc.includes("formatOfficialBatteryDiscountLabel"), "QuoteBasketContext.tsx debe usar batteryBilling.ts");
+  assert.ok(basketDrawerSrc.includes("formatOfficialBatteryDiscountLabel"), "QuoteBasketDrawer.tsx debe usar batteryBilling.ts");
+  assert.ok(hermesCatSrc.includes("computeExactSriCatalogPrice"), "hermesCatalog.ts debe usar computeExactSriCatalogPrice");
+  assert.ok(miloIdxSrc.includes("computeExactSriCatalogPrice"), "miloCatalogIndex.ts debe usar computeExactSriCatalogPrice");
 });

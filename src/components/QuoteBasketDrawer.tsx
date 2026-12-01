@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { useQuoteBasket } from "@/context/QuoteBasketContext";
 import { useWhatsAppSelector } from "@/context/WhatsAppSelectorContext";
+import {
+  classifyBatteryBrand,
+  formatOfficialBatteryDiscountLabel,
+} from "@/lib/batteryBilling";
 
 export default function QuoteBasketDrawer() {
   const {
@@ -76,11 +80,23 @@ export default function QuoteBasketDrawer() {
       "¡Hola LiderPro Pedernales! Vengo de la web y deseo cotizar mi lista de productos + reclamar mi regalo de cortesía (MANNOL 6145 Cockpit Care + Esponja):",
       "",
     ];
+    const batteryBrands = new Set<"bosch" | "ecuador">();
     items.forEach((it, idx) => {
       const pres = it.product.volume || it.product.plates || "Estándar";
+      const bBrand = classifyBatteryBrand({
+        sku: it.product.sku,
+        brand: it.product.brand,
+        category: it.product.category,
+        name: it.product.name,
+      });
+      if (bBrand) batteryBrands.add(bBrand);
       lines.push(`${idx + 1}. [Cód: ${it.product.sku}] ${it.product.name} — Presentación: ${pres} — Cant: ${it.quantity}`);
     });
     lines.push("");
+    if (batteryBrands.size > 0) {
+      const notes = Array.from(batteryBrands).map((b) => formatOfficialBatteryDiscountLabel(b));
+      lines.push(`🔋 Descuento oficial caja SRI: ${notes.join(" · ")}`);
+    }
     if (customerName.trim()) lines.push(`👤 Cliente / Taller: ${customerName.trim()}`);
     if (city.trim()) lines.push(`📍 Ciudad / Sector: ${city.trim()}`);
     if (rucCedula.trim()) lines.push(`📄 RUC / Cédula SRI: ${rucCedula.trim()}`);

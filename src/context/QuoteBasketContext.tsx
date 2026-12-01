@@ -4,6 +4,10 @@ import React, { createContext, useContext, useState, useEffect, useMemo } from "
 import { Product } from "@/data/products";
 import { BUSINESS_CONFIG } from "@/data/businessConfig";
 import { trackEvent } from "@/lib/analytics";
+import {
+  classifyBatteryBrand,
+  formatOfficialBatteryDiscountLabel,
+} from "@/lib/batteryBilling";
 
 export interface BasketItem {
   product: Product;
@@ -121,8 +125,16 @@ export function QuoteBasketProvider({ children }: { children: React.ReactNode })
       "",
     ];
 
+    const batteryBrands = new Set<"bosch" | "ecuador">();
     items.forEach((it, idx) => {
       const pres = it.product.volume || it.product.plates || "Estándar";
+      const bBrand = classifyBatteryBrand({
+        sku: it.product.sku,
+        brand: it.product.brand,
+        category: it.product.category,
+        name: it.product.name,
+      });
+      if (bBrand) batteryBrands.add(bBrand);
       lines.push(`${idx + 1}. [Cód: ${it.product.sku}] ${it.product.name}`);
       lines.push(
         `   Marca: ${it.product.brand} | Presentación: ${pres} | Cant: ${it.quantity} un.`
@@ -131,6 +143,10 @@ export function QuoteBasketProvider({ children }: { children: React.ReactNode })
 
     lines.push("");
     lines.push(`📦 Total ítems: ${items.length} referencias (${totalUnits} unidades en total)`);
+    if (batteryBrands.size > 0) {
+      const notes = Array.from(batteryBrands).map((b) => formatOfficialBatteryDiscountLabel(b));
+      lines.push(`🔋 Descuento oficial caja SRI: ${notes.join(" · ")}`);
+    }
 
     if (customerName.trim()) {
       lines.push(`👤 Cliente / Taller: ${customerName.trim()}`);

@@ -653,7 +653,7 @@ function parseMixedOrderLines(
       viscosity: visc,
       sku: row.sku,
       name: row.name,
-      unitPriceUsd: Number(row.quoted_pvp_iva.toFixed(2)),
+      unitPriceUsd: resolveExactSriCatalogPrice(row),
     });
   };
 
@@ -829,9 +829,35 @@ function extractEntitiesIntoState(
   }
 }
 
+/**
+ * Precio unitario exacto SRI al centavo (Lista s/IVA * 1.15) — idéntico a `batteryBilling.ts`
+ * para garantizar 0.00 USD de diferencia entre Excel, Web, Milo y Caja Titi.
+ */
+function resolveExactSriCatalogPrice(row: CatalogPricingRow | undefined): number {
+  if (!row) return 0;
+  const skuUpper = String(row.sku || "").toUpperCase();
+  if (
+    skuUpper.startsWith("COMBO-") &&
+    typeof row.price_with_iva_raw === "number" &&
+    Number.isFinite(row.price_with_iva_raw) &&
+    row.price_with_iva_raw > 0
+  ) {
+    return Math.round((row.price_with_iva_raw + Number.EPSILON) * 100) / 100;
+  }
+  if (typeof row.base_price_no_iva === "number" && Number.isFinite(row.base_price_no_iva) && row.base_price_no_iva > 0) {
+    const baseCents = Math.round(Math.round((row.base_price_no_iva + Number.EPSILON) * 100));
+    return Math.round((baseCents * 115) / 100) / 100;
+  }
+  if (typeof row.price_with_iva_raw === "number" && Number.isFinite(row.price_with_iva_raw) && row.price_with_iva_raw > 0) {
+    return Math.round((row.price_with_iva_raw + Number.EPSILON) * 100) / 100;
+  }
+  return Number((row.quoted_pvp_iva || 0).toFixed(2));
+}
+
 function getSkuPrice(skuMap: Map<string, CatalogPricingRow>, sku: string, fallback: number): number {
   const row = skuMap.get(sku.toUpperCase());
-  return row ? Number(row.quoted_pvp_iva.toFixed(2)) : fallback;
+  const p = resolveExactSriCatalogPrice(row);
+  return p > 0 ? p : fallback;
 }
 
 export function runMiloHumanizerTurn(params: {
@@ -1107,7 +1133,8 @@ export function runMiloHumanizerTurn(params: {
     const row = resolveCatalogAtfSku(params.catalog, state.atf_spec, state.marca_solicitada);
     if (row) {
       const qty = Math.max(1, state.litros_totales ?? 1);
-      const baseUsd = Number(((Math.round(row.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+      const unitUsd = resolveExactSriCatalogPrice(row);
+      const baseUsd = Number(((Math.round(unitUsd * 100) * qty) / 100).toFixed(2));
       const priced = priceWithPolicy(baseUsd, isNational, isPedernales);
       skusUsed = [row.sku];
       state.quoted_total_usd = priced.finalUsd;
@@ -1121,14 +1148,18 @@ export function runMiloHumanizerTurn(params: {
         : priced.freeShipping
           ? shipNote
           : "(desde $35 envío gratis nacional)";
-      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${row.quoted_pvp_iva.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
+      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${unitUsd.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
       const askTxt = state.ciudad_entrega
         ? "¿Te lo dejamos separado con tus datos?"
         : "¿Cuántos litros necesitas y a qué ciudad?";
       rawBubble = `En transmisión automática tenemos ${row.name}: ${qtyTxt} ${cityTxt}. ${askTxt}`;
     } else {
+      const pD3 = resolveExactSriCatalogPrice(resolveCatalogAtfSku(params.catalog, "dexron_iii", "MANNOL") ?? undefined);
+      const pD6 = resolveExactSriCatalogPrice(resolveCatalogAtfSku(params.catalog, "dexron_vi", "MANNOL") ?? undefined);
+      const pUlv = resolveExactSriCatalogPrice(resolveCatalogAtfSku(params.catalog, "ulv", "MANNOL") ?? undefined);
+      const pCvt = resolveExactSriCatalogPrice(resolveCatalogAtfSku(params.catalog, "cvt", "MANNOL") ?? undefined);
       rawBubble =
-        "Manejamos MANNOL ATF Dexron III ($11.90/L), Dexron VI ($16.50/L), ULV ($15.50/L) y CVT Nissan ($23.90/L). " +
+        `Manejamos MANNOL ATF Dexron III ($${(pD3 || 11.75).toFixed(2)}/L), Dexron VI ($${(pD6 || 16.05).toFixed(2)}/L), ULV ($${(pUlv || 15.3).toFixed(2)}/L) y CVT Nissan ($${(pCvt || 23.8).toFixed(2)}/L). ` +
         "¿Cuál especificación pide tu caja y cuántos litros necesitas?";
     }
   }
@@ -1138,7 +1169,8 @@ export function runMiloHumanizerTurn(params: {
     const row = resolveCatalogMoto4tSku(params.catalog, state.viscosidad, state.marca_solicitada);
     if (row) {
       const qty = Math.max(1, state.litros_totales ?? 1);
-      const baseUsd = Number(((Math.round(row.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+      const unitUsd = resolveExactSriCatalogPrice(row);
+      const baseUsd = Number(((Math.round(unitUsd * 100) * qty) / 100).toFixed(2));
       const priced = priceWithPolicy(baseUsd, isNational, isPedernales);
       skusUsed = [row.sku];
       state.quoted_total_usd = priced.finalUsd;
@@ -1152,14 +1184,17 @@ export function runMiloHumanizerTurn(params: {
         : priced.freeShipping
           ? shipNote
           : "(desde $35 envío gratis a todo Ecuador)";
-      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${row.quoted_pvp_iva.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
+      const qtyTxt = qty > 1 ? `${qty}L salen $${priced.finalUsd.toFixed(2)} c/IVA ($${unitUsd.toFixed(2)}/L)` : `sale $${priced.finalUsd.toFixed(2)} c/IVA el litro`;
       const askTxt = state.ciudad_entrega
         ? "¿Confirmamos esa cantidad para despacho?"
         : "¿Cuántos litros necesitas y a qué ciudad?";
       rawBubble = `Para moto 4T (embrague húmedo JASO MA/MA2) tenemos ${row.name}: ${qtyTxt} ${cityTxt}. ${askTxt}`;
     } else {
+      const pMn4t = resolveExactSriCatalogPrice(resolveCatalogMoto4tSku(params.catalog, "10W-40", "MANNOL") ?? undefined);
+      const pMotul = resolveExactSriCatalogPrice(resolveCatalogMoto4tSku(params.catalog, "10W-40", "MOTUL") ?? undefined);
+      const pAroil = resolveExactSriCatalogPrice(resolveCatalogMoto4tSku(params.catalog, "20W-50", "AROIL") ?? undefined);
       rawBubble =
-        "Para moto 4T tenemos MANNOL 4-Takt 10W-40 ($14.50/L), MOTUL Moto 5000 10W-40 ($8.00/L) y AROIL 4T 20W-50 ($4.90/L). ¿Cuál prefieres?";
+        `Para moto 4T tenemos MANNOL 4-Takt 10W-40 ($${(pMn4t || 14.35).toFixed(2)}/L), MOTUL Moto 5000 10W-40 ($${(pMotul || 7.99).toFixed(2)}/L) y AROIL 4T 20W-50 ($${(pAroil || 4.8).toFixed(2)}/L). ¿Cuál prefieres?`;
     }
   }
   // 7. Pedido mayorista de canecas 20L con cantidades exactas (ej. 4x15W-40 + 1x10W-40 = $633.50)
@@ -1316,7 +1351,7 @@ export function runMiloHumanizerTurn(params: {
         const isToyotaLexus = Boolean(state.vehiculo_modelo && /toyota|lexus/i.test(state.vehiculo_modelo));
         const altSku = isToyotaLexus ? "012MN7709-4" : "COMBO-MANNOL-1B";
         const altRow = skuMap.get(altSku);
-        const altBase = altRow ? Number(altRow.quoted_pvp_iva.toFixed(2)) : c5w30Base;
+        const altBase = altRow ? resolveExactSriCatalogPrice(altRow) : c5w30Base;
         const priced = priceWithPolicy(altBase, isNational, isPedernales);
         skusUsed = [altSku];
         state.quoted_total_usd = priced.finalUsd;
@@ -1362,9 +1397,11 @@ export function runMiloHumanizerTurn(params: {
         if (galRow) {
           const extraQty = litRow ? Math.max(0, desiredLiters - baseLiters) : 0;
           const totalLiters = baseLiters + extraQty;
+          const galUnitUsd = resolveExactSriCatalogPrice(galRow);
+          const litUnitUsd = litRow ? resolveExactSriCatalogPrice(litRow) : 0;
           const baseCents =
-            Math.round(galRow.quoted_pvp_iva * 100) +
-            (litRow ? Math.round(litRow.quoted_pvp_iva * 100) * extraQty : 0);
+            Math.round(galUnitUsd * 100) +
+            (litRow ? Math.round(litUnitUsd * 100) * extraQty : 0);
           const baseTotal = Number((baseCents / 100).toFixed(2));
           const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
           skusUsed = extraQty > 0 && litRow ? [galRow.sku, litRow.sku] : [galRow.sku];
@@ -1387,7 +1424,8 @@ export function runMiloHumanizerTurn(params: {
           rawBubble = `${veh}: ${galRow.name}${extraTxt} sale $${priced.finalUsd.toFixed(2)} c/IVA ${shipTxt}. ${askTxt}`;
         } else if (litRow) {
           const qty = Math.max(1, desiredLiters);
-          const baseTotal = Number(((Math.round(litRow.quoted_pvp_iva * 100) * qty) / 100).toFixed(2));
+          const litUnitUsd = resolveExactSriCatalogPrice(litRow);
+          const baseTotal = Number(((Math.round(litUnitUsd * 100) * qty) / 100).toFixed(2));
           const priced = priceWithPolicy(baseTotal, isNational, isPedernales);
           skusUsed = [litRow.sku];
           state.quoted_total_usd = priced.finalUsd;
@@ -1399,7 +1437,7 @@ export function runMiloHumanizerTurn(params: {
             ? "¿Confirmamos esos litros para despacho?"
             : "¿En qué ciudad estás?";
           rawBubble =
-            `Tenemos ${litRow.name} a $${litRow.quoted_pvp_iva.toFixed(2)}/L (${qty}L = $${priced.finalUsd.toFixed(2)} c/IVA${cityTxt}). ${askTxt}`;
+            `Tenemos ${litRow.name} a $${litUnitUsd.toFixed(2)}/L (${qty}L = $${priced.finalUsd.toFixed(2)} c/IVA${cityTxt}). ${askTxt}`;
         }
       } else {
         let comboSku = "COMBO-MANNOL-2A";

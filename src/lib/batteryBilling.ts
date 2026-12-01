@@ -96,6 +96,92 @@ export function classifyBatteryBrand(item: BatteryCatalogLikeRow): "ecuador" | "
   return null;
 }
 
+export interface UnifiedCatalogPricing {
+  sku: string;
+  kind: "battery" | "catalog";
+  basePriceNoIva: number;
+  exactSriPriceIva: number;
+  effectiveUnitPriceIva: number;
+  batteryBreakdown: BatteryBillingBreakdown | null;
+}
+
+/**
+ * Precio exacto de caja SRI (Lista s/IVA * 1.15) en centavos enteros.
+ * Cero redondeo comercial inflado (.00/.50/.90) y cero deriva IEEE-754.
+ */
+export function computeExactSriPriceIva(basePriceNoIva: number): number {
+  if (!Number.isFinite(basePriceNoIva) || basePriceNoIva <= 0) return 0;
+  const baseCents = Math.round(round2(basePriceNoIva) * 100);
+  return Math.round((baseCents * 115) / 100) / 100;
+}
+
+/**
+ * Resuelve el precio unitario exacto c/IVA SRI de cualquier SKU del catálogo unificado:
+ * - Combos oficiales (`COMBO-*`): respeta el precio exacto del combo (`price_with_iva_raw`).
+ * - Lubricantes, filtros, refrigerantes, aditivos y lista base de baterías: `base_price_no_iva * 1.15` al centavo SRI.
+ */
+export function computeExactSriCatalogPrice(item: BatteryCatalogLikeRow): number {
+  if (!item) return 0;
+  const skuUpper = String(item.sku || "").toUpperCase();
+  if (
+    skuUpper.startsWith("COMBO-") &&
+    typeof item.price_with_iva_raw === "number" &&
+    Number.isFinite(item.price_with_iva_raw) &&
+    item.price_with_iva_raw > 0
+  ) {
+    return round2(item.price_with_iva_raw);
+  }
+  if (typeof item.base_price_no_iva === "number" && Number.isFinite(item.base_price_no_iva) && item.base_price_no_iva > 0) {
+    return computeExactSriPriceIva(item.base_price_no_iva);
+  }
+  if (typeof item.price_with_iva_raw === "number" && Number.isFinite(item.price_with_iva_raw) && item.price_with_iva_raw > 0) {
+    return round2(item.price_with_iva_raw);
+  }
+  if (typeof item.quoted_pvp_iva === "number" && Number.isFinite(item.quoted_pvp_iva) && item.quoted_pvp_iva > 0) {
+    return round2(item.quoted_pvp_iva);
+  }
+  return 0;
+}
+
+/**
+ * Motor único compartido (Excel == Web == QuoteBasket == Milo == Caja Titi).
+ */
+export function resolveUnifiedCatalogPricing(item: BatteryCatalogLikeRow): UnifiedCatalogPricing | null {
+  if (!item || !item.sku) return null;
+  const batteryBreakdown = computeBatteryBilling(item);
+  if (batteryBreakdown) {
+    return {
+      sku: item.sku,
+      kind: "battery",
+      basePriceNoIva: batteryBreakdown.basePriceNoIva,
+      exactSriPriceIva: batteryBreakdown.listPriceIva,
+      effectiveUnitPriceIva: batteryBreakdown.priceWithTradeIn,
+      batteryBreakdown,
+    };
+  }
+  const exactSriPriceIva = computeExactSriCatalogPrice(item);
+  if (exactSriPriceIva <= 0) return null;
+  const basePriceNoIva =
+    typeof item.base_price_no_iva === "number" && Number.isFinite(item.base_price_no_iva) && item.base_price_no_iva > 0
+      ? round2(item.base_price_no_iva)
+      : round2(exactSriPriceIva / (1 + ECUADOR_IVA_RATE));
+  return {
+    sku: item.sku,
+    kind: "catalog",
+    basePriceNoIva,
+    exactSriPriceIva,
+    effectiveUnitPriceIva: exactSriPriceIva,
+    batteryBreakdown: null,
+  };
+}
+
+export function formatOfficialBatteryDiscountLabel(brand: "bosch" | "ecuador"): string {
+  const r = OFFICIAL_BATTERY_DISCOUNT_RATES[brand];
+  return brand === "bosch"
+    ? `Bosch (-${r.withTradeInPct}% entregando usada / -${r.withoutTradeInPct}% sin usada)`
+    : `Baterías Ecuador (-${r.withTradeInPct}% entregando usada / -${r.withoutTradeInPct}% sin usada)`;
+}
+
 /**
  * Calcula los precios finales exactos de caja SRI (CON usada y SIN usada) para cualquier batería del catálogo oficial.
  * Jamás aplica >25% a Bosch ni redondeos inflados que descuadren la factura de Titi.

@@ -287,5 +287,6 @@ test("Auditoría estática de producción: route.ts sin debouncer en RAM + herme
   assert.ok(dbSrc.includes("last_inbound_nonce"), "hermesDb.ts debe mantener columna monotónica last_inbound_nonce");
   assert.ok(dbSrc.includes("last_inbound_at"), "hermesDb.ts debe mantener columna last_inbound_at");
   assert.ok(dbSrc.includes("FOR UPDATE"), "hermesDb.ts debe usar bloqueo de fila FOR UPDATE en Postgres");
-  assert.ok(dbSrc.includes("PG_DEBOUNCE_WINDOW_MS = 2100"), "ventana Postgres debe estar en 2.0s–2.2s (2100ms)");
+  assert.ok(dbSrc.includes("PG_DEBOUNCE_WINDOW_MS = 3000"), "ventana Postgres debe estar en 3.0s (3000ms)");
+  assert.ok(routeSrc.includes("isInboundNonceStillCurrent"), "route.ts debe verificar frescura del nonce antes de enviar");
 });

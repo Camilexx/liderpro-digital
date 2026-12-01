@@ -1045,20 +1045,24 @@ export function escapeTelegramHtml(raw: string): string {
     .replace(/>/g, "&gt;");
 }
 
-export function buildEscalationInlineKeyboard(phoneDigits: string): Record<string, unknown> | undefined {
+export function buildEscalationInlineKeyboard(
+  phoneDigits: string,
+  opts?: { isSandboxTest?: boolean }
+): Record<string, unknown> | undefined {
   const digits = String(phoneDigits || "").replace(/[^\d]/g, "");
   if (digits.length < 9) return undefined;
+  const p = opts?.isSandboxTest ? "lptest" : "lp";
   return {
     inline_keyboard: [
-      [{ text: "📜 Ver últimos 15 msjs", callback_data: `lp:h:${digits}` }],
       [
-        { text: "🏪 Preguntar: ¿Local o Domicilio?", callback_data: `lp:loc:${digits}` },
-        { text: "💳 Pedir Comprobante", callback_data: `lp:pay:${digits}` },
+        { text: "📲 Enviar a Gene", callback_data: `${p}:gene:${digits}` },
+        { text: "🏪 Enviar a Mostrador Pedernales", callback_data: `${p}:mostrador:${digits}` },
       ],
       [
-        { text: "✅ Aprobar Sugerido", callback_data: `lp:sug:${digits}` },
-        { text: "🤖 Devolver control a Milo", callback_data: `lp:bot:${digits}` },
+        { text: "✍️ Solucionar Yo Directo", callback_data: `${p}:reply:${digits}` },
+        { text: "📜 Historial", callback_data: `${p}:h:${digits}` },
       ],
+      [{ text: "🤖 Devolver a Milo", callback_data: `${p}:bot:${digits}` }],
     ],
   };
 }
@@ -1352,9 +1356,75 @@ export function formatVerifiedEscalationAlert(params: {
   );
 }
 
+function formatCompactModalityForCard(
+  modalidad: DeliveryModality | null | undefined,
+  city?: string | null
+): string {
+  const isLocal = isPedernalesLocalZone(city);
+  if (modalidad === "RETIRO_EN_LOCAL" || modalidad === "RETIRO_EN_LOCAL_CONFIRMADO") {
+    return "Mostrador Pedernales";
+  }
+  if (modalidad === "ENTREGA_DOMICILIO_PEDERNALES") {
+    return "Domicilio Pedernales";
+  }
+  if (isLocal) {
+    return "Mostrador / Domicilio Pedernales";
+  }
+  return city ? `Envío Nacional (${city})` : "Envío Nacional";
+}
+
+function formatCompactPaymentForCard(
+  paymentStatusLabel?: string | null,
+  modalidad?: DeliveryModality | null,
+  comprobanteRecibido?: boolean | null
+): string {
+  const up = String(paymentStatusLabel || "").toUpperCase();
+  if (comprobanteRecibido || up.includes("COMPROBANTE ADJUNTO") || up.includes("VERIFICADO") || up.includes("PAGADO")) {
+    return "🟢 Comprobante adjunto";
+  }
+  if (modalidad === "RETIRO_EN_LOCAL" || modalidad === "RETIRO_EN_LOCAL_CONFIRMADO" || up.includes("PAGO EN LOCAL")) {
+    return "🟡 Pago en local";
+  }
+  return "🔴 Pendiente de pago";
+}
+
+function extractCompactDetailLine(confirmedByClient: string, fallbackReason: string): string {
+  const cleanedLines = String(confirmedByClient || "")
+    .split("\n")
+    .map((l) => l.replace(/^[•\-*]\s*/, "").replace(/\*/g, "").replace(/\[INTERNO EDWIN:[^\]]*\]/gi, "").trim())
+    .filter(
+      (l) =>
+        Boolean(l) &&
+        !/^(Destino confirmado|Modalidad|Nombre confirmado|RUC\/CI|Resumen):/i.test(l)
+    );
+  const joined = cleanedLines.slice(0, 2).join(" · ").replace(/\s+/g, " ").trim();
+  return (joined || fallbackReason || "Consulta por confirmar").slice(0, 140);
+}
+
+function extractCompactAmountUsd(confirmedByClient: string, quotedTotalUsd?: number | null): string {
+  if (typeof quotedTotalUsd === "number" && Number.isFinite(quotedTotalUsd) && quotedTotalUsd > 0) {
+    return `$${quotedTotalUsd.toFixed(2)} USD`;
+  }
+  const m = String(confirmedByClient || "").match(/\$\s?(\d+(?:\.\d{2})?)/);
+  if (m) return `$${Number(m[1]).toFixed(2)} USD`;
+  return "Por confirmar";
+}
+
+function extractGroupedLastUserMessages(recentMessages?: TranscriptMessageSnippet[] | null): string {
+  if (!Array.isArray(recentMessages) || recentMessages.length === 0) {
+    return "(sin mensaje reciente)";
+  }
+  const userMsgs = recentMessages
+    .filter((m) => m.role === "user" && String(m.content || "").trim())
+    .slice(-3)
+    .map((m) => String(m.content || "").replace(/\s+/g, " ").trim());
+  if (userMsgs.length === 0) return "(sin mensaje reciente)";
+  return userMsgs.join(" | ").slice(0, 180);
+}
+
 /**
- * Versión HTML segura para Telegram Bot API (`parse_mode: "HTML"`).
- * Inmune a `_`, `*`, `[` en textos reales de clientes y expone `Tel: 593...` para Reply nativo.
+ * Formato Ejecutivo Limpio de 6 Líneas para Telegram Bot API (`parse_mode: "HTML"`).
+ * Cero relleno, escaneable en 1 segundo, inmune a caracteres especiales y compatible con Reply nativo + /r.
  */
 export function formatVerifiedEscalationAlertHtml(params: {
   urgency: "alta" | "media" | "baja";
@@ -1363,6 +1433,7 @@ export function formatVerifiedEscalationAlertHtml(params: {
   contactRef: string;
   city?: string | null;
   adTag?: string | null;
+  adId?: string | null;
   reason: string;
   confirmedByClient: string;
   missingFieldsAsked: string;
@@ -1370,40 +1441,90 @@ export function formatVerifiedEscalationAlertHtml(params: {
   isUpdate?: boolean;
   paymentStatusLabel?: string | null;
   modalidadEntrega?: DeliveryModality | null;
+  comprobanteRecibido?: boolean | null;
+  quotedTotalUsd?: number | null;
+  isReadyForDispatch?: boolean;
   recentMessages?: TranscriptMessageSnippet[] | null;
   isSandboxTest?: boolean;
 }): string {
-  const safeName = sanitizeCustomerName(params.customerName) || "Sin nombre confirmado";
+  const safeName = sanitizeCustomerName(params.customerName) || "Cliente WhatsApp";
   const cityLabel = params.city || "Por confirmar";
-  const adTagLabel = params.adTag || "Orgánico";
-  const paymentLabel = params.paymentStatusLabel || "🔴 SIN COMPROBANTE";
-  const modalityLabel = formatDeliveryModalityLabel(
-    params.modalidadEntrega || (isPedernalesLocalZone(params.city) ? "PENDIENTE" : "ENVIO_NACIONAL"),
-    params.city
+  const originLabel = params.adId
+    ? `Meta Ad ${params.adId}${params.adTag ? ` (${params.adTag})` : ""}`
+    : params.adTag && !params.adTag.startsWith("ORG")
+    ? `Meta Ad ${params.adTag}`
+    : "Orgánico";
+
+  const modalityShort = formatCompactModalityForCard(params.modalidadEntrega, params.city);
+  const paymentShort = formatCompactPaymentForCard(
+    params.paymentStatusLabel,
+    params.modalidadEntrega,
+    params.comprobanteRecibido
   );
-  const transcriptBlock = formatRecentTranscriptForAlert(params.recentMessages, 6);
-  const testPrefix = params.isSandboxTest ? "🧪 [PRUEBA CONTROLADA — NO ENVÍA A CLIENTA REAL]\n" : "";
-  const header = params.isUpdate
-    ? `🔄 <b>ACTUALIZACIÓN ESCALAMIENTO MILO — [URGENCIA: ${escapeTelegramHtml(params.urgency.toUpperCase())}]</b>`
-    : `🚨 <b>ESCALAMIENTO MILO — [URGENCIA: ${escapeTelegramHtml(params.urgency.toUpperCase())}]</b>`;
-  const phoneLine = params.phoneDigits
-    ? `<code>${escapeTelegramHtml(params.phoneDigits)}</code>`
+  const readyForDispatch =
+    Boolean(params.isReadyForDispatch) ||
+    paymentShort.startsWith("🟢") ||
+    params.modalidadEntrega === "RETIRO_EN_LOCAL_CONFIRMADO";
+
+  const sandboxTag = params.isSandboxTest ? "🧪 [SIMULACIÓN SEGURA] " : "";
+  const statusHeader = readyForDispatch
+    ? `🟢 <b>VENTA LISTA PARA DESPACHO</b>`
+    : `🟡 <b>APOYO REQUERIDO</b>`;
+
+  const digits = String(params.phoneDigits || "").replace(/[^\d]/g, "");
+  const clickablePhone = digits
+    ? `<a href="https://wa.me/${escapeTelegramHtml(digits)}"><code>+${escapeTelegramHtml(digits)}</code></a>`
     : escapeTelegramHtml(params.contactRef);
 
-  const cleanConfirmed = params.confirmedByClient.replace(/\*/g, "");
+  const detailLine = extractCompactDetailLine(params.confirmedByClient, params.reason);
+  const amountLine = extractCompactAmountUsd(params.confirmedByClient, params.quotedTotalUsd);
+  const actionOneLine = String(params.reason || params.missingFieldsAsked || "Revisar y responder al cliente")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 140);
+  const lastClientGrouped = extractGroupedLastUserMessages(params.recentMessages);
 
-  return (
-    `${testPrefix}${header}\n` +
-    `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> ${phoneLine} | ${escapeTelegramHtml(cityLabel)} | ${escapeTelegramHtml(adTagLabel)}\n` +
-    `💳 <b>ESTADO DE COBRO:</b> ${escapeTelegramHtml(paymentLabel)}\n` +
-    `📦 <b>MODALIDAD:</b> ${escapeTelegramHtml(modalityLabel)}\n` +
-    `<b>Motivo:</b> ${escapeTelegramHtml(params.reason)}\n\n` +
-    `✅ <b>CONFIRMADO POR CLIENTE:</b>\n${escapeTelegramHtml(cleanConfirmed)}\n\n` +
-    `❓ <b>DATO FALTANTE / BLOQUEO:</b>\n• ${escapeTelegramHtml(params.missingFieldsAsked)}\n\n` +
-    `🗣️ <b>ÚLTIMOS 6 MENSAJES:</b>\n${escapeTelegramHtml(transcriptBlock)}\n\n` +
-    `💬 <b>MENSAJE HUMANO SUGERIDO:</b>\n"${escapeTelegramHtml(params.suggestedReply)}"\n\n` +
-    `<i>↩️ Haz Responder (Reply) a esta tarjeta para contestar directo desde WhatsApp Oficial de LíderPro (pausa a Milo 2h).</i>`
-  );
+  return [
+    `${sandboxTag}${statusHeader} · ${escapeTelegramHtml(originLabel)}`,
+    `👤 <b>Cliente:</b> ${escapeTelegramHtml(safeName)} · ${clickablePhone} · ${escapeTelegramHtml(cityLabel)} / ${escapeTelegramHtml(modalityShort)}`,
+    `🛒 <b>Detalle:</b> ${escapeTelegramHtml(detailLine)}`,
+    `💵 <b>Cobro:</b> ${escapeTelegramHtml(amountLine)} · ${escapeTelegramHtml(paymentShort)}`,
+    `📌 <b>Acción / Motivo:</b> ${escapeTelegramHtml(actionOneLine)}`,
+    `💬 <b>Último del cliente:</b> "${escapeTelegramHtml(lastClientGrouped)}"`,
+  ].join("\n");
+}
+
+/**
+ * Construye la orden limpia lista para ejecutar al transferir un caso por WhatsApp a Gene o Mostrador Pedernales.
+ */
+export function buildStaffDispatchOrderText(params: {
+  target: "gene" | "mostrador";
+  customerName?: string | null;
+  clientPhoneDigits: string;
+  city?: string | null;
+  modality?: string | null;
+  detail?: string | null;
+  amountLabel?: string | null;
+  paymentLabel?: string | null;
+  actionNote?: string | null;
+  lastClientMessage?: string | null;
+}): string {
+  const roleHeader =
+    params.target === "gene"
+      ? "📲 *ORDEN TRANSFERIDA A GENE — LÍDERPRO*"
+      : "🏪 *ORDEN DE DESPACHO — MOSTRADOR PEDERNALES*";
+  const safeName = sanitizeCustomerName(params.customerName) || "Cliente WhatsApp";
+  const digits = String(params.clientPhoneDigits || "").replace(/[^\d]/g, "");
+  const waLink = digits ? `https://wa.me/${digits}` : "Sin número";
+  return [
+    roleHeader,
+    `👤 Cliente: ${safeName} (${waLink})`,
+    `📍 Modalidad: ${params.city || "Pedernales"} · ${params.modality || "Por confirmar"}`,
+    `🛒 Detalle: ${params.detail || "Revisar detalle con cliente"}`,
+    `💵 Cobro: ${params.amountLabel || "Por confirmar"} · ${params.paymentLabel || "🔴 Pendiente de pago"}`,
+    `📌 Acción: ${params.actionNote || "Atender y confirmar entrega/cobro"}`,
+    `💬 Último del cliente: "${(params.lastClientMessage || "").slice(0, 180)}"`,
+  ].join("\n");
 }
 
 // ---------------------------------------------------------------------------

@@ -54,6 +54,7 @@ export interface AdAttribution {
   adTag?: string | null;
   ctwaClid?: string | null;
   adHeadline?: string | null;
+  adBody?: string | null;
   adSourceUrl?: string | null;
 }
 
@@ -353,12 +354,13 @@ interface FallbackStoreData {
   conversionEvents?: Array<{
     id: number;
     sessionId: string;
-    eventName: FunnelStage;
+    eventName: FunnelStage | "QualifiedLead" | "Purchase";
     adId: string | null;
     adTag: string | null;
     ctwaClid: string | null;
     valueUsd: number | null;
     skusUsed: string[];
+    metaCapiSent?: boolean;
     createdAt: string;
   }>;
   weeklyAudits: Array<{
@@ -1927,6 +1929,8 @@ export async function flagCustomerHumanEscalation(input: {
   customerPhone?: string | null;
   city?: string | null;
   adTag?: string | null;
+  adId?: string | null;
+  quotedTotalUsd?: number | null;
   vehicleLabel?: string | null;
   quotedSummary?: string | null;
   confirmedByClient?: string | null;
@@ -2108,6 +2112,7 @@ export async function flagCustomerHumanEscalation(input: {
     contactRef: clientContactPrivate,
     city: input.city,
     adTag: input.adTag,
+    adId: input.adId ?? null,
     reason: safeReason,
     confirmedByClient: confirmedBlock,
     missingFieldsAsked: missingBlock,
@@ -2115,6 +2120,8 @@ export async function flagCustomerHumanEscalation(input: {
     isUpdate: input.isUpdate,
     paymentStatusLabel: paymentBadge,
     modalidadEntrega,
+    comprobanteRecibido: Boolean(input.comprobanteRecibido),
+    quotedTotalUsd: input.quotedTotalUsd ?? null,
     recentMessages,
   });
 
@@ -2401,12 +2408,13 @@ export async function claimWebhookMessageId(dedupKey: string): Promise<boolean> 
 
 export interface ConversionEventInput {
   sessionId: string;
-  eventName: FunnelStage;
+  eventName: FunnelStage | "QualifiedLead" | "Purchase";
   adId?: string | null;
   adTag?: string | null;
   ctwaClid?: string | null;
   valueUsd?: number | null;
   skusUsed?: string[];
+  metaCapiSent?: boolean;
 }
 
 export interface PendingFollowupItem {
@@ -2434,10 +2442,19 @@ export async function recordConversionEvent(input: ConversionEventInput): Promis
     if (pool) {
       await pool.query(
         `INSERT INTO conversion_events (
-           session_id, event_name, ad_id, ad_tag, ctwa_clid, value_usd, skus_json, created_at
+           session_id, event_name, ad_id, ad_tag, ctwa_clid, value_usd, skus_json, meta_capi_sent, created_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW())`,
-        [cleanSession, input.eventName, input.adId ?? null, input.adTag ?? null, input.ctwaClid ?? null, val, JSON.stringify(skus)]
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, NOW())`,
+        [
+          cleanSession,
+          input.eventName,
+          input.adId ?? null,
+          input.adTag ?? null,
+          input.ctwaClid ?? null,
+          val,
+          JSON.stringify(skus),
+          Boolean(input.metaCapiSent),
+        ]
       );
       return;
     }
@@ -2512,10 +2529,10 @@ export async function listPending24hFollowups(
 }
 
 /**
- * Ventana atómica de agrupación de ráfagas de WhatsApp en Postgres (2.0s–2.2s).
+ * Ventana atómica de agrupación de ráfagas de WhatsApp en Postgres (3.0s).
  * Elimina cualquier dependencia de RAM local entre invocaciones Serverless paralelas.
  */
-export const PG_DEBOUNCE_WINDOW_MS = 2100;
+export const PG_DEBOUNCE_WINDOW_MS = 3000;
 
 export interface RegisterInboundBurstInput {
   sessionId: string;
@@ -2865,10 +2882,50 @@ export async function claimInboundBurstIfWinner(
 }
 
 /**
- * Resuelve la ventana de debounce en ms (`2000–2200ms` en producción por defecto: `2100ms`).
+ * Verifica antes de enviar a WhatsApp si el nonce de ráfaga sigue siendo el más reciente.
+ * Evita respuestas duplicadas cuando llega otro mensaje del cliente mientras el LLM estaba pensando.
+ */
+export async function isInboundNonceStillCurrent(
+  sessionId: string,
+  expectedNonce: number
+): Promise<boolean> {
+  const key = sessionId.trim();
+  if (!key || !Number.isFinite(expectedNonce) || expectedNonce <= 0) return true;
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query<{ last_inbound_nonce: string | number | null }>(
+        `SELECT last_inbound_nonce FROM customers WHERE phone_or_session = $1 LIMIT 1`,
+        [key]
+      );
+      if (res.rows.length === 0) return true;
+      const current = Number(res.rows[0].last_inbound_nonce || 0);
+      return current <= expectedNonce;
+    }
+  } catch {
+    return true;
+  }
+  const store = loadFallbackStore();
+  const current = store.customers[key]?.lastInboundNonce ?? expectedNonce;
+  return current <= expectedNonce;
+}
+
+/**
+ * Resuelve el número WhatsApp del staff operativo (Gene o Mostrador Pedernales) sin exponer secretos.
+ */
+export function resolveStaffWhatsAppPhone(target: "gene" | "mostrador"): string {
+  const raw =
+    target === "gene"
+      ? process.env.LIDERPRO_GENE_WHATSAPP || process.env.GENE_NOTIFY_PHONE || ""
+      : process.env.LIDERPRO_MOSTRADOR_WHATSAPP || process.env.COUNTER_NOTIFY_PHONE || "";
+  return raw.replace(/[^\d]/g, "");
+}
+
+/**
+ * Resuelve la ventana de debounce en ms (`3000ms` por defecto; rango seguro `2800–4500ms`).
  */
 export function resolvePgDebounceWindowMs(): number {
   const raw = Number(process.env.MILO_PG_DEBOUNCE_MS || PG_DEBOUNCE_WINDOW_MS);
   if (!Number.isFinite(raw) || raw < 0) return PG_DEBOUNCE_WINDOW_MS;
-  return Math.min(2200, Math.max(2000, Math.round(raw)));
+  return Math.min(4500, Math.max(2800, Math.round(raw)));
 }

@@ -59,6 +59,7 @@ import {
   createEmptyHumanizerState,
   enforceMicroBubbles,
   hasRoboticOrLeakedTone,
+  normalizeEcuadorianHumanCopy,
   runMiloHumanizerTurn,
   type CatalogPricingRow,
 } from "@/lib/miloHumanizerV2";
@@ -110,6 +111,7 @@ export interface HermesResult {
   escalationAlertPreview?: string | null;
   cartTotalUsd?: number | null;
   qualifiedLeadReady?: boolean;
+  paymentClosingIntentReady?: boolean;
 }
 
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
@@ -161,15 +163,17 @@ export const MILO_SYSTEM_PROMPT =
   "  • PROHIBICIÓN ABSOLUTA ANTI-FRAUDE: Si un cliente dice que ya transfirió o envía un comprobante, JAMÁS confirmes el pago ni des hora de salida o autorización de retiro; indica siempre que el comprobante entra a verificación con administración y mostrador (estado: pendiente por verificar).\n" +
   "  • Facturación: 100% con factura electrónica autorizada por el SRI.\n" +
   "- Descuentos oficiales de baterías sobre PVP con IVA: Baterías Ecuador 35% entregando batería usada / 30% sin entregar usada; Baterías Bosch 25% entregando usada / 20% sin usada.\n\n" +
-  "PSICOLOGÍA DE VENTA CONSULTIVA Y RITMO MÓVIL (<= 380–420 CARACTERES):\n" +
-  "1) INTERÉS GENUINO ANTES QUE VENTA FRÍA:\n" +
-  "   • 4x4 / Camionetas: destaca la protección real de motor y turbo con calidad alemana MANNOL, el litraje exacto sin quedarse corto y la comodidad de recibir todo el kit listo en un solo envío.\n" +
-  "   • Flotas / Talleres: destaca cero tiempos muertos, stock inmediato y resolver varias unidades en un solo pedido.\n" +
-  "   • Cierre por micro-compromiso: termina SIEMPRE con 1 pregunta natural centrada en el cliente (ej. '¿Para cuándo le toca el cambio?', '¿Su motor lleva 5 o 6 litros?', '¿Retira en Pedernales o se lo enviamos?').\n" +
-  "   • Entiende faltas de ortografía y jerga local ('votando umo', '16 w40' = 15W-40, 'Dimax' = D-Max, 'traga full gaso'), escribiendo siempre con ortografía impecable.\n" +
-  "   • CERO MULETILLAS REPETITIVAS: JAMÁS uses 'jefe', 'pana', 'vecino' ni 'ñaño' en consultas B2B/flota, ni los repitas en la conversación.\n" +
-  "   • Formato WhatsApp limpio y ultracorto (<= 380–420 caracteres, 4 a 6 líneas): da 1 recomendación ganadora clara con su precio exacto c/IVA + 1 pregunta natural de cierre. CERO tablas Markdown y CERO códigos SKU salvo que los pidan.\n" +
-  "   • Contexto CTWA: si aparece [ORIGEN ANUNCIO CTWA] y escriben 'Hola', 'Precio' o 'Info', responde directo sobre ese producto con 1 pregunta corta de calificación.\n" +
+  "PSICOLOGÍA DE VENTA HUMANA EN WHATSAPP (25 A 40 PALABRAS MÁXIMO · CERO PLANTILLAS IA):\n" +
+  "1) TONO HUMANO ECUATORIANO DIRECTO (CERO ROBÓTICO, CERO VOSEO):\n" +
+  "   • Mensajes breves, claros y naturales de 25 a 40 palabras (<= 280 caracteres), en 1 solo bloque limpio y con UNA sola pregunta de avance por turno.\n" +
+  "   • Español comercial ecuatoriano respetuoso ('tú' o 'usted'): PROHIBIDO voseo argentino ('podés', 'sumás', 'hacés', 'recordá', 'tenés'), PROHIBIDO 'jefe/pana/vecino/ñaño', PROHIBIDO repetir sílabas o palabras ('tu tu'), PROHIBIDO frases de bot ('¡Gracias por la actualización!', 'Aquí tienes los precios reales confirmados por catálogo', listas con viñetas largas o códigos SKU).\n" +
+  "   • Entiende jerga, faltas de ortografía, notas de voz y fotos ('5 30' = 5W-30, '16 w40' = 15W-40, 'Dimax' = D-Max, 'amperias' = amperios). Si el cliente ya mostró foto o audio con su producto/vehículo, JAMÁS le pidas repetirlo.\n" +
+  "   • Si el cliente pide explícitamente un producto suelto (ej. 'solo el galón 5W-30'), dale el precio exacto del galón (4L/5L) sin forzarle un kit de 7L ni confundir 1 litro con un galón.\n" +
+  "   • Contexto anuncio CTWA: si llega con [ORIGEN ANUNCIO CTWA] o referral (headline/body) y dice 'Hola', 'Precio' o 'Info', responde directo sobre la promoción exacta de ese anuncio.\n" +
+  "   • SECUENCIA GANADORA DE 3 PASOS HASTA CERRAR:\n" +
+  "     Paso 1: Confirmar vehículo/especificación y dar precio exacto c/IVA (en baterías destacar descuento entregando usada + instalación y chequeo gratis en Pedernales; en aceites destacar combo o presentación exacta).\n" +
+  "     Paso 2: Cerrar modalidad exacta: Retiro en Mostrador Pedernales, Domicilio en Pedernales o Envío Nacional con guía tras comprobante.\n" +
+  "     Paso 3: Confirmar pago/comprobante para registrar el pedido ya cerrado (o escalar solo si es producto fuera de catálogo, reclamo, mayoreo >=10 canecas o duda real tras 1 aclaración).\n" +
   "   • Baterías con vehículo conocido: llama a `buscar_en_catalogo` y cotiza directo SIN pedir grupo de batería.\n" +
   "2) ADITIVOS UNIVERSALES + BLOQUEO DURO DE FILTROS SIN VEHÍCULO:\n" +
   "   • Ante síntoma + combustible, llama a `buscar_en_catalogo` en este turno y da el precio exacto con IVA del aditivo (JAMÁS uses $35.00 como precio de producto).\n" +
@@ -500,6 +504,9 @@ function sanitizeWhatsAppFormatting(
   // Regla inquebrantable de neutralidad logística y corte horario America/Guayaquil
   text = sanitizeMiloLogisticsText(text);
 
+  // Español ecuatoriano limpio: cero voseo argentino, cero tartamudeo ("tu tu"), cero "El galón (1L)"
+  text = normalizeEcuadorianHumanCopy(text);
+
   // Clean excessive blank lines and stray spacing
   text = text.replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   return text;
@@ -669,14 +676,14 @@ function evaluateDeterministicEscalationSignal(params: {
 
   // Gestión autónoma completa de Milo:
   // Pedidos estándar de canecas con stock/precio en catálogo (ej. 5 canecas) los gestiona y cierra Milo solo.
-  // Escalar a ADMIN_NOTIFY_PHONE ÚNICAMENTE en casos urgentes reales:
+  // Escalar a humano ÚNICAMENTE cuando hay motivo comercial real (JAMÁS por la palabra suelta "urgente" en Turno 1):
   // 1) Vehículos pesados sin filtros mapeados (Sinotruk/Weichai/Howo/Shacman/Glory) o tambores 55 GL sin SKU
   // 2) Flota masiva (>=10 canecas o >=3 marcas distintas)
-  // 3) Urgencia explícita / reclamo / garantía dañada / cliente exige encargado humano
+  // 3) Reclamo / garantía dañada / devolución / cliente exige explícitamente hablar con asesor/encargado humano
   // 4) Crédito/plazo, descuento especial explícito o contra entrega fuera de Pedernales
   const hasUnmatchedBulk = Boolean(params.bulkQuote && params.bulkQuote.unmatchedSpecs.length > 0);
   const asksUrgentHumanOrComplaint =
-    /\b(urgente|emergencia|hablar\s+con\s+(?:un\s+)?(?:asesor|humano|encargado|gerente|dueno|persona)|pasame\s+con|reclamo|queja|estafa|garantia\s+(?:falla|danada|no\s+sirve)|devolucion)\b/.test(
+    /\b(hablar\s+con\s+(?:un\s+)?(?:asesor|humano|encargado|gerente|dueno|persona)|pasame\s+con\s+(?:un\s+)?(?:asesor|humano|encargado|alguien)|reclamo|queja|estafa|garantia\s+(?:falla|danada|no\s+sirve)|devolucion)\b/.test(
       norm
     );
   const isMassiveFleetOrUnmapped =
@@ -1276,6 +1283,8 @@ export async function generateHermesReply(
     ad_id: prevState.humanizerState?.ad_id ?? effectiveAttribution.adId ?? null,
     ad_tag: prevState.humanizerState?.ad_tag ?? effectiveAttribution.adTag ?? null,
     ad_headline: prevState.humanizerState?.ad_headline ?? effectiveAttribution.adHeadline ?? null,
+    ad_body: prevState.humanizerState?.ad_body ?? effectiveAttribution.adBody ?? null,
+    turn_count: Math.max(prevState.humanizerState?.turn_count ?? 0, Math.floor(effectiveHistory.length / 2)),
   });
   const humanizerTurn = runMiloHumanizerTurn({
     sessionId,
@@ -1287,6 +1296,7 @@ export async function generateHermesReply(
       adTag: effectiveAttribution.adTag,
       ctwaClid: effectiveAttribution.ctwaClid,
       headline: effectiveAttribution.adHeadline,
+      body: effectiveAttribution.adBody,
     },
     isImageAttachment: options.isImageAttachment,
     imageCaption: options.imageCaption,
@@ -1297,13 +1307,14 @@ export async function generateHermesReply(
     toolCtx.city = humanizerTurn.state.ciudad_entrega;
   }
 
-  // Si la respuesta LLM excede 2 burbujas de 280c, tiene tono robótico/fuga, es foto de producto o repite datos,
-  // imponemos la salida determinista verificada de Milo Humanizer V2 sobre los 426 SKUs.
+  // Si la respuesta LLM falla, excede límite o tiene tono robótico/fuga, usamos humanizerTurn
+  // SOLO si humanizerTurn tiene una respuesta comercial específica (JAMÁS reiniciar con saludo genérico en medio de un chat).
+  const humanizerIsGeneric =
+    humanizerTurn.intentTag === "saludo_organico" || humanizerTurn.intentTag === "continuacion_contextual";
   const llmViolatesHumanizer =
-    Boolean(options.isImageAttachment) ||
+    (!humanizerIsGeneric && Boolean(options.isImageAttachment)) ||
     !finalReply ||
-    finalReply.length > 560 ||
-    hasRoboticOrLeakedTone(finalReply) ||
+    (!humanizerIsGeneric && (finalReply.length > 360 || hasRoboticOrLeakedTone(finalReply))) ||
     (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
     ["sin_stock_viscosidad", "cotizacion_mixed_order", "cotizacion_atf_cvt", "cotizacion_moto_4t"].includes(
       humanizerTurn.intentTag
@@ -1315,8 +1326,8 @@ export async function generateHermesReply(
 
   let replyBubbles: string[];
   if (llmViolatesHumanizer) {
-    replyBubbles = humanizerTurn.bubbles;
-    finalReply = humanizerTurn.reply;
+    replyBubbles = humanizerTurn.bubbles.slice(0, 1);
+    finalReply = replyBubbles.join("\n\n");
     if (humanizerTurn.skusUsed.length > 0) {
       for (const sku of humanizerTurn.skusUsed) toolCtx.matchedSkus.add(sku);
     }
@@ -1324,7 +1335,7 @@ export async function generateHermesReply(
       toolCtx.primaryRecommendedPriceUsd = humanizerTurn.quotedTotalUsd;
     }
   } else {
-    replyBubbles = enforceMicroBubbles(finalReply, 2);
+    replyBubbles = enforceMicroBubbles(finalReply, 1);
     finalReply = replyBubbles.join("\n\n");
   }
 
@@ -1425,6 +1436,8 @@ export async function generateHermesReply(
         customerPhone: toolCtx.customerPhone,
         city: toolCtx.city,
         adTag: effectiveAttribution.adTag ?? null,
+        adId: effectiveAttribution.adId ?? null,
+        quotedTotalUsd,
         vehicleLabel: formatVehicleLabel(toolCtx.activeVehicle) || null,
         quotedSummary,
         confirmedByClient: detEsc.confirmedByClient,
@@ -1509,6 +1522,15 @@ export async function generateHermesReply(
     }
   }
 
+  // Señal estricta de intención real de pago / pedido confirmado para CAPI (jamás por un saludo o precio frío)
+  const explicitClosingIntent =
+    Boolean(toolCtx.createdOrder) ||
+    (quotedTotalUsd !== null &&
+      quotedTotalUsd > 0 &&
+      /(confirm|cerramos|env[ií]amelo|env[ií]eme|m[aá]ndamelo|paso\s+a\s+retirar|voy\s+al\s+local|retiro\s+en|transferencia|dep[oó]sito|cuenta\s+para\s+pagar|c[oó]mo\s+pago|dame\s+la\s+cuenta|separamelo|sep[aá]ramelo|lo\s+llevo|s[ií]\s+lo\s+quiero)/i.test(
+        cleanMessage
+      ));
+
   return {
     reply: finalReply,
     bubbles: replyBubbles,
@@ -1530,6 +1552,7 @@ export async function generateHermesReply(
     escalatedToHuman: toolCtx.escalatedToHuman,
     escalationAlertPreview: toolCtx.escalationAlertPreview ?? null,
     cartTotalUsd,
-    qualifiedLeadReady: humanizerTurn.qualifiedLeadReady || (quotedTotalUsd !== null && quotedTotalUsd > 0 && Boolean(toolCtx.city)),
+    qualifiedLeadReady: explicitClosingIntent,
+    paymentClosingIntentReady: explicitClosingIntent,
   };
 }

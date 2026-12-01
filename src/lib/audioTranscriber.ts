@@ -1,12 +1,23 @@
 import { META_CONFIG } from "@/data/metaConfig";
 
 export const AUDIO_FALLBACK_REPLY_ES =
-  "¡Hola! Ahorita no pude abrir tu nota de voz, ¿me la escribes en una línea cortita y te ayudo al toque?";
+  "No logré escuchar bien tu nota de voz. ¿Me escribes en una línea qué producto o vehículo necesitas y te cotizo enseguida?";
+
+export const WHISPER_AUTOMOTIVE_PROMPT_EC =
+  "LíderPro Pedernales Ecuador: aceites MANNOL, Mobil, Valvoline, 5W-30, 5W-40, 10W-30, 10W-40, 15W-40, 20W-50, 80W-90, ATF, galón, litro, caneca 20L, filtro Advance, Batería Ecuador, Bosch S4, amperios, Chevrolet D-Max, Sail, Aveo, Toyota Hilux, Great Wall Poer, Wingle 7, Haval, Pedernales, Manta, Quito, Guayaquil, Ambato, Cuenca.";
 
 export interface AudioTranscriptionResult {
   ok: boolean;
   text?: string;
   provider?: "groq" | "openai" | "nvidia";
+  reason?: string;
+}
+
+export interface ProductPhotoAnalysisResult {
+  ok: boolean;
+  summary?: string;
+  looksLikeReceipt?: boolean;
+  provider?: "openai" | "nvidia";
   reason?: string;
 }
 
@@ -82,6 +93,7 @@ async function transcribeWithOpenAiCompatible(params: {
     form.append("file", blob, params.filename);
     form.append("model", params.model);
     form.append("language", "es");
+    form.append("prompt", WHISPER_AUTOMOTIVE_PROMPT_EC);
     form.append("response_format", "json");
 
     const resp = await fetch(params.url, {
@@ -173,4 +185,85 @@ export async function transcribeAudioBuffer(params: {
   }
 
   return { ok: false, reason: "no_provider_configured" };
+}
+
+/**
+ * Extrae datos reales de fotos de producto (batería usada, envase de aceite, placa o comprobante)
+ * para que Milo entienda la imagen sin pedirle al cliente repetir lo que ya mostró.
+ */
+export async function analyzeInboundProductPhotoBuffer(params: {
+  buffer: Buffer;
+  mimeType?: string;
+  caption?: string;
+}): Promise<ProductPhotoAnalysisResult> {
+  if (!params.buffer || params.buffer.byteLength === 0 || params.buffer.byteLength > 8 * 1024 * 1024) {
+    return { ok: false, reason: "invalid_image_size" };
+  }
+  const mime = (params.mimeType || "image/jpeg").startsWith("image/") ? (params.mimeType || "image/jpeg") : "image/jpeg";
+  const dataUrl = `data:${mime};base64,${params.buffer.toString("base64")}`;
+  const instruction =
+    "Analiza esta imagen enviada por un cliente de una tienda automotriz en Ecuador (baterías, aceites, filtros). " +
+    "Responde SOLO en 1 línea corta en español (máximo 28 palabras): indica si es COMPROBANTE DE PAGO o FOTO DE PRODUCTO/VEHÍCULO, " +
+    "y extrae exactamente marca, viscosidad o amperaje/grupo de batería, polaridad o modelo/placa visible. Si algo no es legible, no inventes." +
+    (params.caption ? ` Texto del cliente: "${params.caption.slice(0, 120)}".` : "");
+
+  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+  const nvidiaKey = (process.env.NVIDIA_API_KEY || process.env.NVIDIA_API_KEY_2 || "").trim();
+
+  const providers: Array<{ provider: "openai" | "nvidia"; url: string; apiKey: string; model: string }> = [];
+  if (openaiKey) {
+    providers.push({
+      provider: "openai",
+      url: "https://api.openai.com/v1/chat/completions",
+      apiKey: openaiKey,
+      model: "gpt-4o-mini",
+    });
+  }
+  if (nvidiaKey) {
+    providers.push({
+      provider: "nvidia",
+      url: "https://integrate.api.nvidia.com/v1/chat/completions",
+      apiKey: nvidiaKey,
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    });
+  }
+
+  for (const p of providers) {
+    try {
+      const resp = await fetch(p.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${p.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: p.model,
+          max_tokens: 90,
+          temperature: 0.1,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: instruction },
+                { type: "image_url", image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const summary = (json.choices?.[0]?.message?.content || "").replace(/\s+/g, " ").trim().slice(0, 220);
+      if (!summary) continue;
+      const looksLikeReceipt = /\b(comprobante|transferencia|dep[oó]sito|pichincha|baucher|voucher|recibo\s+de\s+pago)\b/i.test(summary);
+      return { ok: true, summary, looksLikeReceipt, provider: p.provider };
+    } catch {
+      continue;
+    }
+  }
+
+  return { ok: false, reason: "vision_unavailable" };
 }

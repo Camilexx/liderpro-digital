@@ -18,11 +18,11 @@
  */
 
 export const MAX_BUBBLE_CHARS = 280;
-export const MAX_BUBBLES_PER_TURN = 2;
+export const MAX_BUBBLES_PER_TURN = 1;
 export const FREE_SHIPPING_THRESHOLD_USD = 35.0;
 export const NATIONAL_HIDDEN_SHIPPING_USD = 5.0;
-export const DEFAULT_DEBOUNCE_SILENCE_MS = 2500;
-export const DEFAULT_DEBOUNCE_MAX_WINDOW_MS = 4500;
+export const DEFAULT_DEBOUNCE_SILENCE_MS = 3000;
+export const DEFAULT_DEBOUNCE_MAX_WINDOW_MS = 5000;
 
 export type MotorFuelType = "gasolina" | "diesel" | "flota" | "hibrido" | "moto_4t";
 export type ProductDomain = "motor" | "moto_4t" | "atf_cvt";
@@ -63,6 +63,7 @@ export interface MiloHumanizerState {
   ad_id: string | null;
   ad_tag: string | null;
   ad_headline: string | null;
+  ad_body?: string | null;
   wants_caneca: boolean;
   wants_battery: boolean;
   battery_brand: "ecuador" | "bosch" | null;
@@ -84,6 +85,7 @@ export interface HumanizerReferralInput {
   adTag?: string | null;
   ctwaClid?: string | null;
   headline?: string | null;
+  body?: string | null;
 }
 
 export interface HumanizerEscalationPacket {
@@ -216,6 +218,9 @@ const FORBIDDEN_ROBOTIC_PATTERNS: RegExp[] = [
   /\bno tengo acceso a\b/i,
   /\bestar[eé] encantado\b/i,
   /\bpregunta de cierre para cerrar la venta\b/i,
+  /\bgracias por la actualizaci[oó]n\b/i,
+  /\bprecios reales y exactos confirmados por cat[aá]logo\b/i,
+  /(?<![a-záéíóúñ])(?:podés|sumás|hacés|recordá|querés|tenés|necesitás|decime|escribime|contame|fijate|vení)(?![a-záéíóúñ])/i,
   /\bjefe\b/i,
   /\bservientrega\b/i,
   /\btramaco\b/i,
@@ -241,6 +246,7 @@ export function createEmptyHumanizerState(
     ad_id: initial?.ad_id ?? null,
     ad_tag: initial?.ad_tag ?? null,
     ad_headline: initial?.ad_headline ?? null,
+    ad_body: initial?.ad_body ?? null,
     wants_caneca: Boolean(initial?.wants_caneca),
     wants_battery: Boolean(initial?.wants_battery),
     battery_brand: initial?.battery_brand ?? null,
@@ -302,20 +308,44 @@ export function normalizeViscosity(text: string): string | null {
   if (/\b0\s*[w.-]?\s*20\b/.test(t)) return "0W-20";
   if (/\b0\s*[w.-]?\s*30\b/.test(t)) return "0W-30";
   if (/\b0\s*[w.-]?\s*40\b/.test(t)) return "0W-40";
-  if (/\b5\s*[w.-]?\s*40\b/.test(t)) return "5W-40";
-  if (/\b5\s*[w.-]?\s*30\b/.test(t)) return "5W-30";
-  if (/\b1[56]\s*[w.-]?\s*40\b/.test(t)) return "15W-40";
-  if (/\b15\s*[w.-]?\s*50\b/.test(t)) return "15W-50";
-  if (/\b10\s*[w.-]?\s*50\b/.test(t)) return "10W-50";
-  if (/\b10\s*[w.-]?\s*40\b/.test(t)) return "10W-40";
-  if (/\b10\s*[w.-]?\s*30\b/.test(t)) return "10W-30";
-  if (/\b20\s*[w.-]?\s*50\b/.test(t)) return "20W-50";
-  if (/\b85\s*[w.-]?\s*140\b/.test(t)) return "85W-140";
-  if (/\b80\s*[w.-]?\s*90\b/.test(t)) return "80W-90";
-  if (/\b75\s*[w.-]?\s*90\b/.test(t)) return "75W-90";
+  if (/\b5\s*[w.-]?\s*40\b|\b5[\s.,]+40\b/.test(t)) return "5W-40";
+  if (/\b5\s*[w.-]?\s*30\b|\b5[\s.,]+30\b/.test(t)) return "5W-30";
+  if (/\b1[56]\s*[w.-]?\s*40\b|\b15[\s.,]+40\b/.test(t)) return "15W-40";
+  if (/\b15\s*[w.-]?\s*50\b|\b15[\s.,]+50\b/.test(t)) return "15W-50";
+  if (/\b10\s*[w.-]?\s*50\b|\b10[\s.,]+50\b/.test(t)) return "10W-50";
+  if (/\b10\s*[w.-]?\s*40\b|\b10[\s.,]+40\b/.test(t)) return "10W-40";
+  if (/\b10\s*[w.-]?\s*30\b|\b10[\s.,]+30\b/.test(t)) return "10W-30";
+  if (/\b20\s*[w.-]?\s*50\b|\b20[\s.,]+50\b/.test(t)) return "20W-50";
+  if (/\b85\s*[w.-]?\s*140\b|\b85[\s.,]+140\b/.test(t)) return "85W-140";
+  if (/\b80\s*[w.-]?\s*90\b|\b80[\s.,]+90\b/.test(t)) return "80W-90";
+  if (/\b75\s*[w.-]?\s*90\b|\b75[\s.,]+90\b/.test(t)) return "75W-90";
   const generic = t.match(/\b(0|5|10|15|20|75|80|85)\s*w\s*-?\s*(16|20|30|40|50|90|140)\b/i);
   if (generic) return `${generic[1]}W-${generic[2]}`;
   return null;
+}
+
+/**
+ * Normaliza español ecuatoriano natural: cero voseo argentino, cero tartamudeo ("tu tu")
+ * y cero frases cliché de plantilla IA.
+ */
+export function normalizeEcuadorianHumanCopy(rawText: string): string {
+  return String(rawText || "")
+    .replace(/(?<![a-záéíóúñ])podés(?![a-záéíóúñ])/gi, "puedes")
+    .replace(/(?<![a-záéíóúñ])sumás(?![a-záéíóúñ])/gi, "sumas")
+    .replace(/(?<![a-záéíóúñ])hacés(?![a-záéíóúñ])/gi, "haces")
+    .replace(/(?<![a-záéíóúñ])recordá(?![a-záéíóúñ])/gi, "recuerda")
+    .replace(/(?<![a-záéíóúñ])querés(?![a-záéíóúñ])/gi, "quieres")
+    .replace(/(?<![a-záéíóúñ])tenés(?![a-záéíóúñ])/gi, "tienes")
+    .replace(/(?<![a-záéíóúñ])necesitás(?![a-záéíóúñ])/gi, "necesitas")
+    .replace(/(?<![a-záéíóúñ])decime(?![a-záéíóúñ])/gi, "dime")
+    .replace(/(?<![a-záéíóúñ])escribime(?![a-záéíóúñ])/gi, "escríbeme")
+    .replace(/(?<![a-záéíóúñ])contame(?![a-záéíóúñ])/gi, "cuéntame")
+    .replace(/(?<![a-záéíóúñ])fijate(?![a-záéíóúñ])/gi, "fíjate")
+    .replace(/(?<![a-záéíóúñ])vení(?![a-záéíóúñ])/gi, "ven")
+    .replace(/\b([a-záéíóúñ]{2,})\s+\1\b/gi, "$1")
+    .replace(/\bEl gal[oó]n\s*\(1L\)/gi, "El litro (1L)")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function hasRoboticOrLeakedTone(text: string): boolean {
@@ -348,13 +378,15 @@ export function fitMicroBubble(text: string, limit = MAX_BUBBLE_CHARS): string {
 }
 
 export function enforceMicroBubbles(rawText: string, maxBubbles = MAX_BUBBLES_PER_TURN): string[] {
-  const sanitized = rawText
-    .replace(/^\s*\d+\.\s+/gm, "")
-    .replace(/^\s*[•*-]\s+/gm, "")
-    .replace(/\b(jefe|pana|vecino|ñaño)\b[,]?\s*/gi, "")
-    .replace(/\b(servientrega|tramaco|cooperativa\s+de\s+transporte)\b/gi, "envío nacional coordinado")
-    .replace(/\s+/g, " ")
-    .trim();
+  const sanitized = normalizeEcuadorianHumanCopy(
+    rawText
+      .replace(/^\s*\d+\.\s+/gm, "")
+      .replace(/^\s*[•*-]\s+/gm, "")
+      .replace(/\b(jefe|pana|vecino|ñaño)\b[,]?\s*/gi, "")
+      .replace(/\b(servientrega|tramaco|cooperativa\s+de\s+transporte)\b/gi, "envío nacional coordinado")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 
   if (sanitized.length <= MAX_BUBBLE_CHARS) {
     return [sanitized];
@@ -821,6 +853,7 @@ export function runMiloHumanizerTurn(params: {
     state.ad_tag = state.ad_tag || params.referral.adTag || null;
     state.ctwa_clid = state.ctwa_clid || params.referral.ctwaClid || null;
     state.ad_headline = state.ad_headline || params.referral.headline || null;
+    state.ad_body = state.ad_body || params.referral.body || null;
   }
 
   const tagMatch = params.userText.match(/\[(AD-[A-Z0-9]+)\]/i);
@@ -956,16 +989,25 @@ export function runMiloHumanizerTurn(params: {
         `Si sumas filtro o aditivo hasta $35 llevas envío gratis en <48h. ¿Llevas 10W-30 o 20W-50?`;
     }
   }
-  // 6. Baterías (cotiza directo sin pedir grupo dos veces)
-  else if (state.wants_battery || /^\s*(42|45|55|62)\s*$/.test(low)) {
+  // 6. Baterías (cotiza directo sin pedir grupo dos veces; responde amperajes reales si los preguntan)
+  else if (
+    state.wants_battery ||
+    /^\s*(42|45|55|62)\s*$/.test(low) ||
+    /\b(amper[ia]o?s?|amperaje)\b/i.test(low)
+  ) {
     intentTag = "cotizacion_bateria";
     skusUsed = ["03042-FE", "02742HPIS4"];
     state.quoted_total_usd = 90.5;
-    const veh = state.vehiculo_modelo ? `tu ${state.vehiculo_modelo}` : "tu vehículo";
-    if (state.battery_brand === "bosch") {
+    const rawVeh = (state.vehiculo_modelo || "").replace(/^tu\s+/i, "").trim();
+    const veh = rawVeh ? `tu ${rawVeh}` : "tu vehículo";
+    if (/\b(amper[ia]o?s?|amperaje)\b/i.test(low) && !rawVeh) {
+      rawBubble =
+        `Manejamos Baterías Ecuador y Bosch S4 desde 45Ah hasta 95Ah (ej. 55Ah desde $90.50 con usada e instalación gratis en Pedernales). ` +
+        `¿Para qué vehículo y año la necesitas?`;
+    } else if (state.battery_brand === "bosch") {
       rawBubble =
         `Para ${veh}, la Bosch S4 55Ah sale $112.50 entregando usada ($120 sin usada) ` +
-        `con instalación y chequeo de alternador gratis en Pedernales. ¿Retiras en local (efectivo/tarjeta) o prefieres a domicilio (previo pago)?`;
+        `con instalación y chequeo de alternador gratis en Pedernales. ¿Retiras en local o prefieres a domicilio?`;
     } else {
       rawBubble =
         `Para ${veh}: Batería Ecuador 55Ah en $90.50 con usada ($97 sin usada) y Bosch S4 en ` +
@@ -1262,9 +1304,10 @@ export function runMiloHumanizerTurn(params: {
           `tenemos ${altLabel} en $${priced.finalUsd.toFixed(2)} c/IVA ${cityTxt}. ${askTxt}`;
       } else if (
         visc === "10W-30" ||
-        (state.marca_solicitada && !["MANNOL", "FANFARO"].includes(state.marca_solicitada))
+        (state.marca_solicitada && !["MANNOL", "FANFARO"].includes(state.marca_solicitada)) ||
+        (/\b(?:solo\s+)?(?:un\s+|el\s+)?gal[oó]n\b/i.test(low) && !/\bcombo\b|\bkit\b/i.test(low))
       ) {
-        // Resolución directa sobre los 426 SKUs reales (ej. 10W-30 MANNOL/Mobil/Amalie/Aroil — nunca sustituir por 10W-40)
+        // Resolución directa sobre los 426 SKUs reales (ej. 10W-30, marcas solicitadas o cliente pidiendo galón suelto sin combo)
         const galRow = resolveCatalogUnitSku(params.catalog, {
           viscosity: visc,
           unit: "galon",
@@ -1277,8 +1320,11 @@ export function runMiloHumanizerTurn(params: {
           brand: state.marca_solicitada,
           fuel: state.tipo_motor_combustible,
         });
+        const explicitSingleGallon =
+          /\b(?:solo\s+)?(?:un\s+|el\s+)?gal[oó]n\b/i.test(low) &&
+          !/\b(2|dos|3|tres)\s*galon/i.test(low);
         const baseLiters = galRow && /5\s*l/i.test(`${galRow.name} ${galRow.presentation || ""}`) ? 5 : 4;
-        const desiredLiters = state.litros_totales ?? baseLiters;
+        const desiredLiters = explicitSingleGallon ? baseLiters : (state.litros_totales ?? baseLiters);
 
         if (galRow) {
           const extraQty = litRow ? Math.max(0, desiredLiters - baseLiters) : 0;
@@ -1406,12 +1452,20 @@ export function runMiloHumanizerTurn(params: {
       }
     }
   }
-  // 11. Saludo orgánico natural
-  else {
+  // 11. Saludo orgánico natural (solo en Turno 1; jamás reiniciar conversación en turnos posteriores)
+  else if (state.turn_count > 1) {
+    intentTag = "continuacion_contextual";
+    if (state.vehiculo_modelo) {
+      rawBubble = `Seguimos con tu ${state.vehiculo_modelo}. ¿Confirmamos el pedido para retirar en local o envío, o necesitas sumar otro producto?`;
+    } else if (state.quoted_total_usd !== null && state.quoted_total_usd > 0) {
+      rawBubble = `Tenemos tu cotización de $${state.quoted_total_usd.toFixed(2)} c/IVA lista. ¿Retiras en Pedernales o prefieres envío a domicilio?`;
+    } else {
+      rawBubble = "Claro, te ayudo enseguida. ¿Qué vehículo o producto exacto necesitas para pasarte el precio con IVA?";
+    }
+  } else {
     intentTag = "saludo_organico";
     rawBubble =
-      "¡Hola! Bienvenido a LíderPro Pedernales. Manejamos aceites MANNOL, filtros y baterías " +
-      "con envío gratis desde $35 a todo Ecuador. ¿Para qué vehículo o producto cotizamos?";
+      "¡Hola! En LíderPro Pedernales tenemos aceites MANNOL, filtros y baterías con envío gratis desde $35. ¿Para qué vehículo cotizamos?";
   }
 
   state.quoted_skus = skusUsed;

@@ -4,6 +4,7 @@ import { META_CONFIG } from "@/data/metaConfig";
 import privatePricing from "@/data/privatePricing.server.json";
 import {
   AUDIO_FALLBACK_REPLY_ES,
+  analyzeInboundProductPhotoBuffer,
   downloadMetaWhatsAppMedia,
   isAudioTranscriptionConfigured,
   transcribeAudioBuffer,
@@ -18,6 +19,8 @@ import {
   getLatestOrderNeedingReceipt,
   getRecentMessages,
   insertMessage,
+  isInboundNonceStillCurrent,
+  recordConversionEvent,
   registerInboundBurstMessage,
   resolvePgDebounceWindowMs,
   sendTelegramAlert,
@@ -29,10 +32,8 @@ import {
 } from "@/lib/hermesDb";
 import { generateHermesReply } from "@/lib/hermesEngine";
 import {
-  buildCapiPayload,
   buildLifecycleCapiPayload,
   sendLifecycleCapiEvent,
-  sendWhatsAppCapiEvent,
 } from "@/lib/metaCapi";
 import {
   classifyInboundImageIntent,
@@ -291,6 +292,7 @@ function extractAdAttribution(msg: InboundWhatsAppMessage, inboundText: string):
       adTag: ctx?.adTag ?? null,
       ctwaClid,
       adHeadline,
+      adBody,
       adSourceUrl,
     };
   }
@@ -492,26 +494,8 @@ export async function POST(req: NextRequest) {
           const textBody = extractInboundText(msg);
           const adAttribution = extractAdAttribution(msg, textBody);
 
-          // CAPI server-side (Lead si viene de CTWA con ctwa_clid, Contact si es orgánico).
-          // event_id determinista + claim previo ⇒ deduplicación en instancia caliente, Postgres y Dataset Meta.
-          // META_CAPI_DRY_RUN (default true) mantiene el modo seguro: no hay POST a Graph hasta desactivarlo explícitamente.
-          if (msg.id) {
-            const capiInput = {
-              from,
-              messageId: msg.id,
-              timestamp: msg.timestamp,
-              ctwaClid: adAttribution?.ctwaClid || null,
-              adId: adAttribution?.adId || null,
-              wabaId: entryId || null,
-            };
-            const capiEventId = buildCapiPayload(capiInput, process.env).data[0].event_id;
-            if (await claimWebhookMessageId(`capi:${capiEventId}`)) {
-              queuedJobs.push(async () => {
-                const capiRes = await sendWhatsAppCapiEvent(capiInput);
-                console.log("[MiloWebhook] capi_result", capiRes);
-              });
-            }
-          }
+          // Política de calidad Meta CAPI (Orden #122): NO disparar Lead/Contact en mensajes fríos entrantes.
+          // La señal CAPI (`QualifiedLead` / `Purchase`) se emite ÚNICAMENTE al confirmar pedido / intención real de pago o venta pagada.
 
           if (textBody) {
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_txt:${from}:${textBody.slice(0, 60)}`;
@@ -867,12 +851,16 @@ export async function POST(req: NextRequest) {
                 `<i>↩️ Haz Reply para contestar por WhatsApp Oficial.</i>`;
 
               const inlineKeyboard = buildEscalationInlineKeyboard(from);
+              let downloadedBuffer: Buffer | null = null;
+              let downloadedMime = mimeType;
               if (mediaId && waToken) {
                 const dl = await downloadMetaWhatsAppMedia(mediaId, waToken);
                 if (dl.ok && dl.buffer) {
+                  downloadedBuffer = dl.buffer;
+                  downloadedMime = dl.mimeType && dl.mimeType !== "audio/ogg" ? dl.mimeType : mimeType;
                   await sendTelegramMediaAlert({
                     buffer: dl.buffer,
-                    mimeType: dl.mimeType && dl.mimeType !== "audio/ogg" ? dl.mimeType : mimeType,
+                    mimeType: downloadedMime,
                     filename,
                     captionHtml: mediaCaptionHtml,
                     replyMarkup: inlineKeyboard,
@@ -901,23 +889,40 @@ export async function POST(req: NextRequest) {
               }
 
               await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
-                if (imgIntent === "product_reference_photo") {
-                  const hermes = await generateHermesReply(
-                    caption || "[Foto de envase/producto adjunta]",
-                    [],
-                    {
-                      sessionId,
-                      channel: "whatsapp",
-                      customerName: contactName,
-                      customerPhone: from,
-                      adAttribution,
-                      isImageAttachment: true,
-                      imageCaption: caption,
-                      imageFilename: filename,
-                      timeoutMs: 11000,
-                    }
-                  );
-                  for (const bubble of (hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply])) {
+                // Análisis visual real de foto (batería usada, envase, placa o comprobante) sin pedir al cliente repetir
+                let visionSummary = "";
+                let visionDetectedReceipt = false;
+                if (msg.type === "image" && downloadedBuffer) {
+                  const vis = await analyzeInboundProductPhotoBuffer({
+                    buffer: downloadedBuffer,
+                    mimeType: downloadedMime,
+                    caption,
+                  });
+                  if (vis.ok && vis.summary) {
+                    visionSummary = vis.summary;
+                    visionDetectedReceipt = Boolean(vis.looksLikeReceipt);
+                  }
+                }
+
+                if (imgIntent === "product_reference_photo" && !visionDetectedReceipt) {
+                  const enrichedImagePrompt = [
+                    caption.trim(),
+                    visionSummary ? `[Análisis visual foto cliente: ${visionSummary}]` : "[Foto de envase/producto adjunta]",
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
+                  const hermes = await generateHermesReply(enrichedImagePrompt, [], {
+                    sessionId,
+                    channel: "whatsapp",
+                    customerName: contactName,
+                    customerPhone: from,
+                    adAttribution,
+                    isImageAttachment: true,
+                    imageCaption: visionSummary || caption,
+                    imageFilename: filename,
+                    timeoutMs: 11000,
+                  });
+                  for (const bubble of (hermes.bubbles?.length ? hermes.bubbles.slice(0, 1) : [hermes.reply])) {
                     await sendMetaWhatsAppReply(targetPhoneId, from, bubble);
                   }
                   return;
@@ -927,7 +932,7 @@ export async function POST(req: NextRequest) {
                   channel: "whatsapp",
                   mediaId,
                   filename,
-                  caption,
+                  caption: caption || visionSummary,
                 });
                 await sendMetaWhatsAppReply(targetPhoneId, from, receiptRes.reply);
               });
@@ -978,12 +983,27 @@ export async function POST(req: NextRequest) {
               burstMessageIds,
               timeoutMs: 11000,
             });
-            const bubbles = hermes.bubbles?.length ? hermes.bubbles.slice(0, 2) : [hermes.reply];
+            // Guardia anti-doble-respuesta: si el cliente envió otro mensaje mientras Milo pensaba,
+            // suprimir esta respuesta obsoleta para que el turno consolidado más reciente responda 1 sola vez.
+            const stillLatest = await isInboundNonceStillCurrent(item.sessionId, claim.expectedNonce);
+            if (!stillLatest) {
+              console.log("[MiloWebhook] SUPPRESSED_STALE_REPLY_NEWER_BURST", {
+                toSuffix: item.from.slice(-4),
+                expectedNonce: claim.expectedNonce,
+              });
+              return;
+            }
+            const bubbles = hermes.bubbles?.length ? hermes.bubbles.slice(0, 1) : [hermes.reply];
             let lastSendRes = { ok: false, status: 0 };
             for (const bubble of bubbles) {
               lastSendRes = await sendMetaWhatsAppReply(item.targetPhoneId, item.from, bubble);
             }
-            if (hermes.qualifiedLeadReady && hermes.quotedTotalUsd && hermes.quotedTotalUsd > 0) {
+            // CAPI Calidad: emitir QualifiedLead SOLO ante Pedido Confirmado o Intención Real de Pago
+            if (
+              (hermes.orderCreated || hermes.paymentClosingIntentReady) &&
+              hermes.quotedTotalUsd &&
+              hermes.quotedTotalUsd > 0
+            ) {
               const qlInput = {
                 from: item.from,
                 eventName: "QualifiedLead" as const,
@@ -999,6 +1019,16 @@ export async function POST(req: NextRequest) {
               const qlEvId = buildLifecycleCapiPayload(qlInput, process.env).data[0].event_id;
               if (await claimWebhookMessageId(`capi:${qlEvId}`)) {
                 const qlRes = await sendLifecycleCapiEvent(qlInput);
+                await recordConversionEvent({
+                  sessionId: item.sessionId,
+                  eventName: "QualifiedLead",
+                  adId: qlInput.adId,
+                  adTag: item.adAttribution?.adTag ?? item.existingCust?.adTag ?? null,
+                  ctwaClid: qlInput.ctwaClid,
+                  valueUsd: hermes.quotedTotalUsd,
+                  skusUsed: hermes.matchedSkus,
+                  metaCapiSent: Boolean(qlRes.ok && !qlRes.dryRun),
+                });
                 console.log("[MiloWebhook] capi_qualified_lead_result", qlRes);
               }
             }

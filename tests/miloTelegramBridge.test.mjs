@@ -162,11 +162,13 @@ test("Tarjeta de Telegram HTML + texto incluye estado de cobro, últimos 6 mensa
     recentMessages: transcriptMsgs,
   });
 
-  assert.match(html, /🔴 SIN COMPROBANTE/);
-  assert.match(html, /<code>593995145029<\/code>/);
-  assert.match(html, /ÚLTIMOS 6 MENSAJES/);
-  assert.match(html, /\[15:31\] Cliente:/);
-  assert.match(html, /\[15:31\] Milo:/);
+  const lines = html.split("\n");
+  assert.equal(lines.length, 6, `La tarjeta ejecutiva debe tener exactamente 6 líneas, obtuvo ${lines.length}`);
+  assert.match(html, /🟡 <b>APOYO REQUERIDO<\/b> · Meta Ad AD-A10/);
+  assert.match(html, /<code>\+593995145029<\/code>/);
+  assert.match(html, /https:\/\/wa\.me\/593995145029/);
+  assert.match(html, /🔴 Pendiente de pago/);
+  assert.match(html, /💬 <b>Último del cliente:<\/b>/);
 
   const plain = formatVerifiedEscalationAlert({
     urgency: "alta",
@@ -197,10 +199,10 @@ test("Botones Inline Telegram + sanitize Pedernales + human_takeover 2h lock", (
   assert.deepEqual(
     flat.map((b) => b.callback_data),
     [
+      "lp:gene:593995145029",
+      "lp:mostrador:593995145029",
+      "lp:reply:593995145029",
       "lp:h:593995145029",
-      "lp:loc:593995145029",
-      "lp:pay:593995145029",
-      "lp:sug:593995145029",
       "lp:bot:593995145029",
     ]
   );

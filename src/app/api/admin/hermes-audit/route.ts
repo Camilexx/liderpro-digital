@@ -10,8 +10,10 @@ import {
   getCustomer,
   getRecentMessages,
   insertMessage,
+  recordConversionEvent,
   rejectOrderPayment,
   resolveCustomerHumanEscalation,
+  resolveStaffWhatsAppPhone,
   sendWhatsAppTextDirect,
   setCustomerHumanTakeover,
   updateOrderStatus,
@@ -20,6 +22,7 @@ import {
   type OrderStatus,
 } from "@/lib/hermesDb";
 import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
+import { buildStaffDispatchOrderText } from "@/lib/miloB2bCloser";
 import { isPedernalesLocalCity, sanitizeMiloLogisticsText } from "@/lib/miloLogisticsPolicy";
 
 export const runtime = "nodejs";
@@ -82,6 +85,27 @@ export async function GET(req: NextRequest) {
     const daysRaw = Number(searchParams.get("days") || "7");
     const days = Number.isFinite(daysRaw) ? daysRaw : 7;
     const view = (searchParams.get("view") || "").toLowerCase();
+
+    if (view === "latest_escalated") {
+      const dashboard = await getAdminDashboardSnapshot({ channel: "whatsapp", onlyFix: false, days: 14 });
+      const latest = (dashboard.escalations || [])[0] || null;
+      return NextResponse.json(
+        {
+          ok: true,
+          latest: latest
+            ? {
+                sessionId: latest.sessionId,
+                phone: latest.sessionId.startsWith("wa:") ? latest.sessionId.slice(3).replace(/[^\d]/g, "") : "",
+                customerName: latest.customerName || null,
+                city: latest.city || null,
+                reason: latest.reason || null,
+                escalatedAt: latest.escalatedAt || null,
+              }
+            : null,
+        },
+        { status: 200 }
+      );
+    }
 
     if (view === "dashboard") {
       const channel = (searchParams.get("channel") || "all").toLowerCase();
@@ -207,7 +231,90 @@ export async function PATCH(req: NextRequest) {
       pauseHours?: number;
       dryRun?: boolean;
       fallbackMessage?: string;
+      target?: "gene" | "mostrador";
+      staffPhoneOverride?: string;
+      detail?: string;
+      amountLabel?: string;
+      paymentLabel?: string;
+      modality?: string;
+      lastClientMessage?: string;
     };
+
+    if (body.action === "telegram_transfer_staff") {
+      const target = body.target === "gene" || body.target === "mostrador" ? body.target : null;
+      const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      if (!target || !targetSession) {
+        return NextResponse.json(
+          { ok: false, error: "Se requieren 'target' ('gene' | 'mostrador') y 'sessionId'." },
+          { status: 400 }
+        );
+      }
+
+      const [existing, recentMsgs] = await Promise.all([
+        getCustomer(targetSession),
+        getRecentMessages(targetSession, 6),
+      ]);
+      const clientPhoneDigits = targetSession.startsWith("wa:")
+        ? targetSession.slice(3).replace(/[^\d]/g, "")
+        : targetSession.replace(/[^\d]/g, "");
+      const overrideDigits = (body.staffPhoneOverride || "").replace(/[^\d]/g, "");
+      const staffPhone = overrideDigits.length >= 10 ? overrideDigits : resolveStaffWhatsAppPhone(target);
+      const targetLabel = target === "gene" ? "Gene" : "Mostrador Pedernales";
+      const lastUserText =
+        body.lastClientMessage ||
+        recentMsgs
+          .filter((m) => m.role === "user")
+          .slice(-2)
+          .map((m) => m.content)
+          .join(" | ") ||
+        "";
+
+      const escCtx = existing?.commercialState?.escalationContext;
+      const orderText = buildStaffDispatchOrderText({
+        target,
+        customerName: existing?.name ?? null,
+        clientPhoneDigits,
+        city: body.city ?? existing?.city ?? null,
+        modality: body.modality ?? escCtx?.modalidadEntrega ?? null,
+        detail: body.detail ?? escCtx?.confirmedSummary ?? existing?.escalationSummary ?? null,
+        amountLabel:
+          body.amountLabel ??
+          (typeof escCtx?.confirmedSubtotalUsd === "number"
+            ? `$${escCtx.confirmedSubtotalUsd.toFixed(2)} USD`
+            : null),
+        paymentLabel: body.paymentLabel ?? escCtx?.paymentStatus ?? null,
+        actionNote: body.reason ?? existing?.escalationReason ?? null,
+        lastClientMessage: lastUserText,
+      });
+
+      const dryRun = Boolean(body.dryRun);
+      const waSent = dryRun ? false : staffPhone ? await sendWhatsAppTextDirect(staffPhone, orderText) : false;
+      const backupWaLink = staffPhone
+        ? `https://wa.me/${staffPhone}?text=${encodeURIComponent(orderText)}`
+        : clientPhoneDigits
+        ? `https://wa.me/${clientPhoneDigits}`
+        : "";
+
+      if (!dryRun && waSent) {
+        await setCustomerHumanTakeover(targetSession, 2 * 60 * 60 * 1000);
+      }
+
+      return NextResponse.json(
+        {
+          ok: dryRun ? true : Boolean(waSent || backupWaLink),
+          target,
+          targetLabel,
+          sessionId: targetSession,
+          customerName: existing?.name || null,
+          staffConfigured: Boolean(staffPhone),
+          waSent,
+          dryRun,
+          backupWaLink,
+          orderText,
+        },
+        { status: 200 }
+      );
+    }
 
     if (body.action === "telegram_bridge_reply" || body.action === "telegram_send_suggested") {
       const targetSession = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
@@ -320,6 +427,16 @@ export async function PATCH(req: NextRequest) {
         ctwaClid: closed.customer.ctwaClid ?? null,
         adId: closed.customer.adId ?? null,
         closeStatus: "CLOSED_PAID",
+      });
+      await recordConversionEvent({
+        sessionId: targetSession,
+        eventName: "Purchase",
+        adId: closed.customer.adId ?? null,
+        adTag: closed.customer.adTag ?? null,
+        ctwaClid: closed.customer.ctwaClid ?? null,
+        valueUsd: confirmedUsd,
+        skusUsed: Array.isArray(body.skusUsed) ? body.skusUsed : [],
+        metaCapiSent: Boolean(capiPurchase.ok && !capiPurchase.dryRun),
       });
       return NextResponse.json(
         {
@@ -449,6 +566,16 @@ export async function PATCH(req: NextRequest) {
         adId: approved.adId ?? null,
         orderId: approved.id,
         closeStatus: "CLOSED_PAID",
+      });
+      await recordConversionEvent({
+        sessionId: approved.sessionId,
+        eventName: "Purchase",
+        adId: approved.adId ?? null,
+        adTag: approved.adTag ?? null,
+        ctwaClid: approved.ctwaClid ?? null,
+        valueUsd: approved.totalUsd,
+        skusUsed: approved.itemsJson.map((i) => i.sku),
+        metaCapiSent: Boolean(capiPurchase.ok && !capiPurchase.dryRun),
       });
 
       return NextResponse.json(

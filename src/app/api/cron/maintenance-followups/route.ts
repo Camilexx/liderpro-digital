@@ -18,17 +18,22 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 function isAuthorizedCron(req: NextRequest): boolean {
-  const expected = (
-    process.env.CRON_SECRET ||
-    process.env.HERMES_ADMIN_TOKEN ||
-    process.env.VERCEL_CRON_SECRET ||
+  const validSecrets = [
+    (process.env.CRON_SECRET || "").trim(),
+    (process.env.HERMES_ADMIN_KEY || "").trim(),
+    (process.env.HERMES_ADMIN_TOKEN || "").trim(),
+    (process.env.VERCEL_CRON_SECRET || "").trim(),
+  ].filter(Boolean);
+  if (validSecrets.length === 0) return true;
+  const auth = req.headers.get("authorization") || "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  const hdr = (
+    req.headers.get("x-hermes-admin-key") ||
+    req.headers.get("x-cron-secret") ||
+    req.headers.get("x-admin-token") ||
     ""
   ).trim();
-  if (!expected) return true;
-  const auth = req.headers.get("authorization") || "";
-  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const hdr = (req.headers.get("x-cron-secret") || req.headers.get("x-admin-token") || "").trim();
-  return bearer === expected || hdr === expected;
+  return validSecrets.some((s) => (bearer && bearer === s) || (hdr && hdr === s));
 }
 
 async function sendMetaWhatsAppFreeform(to: string, bodyText: string): Promise<boolean> {

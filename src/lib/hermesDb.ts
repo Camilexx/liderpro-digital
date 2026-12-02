@@ -607,6 +607,29 @@ async function getPool(): Promise<Pool | null> {
           summary JSONB NOT NULL DEFAULT '{}'::jsonb,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS scheduled_followups (
+          id BIGSERIAL PRIMARY KEY,
+          phone_or_session TEXT NOT NULL,
+          customer_phone TEXT NOT NULL,
+          customer_name TEXT,
+          vehicle_label TEXT,
+          service_type TEXT NOT NULL DEFAULT 'mantenimiento_general',
+          source_message TEXT NOT NULL,
+          matched_phrase TEXT NOT NULL,
+          target_date DATE NOT NULL,
+          reminder_date DATE NOT NULL,
+          estimated_value_usd NUMERIC(10,2) NOT NULL DEFAULT 55.00,
+          last_inbound_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          dispatch_channel TEXT,
+          dispatched_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_scheduled_followups_dedup UNIQUE (phone_or_session, target_date, service_type)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduled_followups_due
+          ON scheduled_followups (status, reminder_date);
       `);
     })().catch((err) => {
       g.__hermesSchemaPromise = null;
@@ -2928,4 +2951,122 @@ export function resolvePgDebounceWindowMs(): number {
   const raw = Number(process.env.MILO_PG_DEBOUNCE_MS || PG_DEBOUNCE_WINDOW_MS);
   if (!Number.isFinite(raw) || raw < 0) return PG_DEBOUNCE_WINDOW_MS;
   return Math.min(4500, Math.max(2800, Math.round(raw)));
+}
+
+export interface UpsertScheduledFollowupInput {
+  phoneOrSession: string;
+  customerPhone: string;
+  customerName?: string | null;
+  vehicleLabel?: string | null;
+  serviceType: string;
+  sourceMessage: string;
+  matchedPhrase: string;
+  targetDate: string;
+  reminderDate: string;
+  estimatedValueUsd: number;
+  lastInboundAt?: string;
+}
+
+export interface ScheduledFollowupRow {
+  id: number;
+  phoneOrSession: string;
+  customerPhone: string;
+  customerName: string | null;
+  vehicleLabel: string | null;
+  serviceType: string;
+  sourceMessage: string;
+  matchedPhrase: string;
+  targetDate: string;
+  reminderDate: string;
+  estimatedValueUsd: number;
+  lastInboundAt: string;
+  status: string;
+  dispatchChannel: string | null;
+}
+
+export async function upsertScheduledFollowup(
+  input: UpsertScheduledFollowupInput
+): Promise<{ saved: boolean; id: number | null; storageMode: "postgres" | "noop" }> {
+  const pool = await getPool();
+  if (!pool) return { saved: false, id: null, storageMode: "noop" };
+  const res = await pool.query<{ id: string | number }>(
+    `INSERT INTO scheduled_followups (
+       phone_or_session, customer_phone, customer_name, vehicle_label,
+       service_type, source_message, matched_phrase, target_date, reminder_date,
+       estimated_value_usd, last_inbound_at, status, updated_at
+     )
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,COALESCE($11::timestamptz, NOW()),'PENDING',NOW())
+     ON CONFLICT (phone_or_session, target_date, service_type)
+     DO UPDATE SET
+       customer_name = COALESCE(EXCLUDED.customer_name, scheduled_followups.customer_name),
+       vehicle_label = COALESCE(EXCLUDED.vehicle_label, scheduled_followups.vehicle_label),
+       source_message = EXCLUDED.source_message,
+       estimated_value_usd = GREATEST(scheduled_followups.estimated_value_usd, EXCLUDED.estimated_value_usd),
+       last_inbound_at = EXCLUDED.last_inbound_at,
+       updated_at = NOW()
+     RETURNING id`,
+    [
+      input.phoneOrSession,
+      input.customerPhone,
+      input.customerName ?? null,
+      input.vehicleLabel ?? null,
+      input.serviceType,
+      input.sourceMessage.slice(0, 480),
+      input.matchedPhrase.slice(0, 120),
+      input.targetDate,
+      input.reminderDate,
+      Number(input.estimatedValueUsd.toFixed(2)),
+      input.lastInboundAt ?? null,
+    ]
+  );
+  return { saved: true, id: res.rows[0] ? Number(res.rows[0].id) : null, storageMode: "postgres" };
+}
+
+export async function listDueScheduledFollowups(asOfDateIso?: string): Promise<ScheduledFollowupRow[]> {
+  const pool = await getPool();
+  if (!pool) return [];
+  const res = await pool.query<Record<string, unknown>>(
+    `SELECT id, phone_or_session, customer_phone, customer_name, vehicle_label,
+            service_type, source_message, matched_phrase,
+            to_char(target_date, 'YYYY-MM-DD') AS target_date,
+            to_char(reminder_date, 'YYYY-MM-DD') AS reminder_date,
+            estimated_value_usd, last_inbound_at, status, dispatch_channel
+       FROM scheduled_followups
+      WHERE status = 'PENDING'
+        AND reminder_date <= COALESCE($1::date, (NOW() AT TIME ZONE 'America/Guayaquil')::date)
+      ORDER BY reminder_date ASC, id ASC
+      LIMIT 60`,
+    [asOfDateIso ?? null]
+  );
+  return res.rows.map((r) => ({
+    id: Number(r.id),
+    phoneOrSession: String(r.phone_or_session || ""),
+    customerPhone: String(r.customer_phone || ""),
+    customerName: typeof r.customer_name === "string" ? r.customer_name : null,
+    vehicleLabel: typeof r.vehicle_label === "string" ? r.vehicle_label : null,
+    serviceType: String(r.service_type || "mantenimiento_general"),
+    sourceMessage: String(r.source_message || ""),
+    matchedPhrase: String(r.matched_phrase || ""),
+    targetDate: String(r.target_date || ""),
+    reminderDate: String(r.reminder_date || ""),
+    estimatedValueUsd: Number(r.estimated_value_usd || 0),
+    lastInboundAt: r.last_inbound_at ? new Date(String(r.last_inbound_at)).toISOString() : new Date(0).toISOString(),
+    status: String(r.status || "PENDING"),
+    dispatchChannel: typeof r.dispatch_channel === "string" ? r.dispatch_channel : null,
+  }));
+}
+
+export async function markScheduledFollowupDispatched(
+  id: number,
+  status: "SENT_WHATSAPP" | "SENT_TEMPLATE" | "DISPATCHED_TELEGRAM_1CLICK",
+  channel: string
+): Promise<void> {
+  const pool = await getPool();
+  if (!pool) return;
+  await pool.query(
+    `UPDATE scheduled_followups
+        SET status = $2, dispatch_channel = $3, dispatched_at = NOW(), updated_at = NOW()
+      WHERE id = $1`,
+    [id, status, channel]
+  );
 }

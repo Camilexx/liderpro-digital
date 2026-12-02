@@ -1,0 +1,167 @@
+import { NextRequest, NextResponse } from "next/server";
+import { META_CONFIG } from "@/data/metaConfig";
+import {
+  listDueScheduledFollowups,
+  markScheduledFollowupDispatched,
+  sendTelegramAlert,
+} from "@/lib/hermesDb";
+import { escapeTelegramHtml } from "@/lib/miloB2bCloser";
+import {
+  buildCustomerReminderMessage,
+  buildOneClickWaMeUrl,
+  evaluateMeta24hWindow,
+  type MaintenanceServiceType,
+} from "@/lib/maintenanceFollowups";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+function isAuthorizedCron(req: NextRequest): boolean {
+  const expected = (
+    process.env.CRON_SECRET ||
+    process.env.HERMES_ADMIN_TOKEN ||
+    process.env.VERCEL_CRON_SECRET ||
+    ""
+  ).trim();
+  if (!expected) return true;
+  const auth = req.headers.get("authorization") || "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const hdr = (req.headers.get("x-cron-secret") || req.headers.get("x-admin-token") || "").trim();
+  return bearer === expected || hdr === expected;
+}
+
+async function sendMetaWhatsAppFreeform(to: string, bodyText: string): Promise<boolean> {
+  const token = (process.env.META_WA_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
+  const phoneId = (process.env.META_WA_PHONE_NUMBER_ID || META_CONFIG.phoneNumberId247 || "").trim();
+  if (!token || !phoneId) return false;
+  const res = await fetch(`https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to,
+      type: "text",
+      text: { body: bodyText, preview_url: false },
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  return res.ok;
+}
+
+async function sendMetaUtilityTemplate(
+  to: string,
+  templateName: string,
+  params: string[]
+): Promise<boolean> {
+  const token = (process.env.META_WA_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
+  const phoneId = (process.env.META_WA_PHONE_NUMBER_ID || META_CONFIG.phoneNumberId247 || "").trim();
+  if (!token || !phoneId) return false;
+  const res = await fetch(`https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to,
+      type: "template",
+      template: {
+        name: templateName,
+        language: { code: "es" },
+        components: [
+          {
+            type: "body",
+            parameters: params.map((p) => ({ type: "text", text: p.slice(0, 120) })),
+          },
+        ],
+      },
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  return res.ok;
+}
+
+export async function GET(req: NextRequest) {
+  if (!isAuthorizedCron(req)) {
+    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+
+  const dryRun = req.nextUrl.searchParams.get("dryRun") === "1";
+  const asOf = req.nextUrl.searchParams.get("asOf") || undefined;
+  const now = new Date();
+  const due = await listDueScheduledFollowups(asOf);
+
+  const summary = {
+    ok: true,
+    dryRun,
+    policy: "META_24H_WINDOW_SAFE_ANTI_131047",
+    dueCount: due.length,
+    dispatchedWhatsapp24h: 0,
+    dispatchedMetaTemplate: 0,
+    dispatchedTelegramOneClick: 0,
+    items: [] as Array<Record<string, unknown>>,
+  };
+
+  for (const row of due) {
+    const decision = evaluateMeta24hWindow(row.lastInboundAt, now, process.env);
+    const serviceType = row.serviceType as MaintenanceServiceType;
+    const msg = buildCustomerReminderMessage({
+      customerName: row.customerName,
+      vehicleLabel: row.vehicleLabel,
+      serviceType,
+      targetDate: row.targetDate,
+    });
+    const waMeUrl = buildOneClickWaMeUrl(row.customerPhone, msg);
+
+    let executed = false;
+    if (!dryRun) {
+      if (decision.channel === "WHATSAPP_24H_FREEFORM") {
+        executed = await sendMetaWhatsAppFreeform(row.customerPhone, msg);
+        if (executed) {
+          await markScheduledFollowupDispatched(row.id, "SENT_WHATSAPP", decision.channel);
+          summary.dispatchedWhatsapp24h += 1;
+        }
+      } else if (decision.channel === "META_UTILITY_TEMPLATE" && decision.templateName) {
+        executed = await sendMetaUtilityTemplate(row.customerPhone, decision.templateName, [
+          row.customerName || "Cliente",
+          row.targetDate,
+          row.vehicleLabel || "tu vehículo",
+        ]);
+        if (executed) {
+          await markScheduledFollowupDispatched(row.id, "SENT_TEMPLATE", decision.channel);
+          summary.dispatchedMetaTemplate += 1;
+        }
+      }
+
+      // Fallback 100% seguro fuera de ventana 24h (jamás dispara error 131047)
+      if (!executed) {
+        const html =
+          `🔔 <b>RECORDATORIO DE MANTENIMIENTO (3 DÍAS ANTES · 24H-SAFE)</b>\n` +
+          `<b>Cliente:</b> ${escapeTelegramHtml(row.customerName || "Cliente WhatsApp")} | <code>${escapeTelegramHtml(row.customerPhone)}</code>\n` +
+          `<b>Vehículo:</b> ${escapeTelegramHtml(row.vehicleLabel || "Por confirmar")} | <b>Fecha objetivo:</b> ${escapeTelegramHtml(row.targetDate)}\n` +
+          `<b>Servicio:</b> ${escapeTelegramHtml(row.serviceType)} | <b>Ticket est.:</b> $${row.estimatedValueUsd.toFixed(2)}\n` +
+          `<i>Ventana 24h Meta expirada (${decision.hoursSinceLastInbound}h) → envío protegido con enlace 1-clic:</i>\n` +
+          `👉 <a href="${escapeTelegramHtml(waMeUrl)}">Abrir WhatsApp con mensaje listo</a>`;
+        const tgOk = await sendTelegramAlert(html, { parseMode: "HTML" });
+        if (tgOk) {
+          await markScheduledFollowupDispatched(row.id, "DISPATCHED_TELEGRAM_1CLICK", "TELEGRAM_1CLICK_WA_ME");
+          summary.dispatchedTelegramOneClick += 1;
+          executed = true;
+        }
+      }
+    }
+
+    summary.items.push({
+      id: row.id,
+      targetDate: row.targetDate,
+      reminderDate: row.reminderDate,
+      serviceType: row.serviceType,
+      estimatedValueUsd: row.estimatedValueUsd,
+      channel: decision.channel,
+      inside24hWindow: decision.inside24hWindow,
+      preventsMetaError131047: decision.preventsMetaError131047,
+      executed,
+    });
+  }
+
+  return NextResponse.json(summary, { status: 200 });
+}

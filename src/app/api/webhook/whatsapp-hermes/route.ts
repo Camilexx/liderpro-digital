@@ -26,10 +26,12 @@ import {
   sendTelegramAlert,
   sendTelegramMediaAlert,
   upsertCustomer,
+  upsertScheduledFollowup,
   type AdAttribution,
   type CommercialState,
   type CustomerRecord,
 } from "@/lib/hermesDb";
+import { detectMaintenanceFollowupIntent } from "@/lib/maintenanceFollowups";
 import { generateHermesReply } from "@/lib/hermesEngine";
 import {
   buildLifecycleCapiPayload,
@@ -997,6 +999,35 @@ export async function POST(req: NextRequest) {
             let lastSendRes = { ok: false, status: 0 };
             for (const bubble of bubbles) {
               lastSendRes = await sendMetaWhatsAppReply(item.targetPhoneId, item.from, bubble);
+            }
+            // CRM Recordatorios 24h-Window-Safe: detectar intención futura ("en 3 semanas", "quincena", "próximo mes")
+            try {
+              const followupIntent = detectMaintenanceFollowupIntent(
+                consolidatedText,
+                new Date(),
+                hermes.quotedTotalUsd ?? null
+              );
+              if (followupIntent?.detected) {
+                const vehicleLabel = formatVehicleLabel(item.existingCust?.activeVehicle ?? null) || null;
+                await upsertScheduledFollowup({
+                  phoneOrSession: item.sessionId,
+                  customerPhone: item.from,
+                  customerName: item.contactName ?? item.existingCust?.name ?? null,
+                  vehicleLabel,
+                  serviceType: followupIntent.serviceType,
+                  sourceMessage: consolidatedText,
+                  matchedPhrase: followupIntent.matchedPhrase,
+                  targetDate: followupIntent.targetDate,
+                  reminderDate: followupIntent.reminderDate,
+                  estimatedValueUsd: followupIntent.estimatedValueUsd,
+                  lastInboundAt: new Date().toISOString(),
+                });
+              }
+            } catch (fuErr) {
+              console.warn(
+                "[MiloWebhook] followup_capture_nonfatal",
+                fuErr instanceof Error ? fuErr.message : String(fuErr)
+              );
             }
             // CAPI Calidad: emitir QualifiedLead SOLO ante Pedido Confirmado o Intención Real de Pago
             if (

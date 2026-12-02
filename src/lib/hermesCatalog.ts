@@ -1171,7 +1171,14 @@ export function buildDeterministicQuotePlan(params: {
   const wantsShipping =
     /\b(envio\s+gratis|cuanto\s+falta|delivery|envian|envio\s+a|hoy\s+mismo|cooperativa|courier)\b/.test(qNorm);
 
-  const wantsBattery = /\b(bateria|baterias|bat|arranque|amperaje|amp)\b/.test(qNorm) || (explicitTradeIn !== null && Boolean(persistedLastQuote?.options.some((o) => o.hasBattery)));
+  const strandedOrNoStart =
+    /\b(no\s+prende|no\s+arranca|no\s+enciende|se\s+apag[oó]|qued[oó]\s+muert[oa]|varad[oa]|botad[oa]|descargad[oa]|sin\s+corriente|alternador)\b/.test(
+      qNorm
+    );
+  const wantsBattery =
+    /\b(bateria|baterias|bat|arranque|amperaje|amp)\b/.test(qNorm) ||
+    (strandedOrNoStart && !/\b(aceite|lubricante|5w-?30|10w-?40|15w-?40|5w-?40)\b/.test(qNorm)) ||
+    (explicitTradeIn !== null && Boolean(persistedLastQuote?.options.some((o) => o.hasBattery)));
   const mentionsNonEngineOil =
     /\b(aceite\s+(?:de\s+|para\s+)?(?:caja|transmision|diferencial|corona|cocina|comestible|vegetal|hidraulic[oa])|hidraulic[oa]|iso\s*(?:32|46|68)|atf|cvt|dexron|75w-?90|80w-?90|85w-?140)\b/.test(
       qNorm

@@ -332,7 +332,7 @@ export function normalizeViscosity(text: string): string | null {
  * y cero frases cliché de plantilla IA.
  */
 export function normalizeEcuadorianHumanCopy(rawText: string): string {
-  return String(rawText || "")
+  let out = String(rawText || "")
     .replace(/(?<![a-záéíóúñ])podés(?![a-záéíóúñ])/gi, "puedes")
     .replace(/(?<![a-záéíóúñ])sumás(?![a-záéíóúñ])/gi, "sumas")
     .replace(/(?<![a-záéíóúñ])hacés(?![a-záéíóúñ])/gi, "haces")
@@ -345,10 +345,32 @@ export function normalizeEcuadorianHumanCopy(rawText: string): string {
     .replace(/(?<![a-záéíóúñ])contame(?![a-záéíóúñ])/gi, "cuéntame")
     .replace(/(?<![a-záéíóúñ])fijate(?![a-záéíóúñ])/gi, "fíjate")
     .replace(/(?<![a-záéíóúñ])vení(?![a-záéíóúñ])/gi, "ven")
+    .replace(/\bentiendo que urgente es\b/gi, "te resolvemos de inmediato")
+    .replace(/\bentiendo lo urgente que es\b/gi, "te atendemos de inmediato")
+    .replace(/\s*\(\s*(?:s[oó]lo|solo|m[aá]x(?:imo)?)\s*\d+\s*l[ií]neas?\s*\)\.?\s*/gi, " ")
     .replace(/\b([a-záéíóúñ]{2,})\s+\1\b/gi, "$1")
-    .replace(/\bEl gal[oó]n\s*\(1L\)/gi, "El litro (1L)")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/\bEl gal[oó]n\s*\(1L\)/gi, "El litro (1L)");
+
+  // Candado contable estricto Bosch: máximo 25% con usada (jamás 35% ni 30% en Bosch)
+  out = out.replace(/[^.!\n]+/g, (sent) => {
+    if (/\bbosch\b/i.test(sent) && !/\becuador\b/i.test(sent)) {
+      return sent.replace(/\b(?:35|30)\s*%/g, "25%");
+    }
+    return sent;
+  });
+
+  // Candado de precio mínimo real para Combo Aceite Sintético MANNOL 5W-30 + Filtro Advance ($46.50 c/IVA; jamás $5.55 de filtro suelto)
+  if (/\bcombo\b/i.test(out) && /\b(mannol|5w-?30|aceite)\b/i.test(out) && /\bfitro|filtro\b/i.test(out)) {
+    out = out.replace(/\*?\$(\d{1,2}(?:[.,]\d{1,2})?)\*?/g, (match, numStr: string) => {
+      const val = Number(numStr.replace(",", "."));
+      if (Number.isFinite(val) && val > 0 && val < 25) {
+        return match.startsWith("*") ? "*$46.50*" : "$46.50";
+      }
+      return match;
+    });
+  }
+
+  return out.replace(/\s+/g, " ").trim();
 }
 
 export function hasRoboticOrLeakedTone(text: string): boolean {

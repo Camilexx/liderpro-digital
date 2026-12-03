@@ -225,11 +225,13 @@ export const MILO_OPENAI_TOOLS: OpenAIToolDefinition[] = [
   },
 ];
 
-/** Normaliza jerga, typos de viscosidad y faltas ortográficas comunes de Ecuador */
+import { normalizeVoiceAsrArtifacts } from "@/lib/miloHumanizerV2";
+
+/** Normaliza jerga, errores ASR de notas de voz ("a 10" -> diésel), typos de viscosidad y faltas ortográficas de Ecuador */
 export function expandEcuadorianColloquialisms(text: string): string {
-  return normalizeText(text)
+  return normalizeText(normalizeVoiceAsrArtifacts(text))
     .replace(/\b16\s*w[-\s]?40\b/g, "15w-40")
-    .replace(/\b(0|5|10|15|20)\s*w\s*(20|30|40|50)\b/g, "$1w-$2")
+    .replace(/\b(0|5|10|15|20|75|80|85)\s*w\s*(16|20|30|40|50|90|140)\b/g, "$1w-$2")
     .replace(/\b(votando|botando|echando)\s+umo\b/g, "botando humo")
     .replace(/\bumo\b/g, "humo")
     .replace(/\bfull\s+gaso(?:lina)?\b/g, "mucha gasolina traga gasolina")

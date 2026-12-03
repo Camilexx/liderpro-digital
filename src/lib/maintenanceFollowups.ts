@@ -8,12 +8,16 @@
  *   - >  23.5h sin plantilla aprobada        -> tarjeta Telegram/Mostrador con enlace 1-clic wa.me
  */
 
+export const QUOTE_FOLLOWUP_DELAY_HOURS = 18;
+export const MAX_META_FREE_WINDOW_HOURS = 23.0;
+
 export type MaintenanceServiceType =
   | "cambio_aceite"
   | "bateria"
   | "kit_diesel_7l"
   | "refrigerante_filtros"
-  | "mantenimiento_general";
+  | "mantenimiento_general"
+  | "seguimiento_cotizacion_18h";
 
 export type FollowupDispatchChannel =
   | "WHATSAPP_24H_FREEFORM"
@@ -274,7 +278,7 @@ export function evaluateMeta24hWindow(
   const hours = Number.isFinite(lastMs)
     ? Math.max(0, (now.getTime() - lastMs) / 3600000)
     : 999;
-  const inside24h = hours <= 23.5;
+  const inside24h = hours <= MAX_META_FREE_WINDOW_HOURS;
   const tpl = (env.META_WA_UTILITY_TEMPLATE_NAME || "").trim() || null;
 
   if (inside24h) {
@@ -304,12 +308,96 @@ export function evaluateMeta24hWindow(
   };
 }
 
+export interface Quote18hFollowupPlan {
+  shouldSchedule: boolean;
+  dueAtIso: string;
+  targetDate: string;
+  reminderDate: string;
+  matchedPhrase: string;
+  estimatedValueUsd: number;
+  serviceType: "seguimiento_cotizacion_18h";
+}
+
+/**
+ * Planifica 1 único seguimiento cortés y no invasivo a las 18 horas para leads en
+ * `producto_cotizado` (o intención diferida corta como Caso #27 "Mañana hago el depósito")
+ * sin cierre, dentro de la ventana gratuita <= 23.0h de Meta (0 costo Meta).
+ */
+export function buildQuote18hFollowupPlan(params: {
+  funnelStage?: string | null;
+  orderCreated?: boolean;
+  salesCloseStatus?: string | null;
+  quotedTotalUsd?: number | null;
+  sourceMessage: string;
+  lastInboundAt?: Date;
+  alreadySentCount?: number;
+}): Quote18hFollowupPlan | null {
+  if (params.orderCreated || params.salesCloseStatus === "CLOSED_PAID") return null;
+  if ((params.alreadySentCount ?? 0) >= 1) return null;
+
+  const norm = normText(params.sourceMessage || "");
+  const deferredDepositMatch = norm.match(
+    /\b(manana\s+(?:q\s+pueda\s+)?(?:hago|le\s+hago|realizo|paso|transfiero|deposito|pago)|mas\s+tarde\s+(?:confirmo|transfiero|deposito|paso)|luego\s+(?:te\s+)?(?:confirmo|aviso|paso))\b/
+  );
+  const stage = (params.funnelStage || "").toLowerCase();
+  const isQuotedLead =
+    stage === "producto_cotizado" ||
+    stage === "objecion" ||
+    Boolean(deferredDepositMatch) ||
+    (typeof params.quotedTotalUsd === "number" && Number.isFinite(params.quotedTotalUsd) && params.quotedTotalUsd > 0);
+
+  if (!isQuotedLead) return null;
+
+  const baseNow = params.lastInboundAt ?? new Date();
+  const dueAt = new Date(baseNow.getTime() + QUOTE_FOLLOWUP_DELAY_HOURS * 3600000);
+  const { defaultValueUsd } = inferMaintenanceServiceType(params.sourceMessage || "");
+  const estVal =
+    typeof params.quotedTotalUsd === "number" && Number.isFinite(params.quotedTotalUsd) && params.quotedTotalUsd > 0
+      ? Number(params.quotedTotalUsd.toFixed(2))
+      : defaultValueUsd;
+
+  return {
+    shouldSchedule: true,
+    dueAtIso: dueAt.toISOString(),
+    targetDate: toIsoDate(dueAt),
+    reminderDate: toIsoDate(dueAt),
+    matchedPhrase: deferredDepositMatch ? deferredDepositMatch[0] : "producto_cotizado_18h",
+    estimatedValueUsd: estVal,
+    serviceType: "seguimiento_cotizacion_18h",
+  };
+}
+
+export function buildQuote18hFollowupMessage(rec: {
+  customerName: string | null;
+  vehicleLabel: string | null;
+  estimatedValueUsd?: number | null;
+}): string {
+  const greetingName = rec.customerName ? ` ${rec.customerName.split(/\s+/)[0]}` : "";
+  const veh = rec.vehicleLabel ? ` para ${rec.vehicleLabel}` : "";
+  const priceTxt =
+    typeof rec.estimatedValueUsd === "number" && Number.isFinite(rec.estimatedValueUsd) && rec.estimatedValueUsd > 0
+      ? ` ($${rec.estimatedValueUsd.toFixed(2)} c/IVA)`
+      : "";
+  return (
+    `Hola${greetingName}, te saluda Milo de LíderPro Pedernales. ` +
+    `Dejé guardada tu cotización${veh}${priceTxt}; avísame si deseas que te la separemos hoy en bodega o si tienes alguna consulta.`
+  );
+}
+
 export function buildCustomerReminderMessage(rec: {
   customerName: string | null;
   vehicleLabel: string | null;
   serviceType: MaintenanceServiceType;
   targetDate: string;
+  estimatedValueUsd?: number | null;
 }): string {
+  if (rec.serviceType === "seguimiento_cotizacion_18h") {
+    return buildQuote18hFollowupMessage({
+      customerName: rec.customerName,
+      vehicleLabel: rec.vehicleLabel,
+      estimatedValueUsd: rec.estimatedValueUsd ?? null,
+    });
+  }
   const greetingName = rec.customerName ? ` ${rec.customerName.split(/\s+/)[0]}` : "";
   const veh = rec.vehicleLabel ? ` de tu ${rec.vehicleLabel}` : " de tu vehículo";
   const serviceLabel =

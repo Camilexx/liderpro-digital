@@ -446,17 +446,22 @@ export function resolveDbEntryForProfile(profile: VehicleProfile | null): { make
   return null;
 }
 
+import { normalizeVoiceAsrArtifacts } from "@/lib/miloHumanizerV2";
+
 export function extractVehicleFromText(text: string): {
   profile: VehicleProfile | null;
   matchedEntry: { make: string; model: VehicleModelItem } | null;
 } {
-  const norm = normalizeText(text);
+  const norm = normalizeText(normalizeVoiceAsrArtifacts(text));
   const yearMatch = norm.match(/\b(199\d|20[0-2]\d)\b/);
   const year = yearMatch ? Number(yearMatch[1]) : undefined;
 
   let fuel: VehicleProfile["fuel"] | undefined;
   if (/\b(diesel|turbo\s*diesel|crdi|tdci|tdi)\b/.test(norm)) fuel = "diésel";
-  else if (/\bgasolina\b/.test(norm) && !/\b(traga|tragando|gasta|ahorra|limpia\s+inyector|inyector)\w*\s+gasolina\b/.test(norm)) {
+  else if (
+    (/\bgasolina\b/.test(norm) && !/\b(traga|tragando|gasta|ahorra|limpia\s+inyector|inyector)\w*\s+gasolina\b/.test(norm)) ||
+    (/\bhilux\b/.test(norm) && /\b2\.7\b/.test(norm))
+  ) {
     fuel = "gasolina";
   } else if (/\b(moto|motocicleta)\b/.test(norm)) fuel = "moto";
   else if (/\b(hibrid[oa]|e-power)\b/.test(norm)) fuel = "híbrido";

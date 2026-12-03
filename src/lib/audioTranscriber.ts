@@ -1,4 +1,5 @@
 import { META_CONFIG } from "@/data/metaConfig";
+import { normalizeVoiceAsrArtifacts } from "@/lib/miloHumanizerV2";
 
 export const AUDIO_FALLBACK_REPLY_ES =
   "No logré escuchar bien tu nota de voz. ¿Me escribes en una línea qué producto o vehículo necesitas y te cotizo enseguida?";
@@ -110,7 +111,7 @@ async function transcribeWithOpenAiCompatible(params: {
     }
 
     const json = (await resp.json()) as { text?: string };
-    const text = (json.text || "").trim();
+    const text = normalizeVoiceAsrArtifacts((json.text || "").trim());
     if (!text) {
       return { ok: false, provider: params.provider, reason: "empty_transcript" };
     }

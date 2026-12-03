@@ -58,9 +58,12 @@ import { getIndexedCatalogEntry } from "@/lib/miloCatalogIndex";
 import {
   createEmptyHumanizerState,
   enforceMicroBubbles,
+  enforceSingleTrailingQuestion,
   hasRoboticOrLeakedTone,
   normalizeEcuadorianHumanCopy,
+  normalizeVoiceAsrArtifacts,
   runMiloHumanizerTurn,
+  validateAndRepairClosingReply,
   type CatalogPricingRow,
 } from "@/lib/miloHumanizerV2";
 import {
@@ -189,7 +192,12 @@ export const MILO_SYSTEM_PROMPT =
   "7) CERO SESGO A ACEITES Y HIGIENIZACIÓN DE NOMBRE: Si preguntaron por batería, cotiza batería primero. PROHIBIDO saludar usando hashes, códigos o teléfonos (`f889566`, `AD-B12`, `user_`); si no hay nombre humano real, saluda cálidamente ('¡Hola! Qué gusto saludarte').\n" +
   "8) VEHÍCULOS POCO COMUNES: Usa `consultar_especificacion_vehiculo_web` + `buscar_en_catalogo`.\n" +
   "9) GESTIÓN AUTÓNOMA COMPLETA + ESCALAMIENTO SOLO POR URGENCIA REAL: Gestiona, verifica y cierra TÚ MISMO el 100% de pedidos con precio en catálogo (combos, baterías, canecas 20L hasta 9 unidades, envíos nacionales GRATIS desde $35). Verifica disponibilidad, litraje, ciudad/sector, nombre/RUC y forma de pago, y llama a `registrar_pedido` SIN trabarte ni escalar innecesariamente. Llama a `escalar_a_asesor_humano` ÚNICAMENTE en casos urgentes que no puedas resolver solo: vehículos pesados sin filtros mapeados (Sinotruk/Weichai/Glory), volumen masivo (>=10 canecas o tambores 55 GL), solicitud explícita de crédito/plazo/descuento especial no catalogado, reclamo/garantía urgente o si el cliente exige hablar directamente con el encargado.\n" +
-  "10) REGISTRO DE PEDIDO: Cuando el cliente ya confirme que quiere pedir y dé nombre, dirección/ciudad/retiro y forma de pago, llama a `registrar_pedido`. Solo entonces entrega los datos de Banco Pichincha (2216090525 / CI 1308068814 / ADRIAN MOSQUERA), pide comprobante completo y no prometas hora de salida hasta verificación.";
+  "10) REGISTRO DE PEDIDO: Cuando el cliente ya confirme que quiere pedir y dé nombre, dirección/ciudad/retiro y forma de pago, llama a `registrar_pedido`. Solo entonces entrega los datos de Banco Pichincha (2216090525 / CI 1308068814 / ADRIAN MOSQUERA), pide comprobante completo y no prometas hora de salida hasta verificación.\n" +
+  "11) REGLAS INMUTABLES DE CIERRE #165-B:\n" +
+  "   • PRECIO BASE PRIMERO + 1 SOLA PREGUNTA: Cuando pregunten 'Precio' o pulsen un anuncio, entrega en la primera línea el precio/rango real con IVA + amperaje/litraje real, aclarando 'envío local gratis en compras desde $35' (para que nadie crea que una batería cuesta $35), seguido de máximo 1 pregunta corta ('¿Para qué modelo y año lo buscas?').\n" +
+  "   • URGENCIA LOCAL PEDERNALES: Si detectas urgencia de batería en Pedernales, pide en ese mismo mensaje pin de ubicación GPS por WhatsApp y modelo del vehículo para despacho en 15 minutos con pago al recibir.\n" +
+  "   • UNIDADES Y STOCK REAL: 1 Galón = 3.785L/4L o garrafa 5L según SKU; 1 Cuarto/Litro = 1L (JAMÁS escribas 'galón (1L)'). Sí tenemos refrigerantes MANNOL AF12+, G12+ y G11 en stock.\n" +
+  "   • CANDADO ANTI-GUÍA FALSA Y ANTI-TRUNCAMIENTO: PROHIBIDO decir 'guía generada' o 'pedido despachado' sin orden y pago/contraentrega confirmados, y PROHIBIDO responder con menos de 25 caracteres en cierre/dirección.";
 
 export const HERMES_SYSTEM_PROMPT = MILO_SYSTEM_PROMPT;
 
@@ -634,6 +642,7 @@ function evaluateDeterministicEscalationSignal(params: {
   rucCedula?: string | null;
   comprobanteRecibido?: boolean;
   modalidadEntrega?: import("@/lib/miloB2bCloser").DeliveryModality | null;
+  urgentLocalPedernales?: boolean;
 }): {
   reason: string;
   urgency: EscalationUrgency;
@@ -716,6 +725,40 @@ function evaluateDeterministicEscalationSignal(params: {
   const cityLabel = params.city || "otra ciudad";
   const timing = getDispatchTimingPhraseEC();
   const vehicleLabel = formatVehicleLabel(params.activeVehicle) || null;
+
+  if (params.urgentLocalPedernales) {
+    const verified = buildVerifiedEscalationPayload({
+      bulkQuote: null,
+      cleanMessage: params.cleanMessage,
+      customerName: safeName,
+      city: params.city || "Pedernales",
+      rucCedula: params.rucCedula ?? null,
+      vehicleLabel,
+      quotedTotalUsd: params.quotedTotalUsd,
+      selectedSkusLabel: params.selectedSkusLabel || "03042-FE / 02742HPIS4",
+      clientMentionedFilters: false,
+      reasonOverride: "URGENCIA LOCAL PEDERNALES: Batería a domicilio express (15 min)",
+      urgency: "alta",
+      dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: "ENTREGA_DOMICILIO_PEDERNALES",
+    });
+    return {
+      reason: "URGENCIA LOCAL PEDERNALES: Batería a domicilio express (15 min)",
+      urgency: "alta",
+      shortClientLabel: "tu despacho express en Pedernales",
+      confirmedByClient: verified.confirmedByClient,
+      missingFieldsAsked: "Pin GPS WhatsApp + modelo/año del vehículo",
+      missingFieldKeys: ["direccion", "vehiculo"],
+      actionNeeded: "Coordinar salida de técnico en 15 min al recibir pin GPS del cliente (pago al recibir).",
+      howToHandle: "1) Revisar pin GPS en WhatsApp.\n2) Confirmar polaridad/grupo de batería y despachar motorizado con multímetro.",
+      suggestedReply: verified.suggestedReply,
+      modalidadEntrega: "ENTREGA_DOMICILIO_PEDERNALES",
+      comprobanteRecibido: false,
+      paymentStatus: "PAGO_LOCAL_POR_CONFIRMAR",
+      paymentStatusLabel: verified.paymentStatusLabel,
+    };
+  }
 
   if (asksUrgentHumanOrComplaint) {
     const verified = buildVerifiedEscalationPayload({
@@ -906,7 +949,7 @@ export async function generateHermesReply(
   options: HermesReplyOptions = {}
 ): Promise<HermesResult> {
   const startedAt = Date.now();
-  const cleanMessage = (userMessage || "").trim();
+  const cleanMessage = normalizeVoiceAsrArtifacts(userMessage || "").trim();
   const sessionId = (options.sessionId || `anon-${startedAt}`).trim();
   const channel: ChannelType = options.channel || "demo_web";
   const shouldPersist = options.persist !== false;
@@ -1352,16 +1395,34 @@ export async function generateHermesReply(
         /\b(bt[-\s]?50|d[-\s]?max|dimax|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
     ) && /\b55\s*ah\b|\$112\.33|\$89\.74/i.test(finalReply);
   const llmDoubleBatteryDiscountBug = hasRoboticOrLeakedTone(finalReply);
+  const llmFakeTrackingOrTruncatedBug =
+    (!toolCtx.createdOrder &&
+      /\b(?:acabo\s+de\s+generar\s+(?:tu|la|su)\s+gu[ií]a|gu[ií]a\s+(?:ya\s+)?generada|(?:tu\s+)?pedido\s+(?:ya\s+)?(?:fue\s+|est[aá]\s+)?despachado|ya\s+sali[oó]\s+(?:tu\s+)?(?:pedido|env[ií]o))\b/i.test(
+        finalReply
+      )) ||
+    finalReply.trim().length < 25 ||
+    (humanizerTurn.state.turn_count >= 2 && /^[¡!]?\s*(?:hola[,!.\s]+bienvenid|bienvenid[oa]\s+a\s+l[ií]der)/i.test(finalReply));
+  const llmSingleGallonOrTdiMismatch =
+    humanizerTurn.intentTag === "cotizacion_directa" &&
+    (/\b(?:solo\s+)?(?:un\s+|1\s+|el\s+)?gal[oó]n\b|\bgarrafa\b|\btdi\b|\bno\s+quiero\s+el/i.test(cleanMessage) ||
+      /\bgal[oó]n\s*\(\s*1\s*l/i.test(finalReply));
   const llmViolatesHumanizer =
     (!humanizerIsGeneric && Boolean(options.isImageAttachment)) ||
+    Boolean(humanizerTurn.urgentLocalPedernales) ||
     !finalReply ||
+    llmFakeTrackingOrTruncatedBug ||
+    llmSingleGallonOrTdiMismatch ||
     llmBareGreetingReset ||
     llmPedernalesNationalBug ||
     llmGroup24DowngradeBug ||
     llmDoubleBatteryDiscountBug ||
     (!humanizerIsGeneric && (finalReply.length > 360 || hasRoboticOrLeakedTone(finalReply))) ||
-    (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
+    humanizerTurn.intentTag.startsWith("ad_hook_") ||
     [
+      "foto_producto_referencia",
+      "info_confianza_local_sri",
+      "cotizacion_refrigerante",
+      "consulta_precio_base_primero",
       "sin_stock_viscosidad",
       "cotizacion_mixed_order",
       "cotizacion_atf_cvt",
@@ -1374,6 +1435,7 @@ export async function generateHermesReply(
     (humanizerTurn.intentTag === "cotizacion_bateria" &&
       ((humanizerTurn.state.battery_qty ?? 1) >= 2 ||
         humanizerTurn.state.battery_trade_in !== null ||
+        /\b(amper(?:i?[ao]s?|aje)|\$?\s*35)\b/i.test(cleanMessage) ||
         !/\$\d/.test(finalReply) ||
         /lo\s+confirmo\s+en\s+el\s+cat[aá]logo|aceite|mannol/i.test(finalReply))) ||
     ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||
@@ -1438,6 +1500,7 @@ export async function generateHermesReply(
       rucCedula,
       comprobanteRecibido: Boolean(prevState.escalationContext?.comprobanteRecibido),
       modalidadEntrega: prevState.escalationContext?.modalidadEntrega ?? null,
+      urgentLocalPedernales: Boolean(humanizerTurn.urgentLocalPedernales),
     });
     if (detEsc) {
       const quotedSummary = bulkQuote
@@ -1511,7 +1574,7 @@ export async function generateHermesReply(
       toolCtx.escalatedToHuman = true;
       toolCtx.escalationAlertPreview = esc.alertPreviewMasked;
       toolCtx.intentTag = "escalamiento_humano";
-      if (!/\basesor\b/i.test(finalReply)) {
+      if (!/\basesor\b/i.test(finalReply) && !humanizerTurn.urgentLocalPedernales) {
         finalReply = `${finalReply}\n\nYa pasé tu detalle exacto a nuestro asesor para confirmarte ${detEsc.shortClientLabel} cuanto antes.`;
       }
     }
@@ -1527,6 +1590,25 @@ export async function generateHermesReply(
     : matchedSkusArr.length > 0 || quotedTotalUsd !== null
     ? "producto_cotizado"
     : persistedCustomer?.funnelStage || "chat_iniciado";
+
+  // Compuerta final inmutable #165-B (Cero guía falsa sin orden/pago, cero truncamiento < 25 chars en cierre, cero reset saludo turno >= 2)
+  const isPedLocalFinal =
+    Boolean(toolCtx.city && toolCtx.city.toLowerCase() === "pedernales") ||
+    Boolean(humanizerTurn.state.ciudad_entrega && humanizerTurn.state.ciudad_entrega.toLowerCase() === "pedernales");
+  const validatedOut = validateAndRepairClosingReply({
+    reply: enforceSingleTrailingQuestion(finalReply),
+    userMessage: cleanMessage,
+    funnelStage: nextFunnelStage,
+    salesStage: toolCtx.commercialState.salesStage,
+    turnCount: Math.max(humanizerTurn.state.turn_count, effectiveHistory.length + 1),
+    orderCreated: Boolean(toolCtx.createdOrder),
+    comprobanteRecibido: Boolean(prevState.escalationContext?.comprobanteRecibido),
+    isPedernalesLocal: isPedLocalFinal,
+    quotedTotalUsd,
+    itemSummary: selectedSkusLabel || formatVehicleLabel(toolCtx.activeVehicle) || null,
+  });
+  replyBubbles = enforceMicroBubbles(validatedOut.reply, 1);
+  finalReply = replyBubbles.join("\n\n");
 
   // Actualizar estado persistente del cliente en Postgres
   toolCtx.commercialState.updatedAt = new Date().toISOString();

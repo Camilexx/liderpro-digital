@@ -238,8 +238,23 @@ const SPECIFIC_SYNONYMS_AND_FUNCTIONS: Array<{
   {
     regex: /refrigerante/i,
     subCategory: "refrigerantes",
-    functionSummary: "Coolant refrigerante anticorrosivo listo para usar; evita ebullición en clima cálido costero, protege aluminio y bomba de agua",
-    synonyms: ["refrigerante", "coolant", "agua roja", "agua verde", "recalienta", "radiador calor"],
+    functionSummary: "Coolant refrigerante orgánico anticorrosivo MANNOL AF12+ / G12+ (Rojo/Naranja 5 años) y G11 (Azul/Verde 3 años) listo para usar en clima costero",
+    synonyms: [
+      "refrigerante",
+      "coolant",
+      "anticongelante",
+      "af12+",
+      "af12",
+      "g12+",
+      "g12",
+      "g11",
+      "agua roja",
+      "agua verde",
+      "agua azul",
+      "agua naranja",
+      "recalienta",
+      "radiador calor",
+    ],
   },
 ];
 

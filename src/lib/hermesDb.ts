@@ -371,6 +371,7 @@ interface FallbackStoreData {
     report: WeeklyAuditReport;
     createdAt: string;
   }>;
+  scheduledFollowups?: ScheduledFollowupRow[];
 }
 
 interface HermesDbGlobals {
@@ -420,6 +421,7 @@ function loadFallbackStore(): FallbackStoreData {
         messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-4000) : [],
         orders: Array.isArray(parsed.orders) ? parsed.orders.slice(-500) : [],
         weeklyAudits: Array.isArray(parsed.weeklyAudits) ? parsed.weeklyAudits.slice(-50) : [],
+        scheduledFollowups: Array.isArray(parsed.scheduledFollowups) ? parsed.scheduledFollowups.slice(-500) : [],
       };
       return g.__hermesFallbackStore;
     }
@@ -630,6 +632,9 @@ async function getPool(): Promise<Pool | null> {
         );
         CREATE INDEX IF NOT EXISTS idx_scheduled_followups_due
           ON scheduled_followups (status, reminder_date);
+        ALTER TABLE scheduled_followups ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_scheduled_followups_due_at
+          ON scheduled_followups (status, due_at);
       `);
     })().catch((err) => {
       g.__hermesSchemaPromise = null;
@@ -922,6 +927,8 @@ export async function upsertCustomer(input: UpsertCustomerInput): Promise<Custom
            funnel_stage = COALESCE(EXCLUDED.funnel_stage, customers.funnel_stage),
            updated_at = NOW()
          RETURNING phone_or_session, name, active_vehicle, city, customer_type, last_quote, commercial_state,
+                   needs_human, escalation_reason, escalation_summary, escalation_urgency, escalated_at, human_takeover_until,
+                   sales_close_status, closed_paid_usd, closed_paid_at,
                    ad_id, ad_tag, ctwa_clid, ad_headline, funnel_stage, last_followup_at, followup_count, updated_at`,
         [
           key,
@@ -955,6 +962,15 @@ export async function upsertCustomer(input: UpsertCustomerInput): Promise<Custom
     customerType: input.customerType || prev?.customerType || "particular",
     lastQuote: input.lastQuote !== undefined ? input.lastQuote : prev?.lastQuote ?? null,
     commercialState: input.commercialState !== undefined ? input.commercialState : prev?.commercialState ?? null,
+    needsHuman: prev?.needsHuman ?? false,
+    escalationReason: prev?.escalationReason ?? null,
+    escalationSummary: prev?.escalationSummary ?? null,
+    escalationUrgency: prev?.escalationUrgency ?? null,
+    escalatedAt: prev?.escalatedAt ?? null,
+    humanTakeoverUntil: prev?.humanTakeoverUntil ?? null,
+    salesCloseStatus: prev?.salesCloseStatus ?? "OPEN",
+    closedPaidUsd: prev?.closedPaidUsd ?? 0,
+    closedPaidAt: prev?.closedPaidAt ?? null,
     adId: input.adId !== undefined ? input.adId : prev?.adId ?? null,
     adTag: input.adTag !== undefined ? input.adTag : prev?.adTag ?? null,
     ctwaClid: input.ctwaClid !== undefined ? input.ctwaClid : prev?.ctwaClid ?? null,
@@ -2965,6 +2981,7 @@ export interface UpsertScheduledFollowupInput {
   reminderDate: string;
   estimatedValueUsd: number;
   lastInboundAt?: string;
+  dueAt?: string | null;
 }
 
 export interface ScheduledFollowupRow {
@@ -2980,93 +2997,306 @@ export interface ScheduledFollowupRow {
   reminderDate: string;
   estimatedValueUsd: number;
   lastInboundAt: string;
+  dueAt?: string | null;
   status: string;
   dispatchChannel: string | null;
 }
 
 export async function upsertScheduledFollowup(
   input: UpsertScheduledFollowupInput
-): Promise<{ saved: boolean; id: number | null; storageMode: "postgres" | "noop" }> {
-  const pool = await getPool();
-  if (!pool) return { saved: false, id: null, storageMode: "noop" };
-  const res = await pool.query<{ id: string | number }>(
-    `INSERT INTO scheduled_followups (
-       phone_or_session, customer_phone, customer_name, vehicle_label,
-       service_type, source_message, matched_phrase, target_date, reminder_date,
-       estimated_value_usd, last_inbound_at, status, updated_at
-     )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,COALESCE($11::timestamptz, NOW()),'PENDING',NOW())
-     ON CONFLICT (phone_or_session, target_date, service_type)
-     DO UPDATE SET
-       customer_name = COALESCE(EXCLUDED.customer_name, scheduled_followups.customer_name),
-       vehicle_label = COALESCE(EXCLUDED.vehicle_label, scheduled_followups.vehicle_label),
-       source_message = EXCLUDED.source_message,
-       estimated_value_usd = GREATEST(scheduled_followups.estimated_value_usd, EXCLUDED.estimated_value_usd),
-       last_inbound_at = EXCLUDED.last_inbound_at,
-       updated_at = NOW()
-     RETURNING id`,
-    [
-      input.phoneOrSession,
-      input.customerPhone,
-      input.customerName ?? null,
-      input.vehicleLabel ?? null,
-      input.serviceType,
-      input.sourceMessage.slice(0, 480),
-      input.matchedPhrase.slice(0, 120),
-      input.targetDate,
-      input.reminderDate,
-      Number(input.estimatedValueUsd.toFixed(2)),
-      input.lastInboundAt ?? null,
-    ]
-  );
-  return { saved: true, id: res.rows[0] ? Number(res.rows[0].id) : null, storageMode: "postgres" };
+): Promise<{ saved: boolean; id: number | null; storageMode: "postgres" | "local_fallback" | "noop" }> {
+  const isQuote18h = input.serviceType === "seguimiento_cotizacion_18h";
+  const lastInIso = input.lastInboundAt || new Date().toISOString();
+  const computedDueAtIso =
+    input.dueAt ??
+    (isQuote18h ? new Date(Date.parse(lastInIso) + 18 * 3600000).toISOString() : null);
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      if (isQuote18h) {
+        // Regla estricta #165-B: 1 único seguimiento cortés por lead cotizado (jamás re-agendar si ya se despachó 1 vez)
+        const prev = await pool.query<{ id: string | number; status: string }>(
+          `SELECT id, status FROM scheduled_followups
+            WHERE phone_or_session = $1 AND service_type = 'seguimiento_cotizacion_18h'
+            ORDER BY id DESC LIMIT 5`,
+          [input.phoneOrSession]
+        );
+        const alreadySent = prev.rows.find((r) =>
+          ["SENT_WHATSAPP", "SENT_TEMPLATE", "DISPATCHED_TELEGRAM_1CLICK", "EXPIRED_23H_WINDOW"].includes(
+            String(r.status || "").toUpperCase()
+          )
+        );
+        if (alreadySent) {
+          return { saved: false, id: Number(alreadySent.id), storageMode: "postgres" };
+        }
+        const pendingExisting = prev.rows.find((r) => String(r.status || "").toUpperCase() === "PENDING");
+        if (pendingExisting) {
+          await pool.query(
+            `UPDATE scheduled_followups
+                SET customer_name = COALESCE($2, customer_name),
+                    vehicle_label = COALESCE($3, vehicle_label),
+                    source_message = $4,
+                    matched_phrase = $5,
+                    target_date = $6::date,
+                    reminder_date = $7::date,
+                    estimated_value_usd = GREATEST(estimated_value_usd, $8),
+                    last_inbound_at = $9::timestamptz,
+                    due_at = $10::timestamptz,
+                    updated_at = NOW()
+              WHERE id = $1`,
+            [
+              Number(pendingExisting.id),
+              input.customerName ?? null,
+              input.vehicleLabel ?? null,
+              input.sourceMessage.slice(0, 480),
+              input.matchedPhrase.slice(0, 120),
+              input.targetDate,
+              input.reminderDate,
+              Number(input.estimatedValueUsd.toFixed(2)),
+              lastInIso,
+              computedDueAtIso,
+            ]
+          );
+          return { saved: true, id: Number(pendingExisting.id), storageMode: "postgres" };
+        }
+      }
+
+      const res = await pool.query<{ id: string | number }>(
+        `INSERT INTO scheduled_followups (
+           phone_or_session, customer_phone, customer_name, vehicle_label,
+           service_type, source_message, matched_phrase, target_date, reminder_date,
+           estimated_value_usd, last_inbound_at, due_at, status, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,COALESCE($11::timestamptz, NOW()),$12::timestamptz,'PENDING',NOW())
+         ON CONFLICT (phone_or_session, target_date, service_type)
+         DO UPDATE SET
+           customer_name = COALESCE(EXCLUDED.customer_name, scheduled_followups.customer_name),
+           vehicle_label = COALESCE(EXCLUDED.vehicle_label, scheduled_followups.vehicle_label),
+           source_message = EXCLUDED.source_message,
+           estimated_value_usd = GREATEST(scheduled_followups.estimated_value_usd, EXCLUDED.estimated_value_usd),
+           last_inbound_at = EXCLUDED.last_inbound_at,
+           due_at = COALESCE(EXCLUDED.due_at, scheduled_followups.due_at),
+           updated_at = NOW()
+         RETURNING id`,
+        [
+          input.phoneOrSession,
+          input.customerPhone,
+          input.customerName ?? null,
+          input.vehicleLabel ?? null,
+          input.serviceType,
+          input.sourceMessage.slice(0, 480),
+          input.matchedPhrase.slice(0, 120),
+          input.targetDate,
+          input.reminderDate,
+          Number(input.estimatedValueUsd.toFixed(2)),
+          lastInIso,
+          computedDueAtIso,
+        ]
+      );
+      return { saved: true, id: res.rows[0] ? Number(res.rows[0].id) : null, storageMode: "postgres" };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] upsertScheduledFollowup fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  // Fallback local determinista (JSON / memoria para pruebas y contingencia)
+  const store = loadFallbackStore();
+  if (!store.scheduledFollowups) store.scheduledFollowups = [];
+  if (isQuote18h) {
+    const sent = store.scheduledFollowups.find(
+      (r) =>
+        r.phoneOrSession === input.phoneOrSession &&
+        r.serviceType === "seguimiento_cotizacion_18h" &&
+        ["SENT_WHATSAPP", "SENT_TEMPLATE", "DISPATCHED_TELEGRAM_1CLICK", "EXPIRED_23H_WINDOW"].includes(r.status)
+    );
+    if (sent) {
+      return { saved: false, id: sent.id, storageMode: "local_fallback" };
+    }
+    const pending = store.scheduledFollowups.find(
+      (r) =>
+        r.phoneOrSession === input.phoneOrSession &&
+        r.serviceType === "seguimiento_cotizacion_18h" &&
+        r.status === "PENDING"
+    );
+    if (pending) {
+      pending.customerName = input.customerName ?? pending.customerName;
+      pending.vehicleLabel = input.vehicleLabel ?? pending.vehicleLabel;
+      pending.sourceMessage = input.sourceMessage.slice(0, 480);
+      pending.matchedPhrase = input.matchedPhrase.slice(0, 120);
+      pending.targetDate = input.targetDate;
+      pending.reminderDate = input.reminderDate;
+      pending.estimatedValueUsd = Math.max(pending.estimatedValueUsd, Number(input.estimatedValueUsd.toFixed(2)));
+      pending.lastInboundAt = lastInIso;
+      pending.dueAt = computedDueAtIso;
+      persistFallbackStore(store);
+      return { saved: true, id: pending.id, storageMode: "local_fallback" };
+    }
+  } else {
+    const dup = store.scheduledFollowups.find(
+      (r) =>
+        r.phoneOrSession === input.phoneOrSession &&
+        r.targetDate === input.targetDate &&
+        r.serviceType === input.serviceType
+    );
+    if (dup) {
+      dup.lastInboundAt = lastInIso;
+      dup.estimatedValueUsd = Math.max(dup.estimatedValueUsd, Number(input.estimatedValueUsd.toFixed(2)));
+      persistFallbackStore(store);
+      return { saved: true, id: dup.id, storageMode: "local_fallback" };
+    }
+  }
+
+  const nextId = (store.scheduledFollowups.reduce((m, r) => Math.max(m, r.id), 0) || 0) + 1;
+  store.scheduledFollowups.push({
+    id: nextId,
+    phoneOrSession: input.phoneOrSession,
+    customerPhone: input.customerPhone,
+    customerName: input.customerName ?? null,
+    vehicleLabel: input.vehicleLabel ?? null,
+    serviceType: input.serviceType,
+    sourceMessage: input.sourceMessage.slice(0, 480),
+    matchedPhrase: input.matchedPhrase.slice(0, 120),
+    targetDate: input.targetDate,
+    reminderDate: input.reminderDate,
+    estimatedValueUsd: Number(input.estimatedValueUsd.toFixed(2)),
+    lastInboundAt: lastInIso,
+    dueAt: computedDueAtIso,
+    status: "PENDING",
+    dispatchChannel: null,
+  });
+  persistFallbackStore(store);
+  return { saved: true, id: nextId, storageMode: "local_fallback" };
 }
 
-export async function listDueScheduledFollowups(asOfDateIso?: string): Promise<ScheduledFollowupRow[]> {
-  const pool = await getPool();
-  if (!pool) return [];
-  const res = await pool.query<Record<string, unknown>>(
-    `SELECT id, phone_or_session, customer_phone, customer_name, vehicle_label,
-            service_type, source_message, matched_phrase,
-            to_char(target_date, 'YYYY-MM-DD') AS target_date,
-            to_char(reminder_date, 'YYYY-MM-DD') AS reminder_date,
-            estimated_value_usd, last_inbound_at, status, dispatch_channel
-       FROM scheduled_followups
-      WHERE status = 'PENDING'
-        AND reminder_date <= COALESCE($1::date, (NOW() AT TIME ZONE 'America/Guayaquil')::date)
-      ORDER BY reminder_date ASC, id ASC
-      LIMIT 60`,
-    [asOfDateIso ?? null]
-  );
-  return res.rows.map((r) => ({
-    id: Number(r.id),
-    phoneOrSession: String(r.phone_or_session || ""),
-    customerPhone: String(r.customer_phone || ""),
-    customerName: typeof r.customer_name === "string" ? r.customer_name : null,
-    vehicleLabel: typeof r.vehicle_label === "string" ? r.vehicle_label : null,
-    serviceType: String(r.service_type || "mantenimiento_general"),
-    sourceMessage: String(r.source_message || ""),
-    matchedPhrase: String(r.matched_phrase || ""),
-    targetDate: String(r.target_date || ""),
-    reminderDate: String(r.reminder_date || ""),
-    estimatedValueUsd: Number(r.estimated_value_usd || 0),
-    lastInboundAt: r.last_inbound_at ? new Date(String(r.last_inbound_at)).toISOString() : new Date(0).toISOString(),
-    status: String(r.status || "PENDING"),
-    dispatchChannel: typeof r.dispatch_channel === "string" ? r.dispatch_channel : null,
-  }));
+export async function cancelPendingQuoteFollowups(phoneOrSession: string): Promise<void> {
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `UPDATE scheduled_followups
+            SET status = 'CANCELLED_CONVERTED', updated_at = NOW()
+          WHERE phone_or_session = $1
+            AND service_type = 'seguimiento_cotizacion_18h'
+            AND status = 'PENDING'`,
+        [phoneOrSession]
+      );
+      return;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] cancelPendingQuoteFollowups fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  for (const r of store.scheduledFollowups || []) {
+    if (r.phoneOrSession === phoneOrSession && r.serviceType === "seguimiento_cotizacion_18h" && r.status === "PENDING") {
+      r.status = "CANCELLED_CONVERTED";
+    }
+  }
+  persistFallbackStore(store);
+}
+
+export async function listDueScheduledFollowups(asOfIso?: string): Promise<ScheduledFollowupRow[]> {
+  const refNow = asOfIso ? new Date(asOfIso) : new Date();
+  const refTsIso = Number.isFinite(refNow.getTime()) ? refNow.toISOString() : new Date().toISOString();
+  const refDateOnly = asOfIso && /^\d{4}-\d{2}-\d{2}/.test(asOfIso) ? asOfIso.slice(0, 10) : null;
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query<Record<string, unknown>>(
+        `SELECT s.id, s.phone_or_session, s.customer_phone, s.customer_name, s.vehicle_label,
+                s.service_type, s.source_message, s.matched_phrase,
+                to_char(s.target_date, 'YYYY-MM-DD') AS target_date,
+                to_char(s.reminder_date, 'YYYY-MM-DD') AS reminder_date,
+                s.estimated_value_usd, s.last_inbound_at, s.due_at, s.status, s.dispatch_channel
+           FROM scheduled_followups s
+          WHERE s.status = 'PENDING'
+            AND (
+              (s.service_type = 'seguimiento_cotizacion_18h'
+                AND COALESCE(s.due_at, s.last_inbound_at + INTERVAL '18 hours') <= $1::timestamptz
+                AND NOT EXISTS (
+                  SELECT 1 FROM orders o
+                  WHERE o.session_id = s.phone_or_session AND o.status <> 'cancelled'
+                ))
+              OR
+              (s.service_type <> 'seguimiento_cotizacion_18h'
+                AND s.reminder_date <= COALESCE($2::date, (NOW() AT TIME ZONE 'America/Guayaquil')::date))
+            )
+          ORDER BY COALESCE(s.due_at, s.reminder_date::timestamptz) ASC, s.id ASC
+          LIMIT 60`,
+        [refTsIso, refDateOnly]
+      );
+      return res.rows.map((r) => ({
+        id: Number(r.id),
+        phoneOrSession: String(r.phone_or_session || ""),
+        customerPhone: String(r.customer_phone || ""),
+        customerName: typeof r.customer_name === "string" ? r.customer_name : null,
+        vehicleLabel: typeof r.vehicle_label === "string" ? r.vehicle_label : null,
+        serviceType: String(r.service_type || "mantenimiento_general"),
+        sourceMessage: String(r.source_message || ""),
+        matchedPhrase: String(r.matched_phrase || ""),
+        targetDate: String(r.target_date || ""),
+        reminderDate: String(r.reminder_date || ""),
+        estimatedValueUsd: Number(r.estimated_value_usd || 0),
+        lastInboundAt: r.last_inbound_at ? new Date(String(r.last_inbound_at)).toISOString() : new Date(0).toISOString(),
+        dueAt: r.due_at ? new Date(String(r.due_at)).toISOString() : null,
+        status: String(r.status || "PENDING"),
+        dispatchChannel: typeof r.dispatch_channel === "string" ? r.dispatch_channel : null,
+      }));
+    }
+  } catch (err) {
+    console.warn("[HermesDB] listDueScheduledFollowups fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  const refMs = Date.parse(refTsIso);
+  const todayEc =
+    refDateOnly ||
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Guayaquil",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(refMs));
+
+  return (store.scheduledFollowups || []).filter((r) => {
+    if (r.status !== "PENDING") return false;
+    if (r.serviceType === "seguimiento_cotizacion_18h") {
+      const hasOrder = (store.orders || []).some(
+        (o) => o.sessionId === r.phoneOrSession && o.status !== "cancelled"
+      );
+      if (hasOrder) return false;
+      const dueMs = r.dueAt ? Date.parse(r.dueAt) : Date.parse(r.lastInboundAt) + 18 * 3600000;
+      return Number.isFinite(dueMs) && dueMs <= refMs;
+    }
+    return r.reminderDate <= todayEc;
+  });
 }
 
 export async function markScheduledFollowupDispatched(
   id: number,
-  status: "SENT_WHATSAPP" | "SENT_TEMPLATE" | "DISPATCHED_TELEGRAM_1CLICK",
+  status: "SENT_WHATSAPP" | "SENT_TEMPLATE" | "DISPATCHED_TELEGRAM_1CLICK" | "EXPIRED_23H_WINDOW" | "CANCELLED_CONVERTED",
   channel: string
 ): Promise<void> {
-  const pool = await getPool();
-  if (!pool) return;
-  await pool.query(
-    `UPDATE scheduled_followups
-        SET status = $2, dispatch_channel = $3, dispatched_at = NOW(), updated_at = NOW()
-      WHERE id = $1`,
-    [id, status, channel]
-  );
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `UPDATE scheduled_followups
+            SET status = $2, dispatch_channel = $3, dispatched_at = NOW(), updated_at = NOW()
+          WHERE id = $1`,
+        [id, status, channel]
+      );
+      return;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] markScheduledFollowupDispatched fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  const found = (store.scheduledFollowups || []).find((r) => r.id === id);
+  if (found) {
+    found.status = status;
+    found.dispatchChannel = channel;
+    persistFallbackStore(store);
+  }
 }

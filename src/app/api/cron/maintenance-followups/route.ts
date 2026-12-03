@@ -92,40 +92,49 @@ export async function GET(req: NextRequest) {
 
   const dryRun = req.nextUrl.searchParams.get("dryRun") === "1";
   const asOf = req.nextUrl.searchParams.get("asOf") || undefined;
-  const now = new Date();
+  const parsedAsOf = asOf ? new Date(asOf) : null;
+  const now = parsedAsOf && Number.isFinite(parsedAsOf.getTime()) ? parsedAsOf : new Date();
   const due = await listDueScheduledFollowups(asOf);
 
   const summary = {
     ok: true,
     dryRun,
-    policy: "META_24H_WINDOW_SAFE_ANTI_131047",
+    policy: "META_23H_FREE_WINDOW_SAFE_ANTI_131047",
     dueCount: due.length,
     dispatchedWhatsapp24h: 0,
     dispatchedMetaTemplate: 0,
     dispatchedTelegramOneClick: 0,
+    expired23hSkippedZeroCost: 0,
     items: [] as Array<Record<string, unknown>>,
   };
 
   for (const row of due) {
     const decision = evaluateMeta24hWindow(row.lastInboundAt, now, process.env);
     const serviceType = row.serviceType as MaintenanceServiceType;
+    const isQuote18h = serviceType === "seguimiento_cotizacion_18h";
     const msg = buildCustomerReminderMessage({
       customerName: row.customerName,
       vehicleLabel: row.vehicleLabel,
       serviceType,
       targetDate: row.targetDate,
+      estimatedValueUsd: row.estimatedValueUsd,
     });
     const waMeUrl = buildOneClickWaMeUrl(row.customerPhone, msg);
 
     let executed = false;
     if (!dryRun) {
-      if (decision.channel === "WHATSAPP_24H_FREEFORM") {
+      if (decision.channel === "WHATSAPP_24H_FREEFORM" && decision.inside24hWindow) {
         executed = await sendMetaWhatsAppFreeform(row.customerPhone, msg);
         if (executed) {
           await markScheduledFollowupDispatched(row.id, "SENT_WHATSAPP", decision.channel);
           summary.dispatchedWhatsapp24h += 1;
         }
-      } else if (decision.channel === "META_UTILITY_TEMPLATE" && decision.templateName) {
+      } else if (isQuote18h && !decision.inside24hWindow) {
+        // Candado estricto Orden #165-B: en seguimiento 18h respetar ventana <= 23.0h (0 costo Meta; jamás disparar plantilla pagada)
+        await markScheduledFollowupDispatched(row.id, "EXPIRED_23H_WINDOW", "SKIPPED_OUTSIDE_23H_FREE_WINDOW");
+        summary.expired23hSkippedZeroCost += 1;
+        executed = true;
+      } else if (!isQuote18h && decision.channel === "META_UTILITY_TEMPLATE" && decision.templateName) {
         executed = await sendMetaUtilityTemplate(row.customerPhone, decision.templateName, [
           row.customerName || "Cliente",
           row.targetDate,
@@ -137,8 +146,8 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      // Fallback 100% seguro fuera de ventana 24h (jamás dispara error 131047)
-      if (!executed) {
+      // Fallback 100% seguro fuera de ventana 24h para mantenimientos programados (jamás dispara error 131047)
+      if (!executed && !isQuote18h) {
         const html =
           `🔔 <b>RECORDATORIO DE MANTENIMIENTO (3 DÍAS ANTES · 24H-SAFE)</b>\n` +
           `<b>Cliente:</b> ${escapeTelegramHtml(row.customerName || "Cliente WhatsApp")} | <code>${escapeTelegramHtml(row.customerPhone)}</code>\n` +

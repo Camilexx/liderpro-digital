@@ -360,13 +360,20 @@ export function normalizeEcuadorianHumanCopy(rawText: string): string {
     .replace(/\b([a-záéíóúñ]{2,})\s+\1\b/gi, "$1")
     .replace(/\bEl gal[oó]n\s*\(1L\)/gi, "El litro (1L)");
 
-  // Candado contable estricto Bosch: máximo 25% con usada (jamás 35% ni 30% en Bosch)
-  out = out.replace(/[^.!\n]+/g, (sent) => {
-    if (/\bbosch\b/i.test(sent) && !/\becuador\b/i.test(sent)) {
-      return sent.replace(/\b(?:35|30)\s*%/g, "25%");
-    }
-    return sent;
-  });
+  // Candado contable estricto Bosch: máximo 25% con usada (jamás 35% ni 30% en Bosch),
+  // SIN partir oraciones por el punto decimal de precios como $89.74 y SIN alterar el 35% de Ecuador.
+  out = out
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((sent) => {
+      if (/\bbosch\b/i.test(sent) && !/\becuador\b/i.test(sent)) {
+        return sent.replace(/\b(?:35|30)\s*%/g, "25%");
+      }
+      if (/\bbosch\b/i.test(sent) && /\becuador\b/i.test(sent)) {
+        return sent.replace(/(bosch[^.,;\n]{0,48}?)\b(?:35|30)\s*%/gi, "$125%");
+      }
+      return sent;
+    })
+    .join(" ");
 
   // Candado de precio mínimo real para Combo Aceite Sintético MANNOL 5W-30 + Filtro Advance ($46.50 c/IVA; jamás $5.55 de filtro suelto)
   if (
@@ -387,8 +394,35 @@ export function normalizeEcuadorianHumanCopy(rawText: string): string {
   return out.replace(/\s+/g, " ").trim();
 }
 
+export function hasInvalidBatteryDiscountPrice(text: string): boolean {
+  const s = String(text || "");
+  if (!/\b(bater[ií]a|bosch\s*s4|bater[ií]as\s+ecuador|55\s*ah|64\s*ah|65\s*ah)\b/i.test(s)) {
+    return false;
+  }
+  // Ecuador nunca tiene 25% (siempre 35% con usada / 30% sin usada)
+  if (/bater[ií]a\s+ecuador[^\n]{0,42}?\b25\s*%/i.test(s) && !/\bbosch\b/i.test(s.match(/bater[ií]a\s+ecuador[^\n]{0,42}?\b25\s*%/i)?.[0] || "")) {
+    return true;
+  }
+  // Cero doble descuento en baterías: ninguna batería 55Ah/64Ah/65Ah/Grupo 42/24/27 vale menos de $85.00 c/IVA
+  // (Ignora $0 gratis, $35 mínimo envío y precios de combos de aceite MANNOL si es solicitud dual).
+  const isDualOil = /\b(mannol|aceite|5w-?30|15w-?40|5w-?40|combo)\b/i.test(s);
+  const matches = s.matchAll(/\$\s*(\d{1,4}(?:[.,]\d{1,2})?)/g);
+  for (const m of matches) {
+    const val = Number(m[1].replace(",", "."));
+    if (!Number.isFinite(val)) continue;
+    if (val === 0 || Math.abs(val - 35) < 0.01) continue;
+    if (isDualOil && (Math.abs(val - 46.5) < 0.05 || Math.abs(val - 69.5) < 0.05 || Math.abs(val - 42.5) < 0.05 || Math.abs(val - 38.5) < 0.05)) {
+      continue;
+    }
+    if (val > 5 && val < 85.0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasRoboticOrLeakedTone(text: string): boolean {
-  return FORBIDDEN_ROBOTIC_PATTERNS.some((rx) => rx.test(text));
+  return FORBIDDEN_ROBOTIC_PATTERNS.some((rx) => rx.test(text)) || hasInvalidBatteryDiscountPrice(text);
 }
 
 export function fitMicroBubble(text: string, limit = MAX_BUBBLE_CHARS): string {

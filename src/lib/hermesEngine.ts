@@ -1351,12 +1351,14 @@ export async function generateHermesReply(
       ((humanizerTurn.state.battery_amp_requested ?? 0) >= 64 ||
         /\b(bt[-\s]?50|d[-\s]?max|dimax|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
     ) && /\b55\s*ah\b|\$112\.33|\$89\.74/i.test(finalReply);
+  const llmDoubleBatteryDiscountBug = hasRoboticOrLeakedTone(finalReply);
   const llmViolatesHumanizer =
     (!humanizerIsGeneric && Boolean(options.isImageAttachment)) ||
     !finalReply ||
     llmBareGreetingReset ||
     llmPedernalesNationalBug ||
     llmGroup24DowngradeBug ||
+    llmDoubleBatteryDiscountBug ||
     (!humanizerIsGeneric && (finalReply.length > 360 || hasRoboticOrLeakedTone(finalReply))) ||
     (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
     [
@@ -1371,6 +1373,7 @@ export async function generateHermesReply(
     ].includes(humanizerTurn.intentTag) ||
     (humanizerTurn.intentTag === "cotizacion_bateria" &&
       ((humanizerTurn.state.battery_qty ?? 1) >= 2 ||
+        humanizerTurn.state.battery_trade_in !== null ||
         !/\$\d/.test(finalReply) ||
         /lo\s+confirmo\s+en\s+el\s+cat[aá]logo|aceite|mannol/i.test(finalReply))) ||
     ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||

@@ -1280,15 +1280,37 @@ export async function generateHermesReply(
   }
 
   // 5B. Candado determinista Milo Humanizer V2 (426 SKUs, <=280c/burbuja, 0 repetición, gasolina vs diésel, foto vs comprobante)
+  let baseHumanizerState = prevState.humanizerState ?? null;
+  if (!baseHumanizerState && effectiveHistory.length > 0) {
+    let replayed = createEmptyHumanizerState({
+      ciudad_entrega: toolCtx.city ?? null,
+      ctwa_clid: effectiveAttribution.ctwaClid ?? null,
+      ad_id: effectiveAttribution.adId ?? null,
+      ad_tag: effectiveAttribution.adTag ?? null,
+      ad_headline: effectiveAttribution.adHeadline ?? null,
+      ad_body: effectiveAttribution.adBody ?? null,
+    });
+    for (const hTurn of effectiveHistory) {
+      if (hTurn.role === "user" && hTurn.content.trim()) {
+        replayed = runMiloHumanizerTurn({
+          sessionId,
+          userText: hTurn.content,
+          catalog: privatePricing as CatalogPricingRow[],
+          prevState: replayed,
+        }).state;
+      }
+    }
+    baseHumanizerState = replayed;
+  }
   const seededHumanizerState = createEmptyHumanizerState({
-    ...(prevState.humanizerState ?? {}),
-    ciudad_entrega: prevState.humanizerState?.ciudad_entrega ?? toolCtx.city ?? null,
-    ctwa_clid: prevState.humanizerState?.ctwa_clid ?? effectiveAttribution.ctwaClid ?? null,
-    ad_id: prevState.humanizerState?.ad_id ?? effectiveAttribution.adId ?? null,
-    ad_tag: prevState.humanizerState?.ad_tag ?? effectiveAttribution.adTag ?? null,
-    ad_headline: prevState.humanizerState?.ad_headline ?? effectiveAttribution.adHeadline ?? null,
-    ad_body: prevState.humanizerState?.ad_body ?? effectiveAttribution.adBody ?? null,
-    turn_count: Math.max(prevState.humanizerState?.turn_count ?? 0, Math.floor(effectiveHistory.length / 2)),
+    ...(baseHumanizerState ?? {}),
+    ciudad_entrega: baseHumanizerState?.ciudad_entrega ?? toolCtx.city ?? null,
+    ctwa_clid: baseHumanizerState?.ctwa_clid ?? effectiveAttribution.ctwaClid ?? null,
+    ad_id: baseHumanizerState?.ad_id ?? effectiveAttribution.adId ?? null,
+    ad_tag: baseHumanizerState?.ad_tag ?? effectiveAttribution.adTag ?? null,
+    ad_headline: baseHumanizerState?.ad_headline ?? effectiveAttribution.adHeadline ?? null,
+    ad_body: baseHumanizerState?.ad_body ?? effectiveAttribution.adBody ?? null,
+    turn_count: Math.max(baseHumanizerState?.turn_count ?? 0, Math.floor(effectiveHistory.length / 2)),
   });
   const humanizerTurn = runMiloHumanizerTurn({
     sessionId,
@@ -1348,7 +1370,9 @@ export async function generateHermesReply(
       "instalacion_express_pedernales",
     ].includes(humanizerTurn.intentTag) ||
     (humanizerTurn.intentTag === "cotizacion_bateria" &&
-      ((humanizerTurn.state.battery_qty ?? 1) >= 2 || /lo\s+confirmo\s+en\s+el\s+cat[aá]logo|aceite|mannol/i.test(finalReply))) ||
+      ((humanizerTurn.state.battery_qty ?? 1) >= 2 ||
+        !/\$\d/.test(finalReply) ||
+        /lo\s+confirmo\s+en\s+el\s+cat[aá]logo|aceite|mannol/i.test(finalReply))) ||
     ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||
       humanizerTurn.state.tipo_motor_combustible === "hibrido" ||
       humanizerTurn.state.tipo_motor_combustible === "moto_4t") &&

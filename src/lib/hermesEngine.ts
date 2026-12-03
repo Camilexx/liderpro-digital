@@ -179,7 +179,9 @@ export const MILO_SYSTEM_PROMPT =
   "   • Ante síntoma + combustible, llama a `buscar_en_catalogo` en este turno y da el precio exacto con IVA del aditivo (JAMÁS uses $35.00 como precio de producto).\n" +
   "   • PROHIBIDO cotizar filtros o aceites específicos antes de conocer marca, modelo, año y combustible (en pickups duales como D-Max, Hilux, Ranger, BT-50 sin combustible confirmado, haz una pregunta directa y natural si es gasolina o diésel; JAMÁS imprimas instrucciones internas como '(Sólo 1 línea)').\n" +
   "   • CANDADO CONTABLE BOSCH: En Bosch S4 el descuento MÁXIMO con batería usada es 25% (20% sin usada); JAMÁS escribas 35% ni 30% para Bosch. El 35% es exclusivo de Baterías Ecuador.\n" +
-  "   • CANDADO EMERGENCIA ELÉCTRICA: Si el cliente indica que su carro 'no prende', 'no arranca', 'se apagó' o está 'varado', responde SIEMPRE por batería y diagnóstico gratis de alternador (JAMÁS ofrezcas aceite).\n" +
+  "   • CANDADO EMERGENCIA ELÉCTRICA: Si el cliente indica que su carro 'no prende', 'no arranca', 'se apagó' o está 'varado', responde SIEMPRE baterías a domicilio gratis en Pedernales con precios exactos ($89.74 Ecuador / $112.33 Bosch) y escaneo de alternador gratis (JAMÁS ofrezcas aceite ni digas 'lo confirmo en el catálogo').\n" +
+  "   • CANDADO PEDERNALES EXPRESS Y GRUPO 24: En Pedernales la instalación de batería en local es de 10 a 15 minutos express (JAMÁS digas 30-45 min ni ofrezcas envío nacional <48h a alguien que ya está en Pedernales). En camionetas (BT-50, D-Max, Hilux, Frontier, L200) o consultas de 64Ah/65Ah mantén SIEMPRE Grupo 24 ($106.89 Ecuador 65Ah / $136.02 Bosch 64Ah), JAMÁS bajes a 55Ah ($112.33).\n" +
+  "   • CANDADO CONTINUIDAD Y CERO PARÉNTESIS INTERNOS: En turnos de confirmación/transferencia de flota mantén la memoria del total y pide RUC/comprobante (JAMÁS reinicies saludando 'Hola! Qué gusto saludarte'). JAMÁS imprimas notas internas entre paréntesis como '(Sólo esa duda...)'.\n" +
   "3) VERIFICACIÓN EXACTA DE LITRAJE (> 4.0L Y > 7.0L): Si `buscar_en_catalogo` devuelve `alertaLitraje`, suma el número exacto de litros adicionales de 1L (ej. 9L = combo 7L + 2x 1L = $121.50; jamás 7L + 1L para 9L) y usa `gestionar_carrito` para devolver el total exacto.\n" +
   "4) UN GANADOR CLARO: Si preguntan cuál conviene más, recomienda 1 ganador claro y explica en 1 frase por qué protege mejor su motor.\n" +
   "5) MULTI-CONSULTA EN 1 TURNO: Llama a `buscar_en_catalogo` con todas las consultas en `consultas` y usa `gestionar_carrito` cuando pidan kit completo o total consolidado.\n" +
@@ -1309,18 +1311,44 @@ export async function generateHermesReply(
     toolCtx.city = humanizerTurn.state.ciudad_entrega;
   }
 
-  // Si la respuesta LLM falla, excede límite o tiene tono robótico/fuga, usamos humanizerTurn
-  // SOLO si humanizerTurn tiene una respuesta comercial específica (JAMÁS reiniciar con saludo genérico en medio de un chat).
+  // Si la respuesta LLM falla, excede límite, reinicia sesión, confunde amperaje/Pedernales o tiene tono robótico/fuga,
+  // aplicamos la respuesta determinista verificada de humanizerTurn.
   const humanizerIsGeneric =
     humanizerTurn.intentTag === "saludo_organico" || humanizerTurn.intentTag === "continuacion_contextual";
+  const llmBareGreetingReset =
+    effectiveHistory.length > 0 &&
+    finalReply.length < 70 &&
+    /^[¡!]?\s*hola\b/i.test(finalReply) &&
+    !/\$|\bruc\b|comprobante|pedido|retir|bater|aceite/i.test(finalReply);
+  const llmPedernalesNationalBug =
+    Boolean(humanizerTurn.state.ciudad_entrega && humanizerTurn.state.ciudad_entrega.toLowerCase() === "pedernales") &&
+    (/\b48\s*h/i.test(finalReply) || /30\s+a\s+45\s+min/i.test(finalReply));
+  const llmGroup24DowngradeBug =
+    Boolean(
+      humanizerTurn.state.wants_battery &&
+      ((humanizerTurn.state.battery_amp_requested ?? 0) >= 64 ||
+        /\b(bt[-\s]?50|d[-\s]?max|dimax|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
+    ) && /\b55\s*ah\b|\$112\.33|\$89\.74/i.test(finalReply);
   const llmViolatesHumanizer =
     (!humanizerIsGeneric && Boolean(options.isImageAttachment)) ||
     !finalReply ||
+    llmBareGreetingReset ||
+    llmPedernalesNationalBug ||
+    llmGroup24DowngradeBug ||
     (!humanizerIsGeneric && (finalReply.length > 360 || hasRoboticOrLeakedTone(finalReply))) ||
     (humanizerTurn.intentTag.startsWith("ad_hook_") && !finalReply.includes("$")) ||
-    ["sin_stock_viscosidad", "cotizacion_mixed_order", "cotizacion_atf_cvt", "cotizacion_moto_4t"].includes(
-      humanizerTurn.intentTag
-    ) ||
+    [
+      "sin_stock_viscosidad",
+      "cotizacion_mixed_order",
+      "cotizacion_atf_cvt",
+      "cotizacion_moto_4t",
+      "cotizacion_bateria_emergencia",
+      "cotizacion_dual_aceite_bateria",
+      "cierre_confirmacion_pago_ruc",
+      "instalacion_express_pedernales",
+    ].includes(humanizerTurn.intentTag) ||
+    (humanizerTurn.intentTag === "cotizacion_bateria" &&
+      ((humanizerTurn.state.battery_qty ?? 1) >= 2 || /lo\s+confirmo\s+en\s+el\s+cat[aá]logo|aceite|mannol/i.test(finalReply))) ||
     ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||
       humanizerTurn.state.tipo_motor_combustible === "hibrido" ||
       humanizerTurn.state.tipo_motor_combustible === "moto_4t") &&

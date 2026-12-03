@@ -171,6 +171,42 @@ export const AD_CONTEXT_MAP: AdContextSpec[] = [
     hintForMilo:
       "El cliente viene del anuncio nacional de MANNOL Diesel Turbo 5W-40 (COMBO-MANNOL-2B: $97.50 c/IVA con ENVÍO GRATIS incluido a todo el Ecuador <48h; $92.50 c/IVA en bodega Pedernales). Promueve filtro + Cockpit Care con esponja de REGALO + ENVÍO GRATIS; pide vehículo y ciudad.",
   },
+  {
+    adTag: "AD-V13-BAT",
+    adIds: ["V13_IMG_AD_01", "V13_VID_AD_01"],
+    productLabel: "Rescate Baterías Domicilio $0 Pedernales (Ecuador $89.74 / Bosch S4 $112.33)",
+    primarySku: "03042-FE",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "Anuncio local Pedernales Baterías Domicilio $0 GRATIS + escaneo alternador gratis: Ecuador 55Ah $89.74 (-35% con usada) / Bosch S4 55Ah $112.33 (-25% con usada) c/IVA. Instalación express 10-15 min en local o domicilio gratis Pedernales.",
+  },
+  {
+    adTag: "AD-V13-4X4",
+    adIds: ["V13_IMG_AD_02"],
+    productLabel: "Camionetas 4x4 D-Max / Hilux / BT-50 Grupo 24 (65Ah $106.89 / 64Ah $136.02)",
+    primarySku: "03024-FE",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "Anuncio local 4x4 Grupo 24 Pedernales: SIEMPRE cotizar Grupo 24 (Ecuador 65Ah $106.89 con usada / Bosch S4 64Ah $136.02 con usada), JAMÁS bajar a 55Ah.",
+  },
+  {
+    adTag: "AD-V13-5W30",
+    adIds: ["V13_IMG_AD_03", "V13_VID_AD_02"],
+    productLabel: "Combo Alemán MANNOL 5W-30 + Filtro Advance + Regalo = $46.50 c/IVA",
+    primarySku: "COMBO-MANNOL-1B",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "Anuncio local Combo Alemán MANNOL 5W-30 (5L) + Filtro Advance + Cockpit Care de regalo = $46.50 c/IVA en Pedernales (retiro express Vía al Carmen o domicilio gratis Pedernales).",
+  },
+  {
+    adTag: "AD-V13-7L",
+    adIds: ["V13_IMG_AD_04"],
+    productLabel: "Kit Exacto 7 Litros Turbo Diésel + Filtro + Regalo ($69.50 / $92.50)",
+    primarySku: "COMBO-MANNOL-2A",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "Anuncio local Kit Exacto 7L Turbo Diésel Pedernales: 15W-40 $69.50 c/IVA y 5W-40 sintético $92.50 c/IVA con Filtro Advance + Cockpit Care de regalo.",
+  },
 ];
 
 export function resolveAdContext(
@@ -181,7 +217,7 @@ export function resolveAdContext(
   referralBody?: string | null
 ): AdContextSpec | null {
   for (const candidate of [text || "", referralBody || "", referralHeadline || ""]) {
-    const tagMatch = candidate.match(/\[(AD-[AB]\d{2})\]/i);
+    const tagMatch = candidate.match(/\[(AD-[A-Z0-9-]+)\]/i);
     if (tagMatch) {
       const tag = tagMatch[1].toUpperCase();
       const byTag = AD_CONTEXT_MAP.find((a) => a.adTag === tag);

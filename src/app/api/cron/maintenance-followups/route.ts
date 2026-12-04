@@ -19,22 +19,29 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-function computeExpectedCronHmac(): string | null {
-  const dbUrl = (process.env.DATABASE_URL || "").trim();
-  if (!dbUrl) return null;
-  return crypto.createHmac("sha256", dbUrl).update("nexus-liderpro-cron-v1").digest("hex");
+function computeHmacForSecret(secret: string): string {
+  return crypto.createHmac("sha256", secret).update("nexus-liderpro-cron-v1").digest("hex");
 }
 
 function isAuthorizedCron(req: NextRequest): boolean {
-  const expected = computeExpectedCronHmac();
-  if (!expected) return false;
+  const candidates = [
+    (process.env.DATABASE_URL || "").trim(),
+    (process.env.CRON_SECRET || "").trim(),
+    (process.env.HERMES_ADMIN_KEY || "").trim(),
+  ]
+    .filter(Boolean)
+    .map(computeHmacForSecret);
+  if (candidates.length === 0) return false;
   const provided = (req.headers.get("x-nexus-cron-key") || "").trim().toLowerCase();
-  if (!provided || provided.length !== expected.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
-  } catch {
-    return false;
-  }
+  if (!provided) return false;
+  return candidates.some((expected) => {
+    if (provided.length !== expected.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function sendMetaWhatsAppFreeform(to: string, bodyText: string): Promise<boolean> {

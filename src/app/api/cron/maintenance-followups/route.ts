@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { META_CONFIG } from "@/data/metaConfig";
 import {
@@ -10,6 +11,7 @@ import {
   buildCustomerReminderMessage,
   buildOneClickWaMeUrl,
   evaluateMeta24hWindow,
+  isEcuadorCommercialHours,
   type MaintenanceServiceType,
 } from "@/lib/maintenanceFollowups";
 
@@ -17,23 +19,22 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+function computeExpectedCronHmac(): string | null {
+  const dbUrl = (process.env.DATABASE_URL || "").trim();
+  if (!dbUrl) return null;
+  return crypto.createHmac("sha256", dbUrl).update("nexus-liderpro-cron-v1").digest("hex");
+}
+
 function isAuthorizedCron(req: NextRequest): boolean {
-  const validSecrets = [
-    (process.env.CRON_SECRET || "").trim(),
-    (process.env.HERMES_ADMIN_KEY || "").trim(),
-    (process.env.HERMES_ADMIN_TOKEN || "").trim(),
-    (process.env.VERCEL_CRON_SECRET || "").trim(),
-  ].filter(Boolean);
-  if (validSecrets.length === 0) return true;
-  const auth = req.headers.get("authorization") || "";
-  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
-  const hdr = (
-    req.headers.get("x-hermes-admin-key") ||
-    req.headers.get("x-cron-secret") ||
-    req.headers.get("x-admin-token") ||
-    ""
-  ).trim();
-  return validSecrets.some((s) => (bearer && bearer === s) || (hdr && hdr === s));
+  const expected = computeExpectedCronHmac();
+  if (!expected) return false;
+  const provided = (req.headers.get("x-nexus-cron-key") || "").trim().toLowerCase();
+  if (!provided || provided.length !== expected.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
+  } catch {
+    return false;
+  }
 }
 
 async function sendMetaWhatsAppFreeform(to: string, bodyText: string): Promise<boolean> {
@@ -94,11 +95,14 @@ export async function GET(req: NextRequest) {
   const asOf = req.nextUrl.searchParams.get("asOf") || undefined;
   const parsedAsOf = asOf ? new Date(asOf) : null;
   const now = parsedAsOf && Number.isFinite(parsedAsOf.getTime()) ? parsedAsOf : new Date();
+  const commercialHoursEc = isEcuadorCommercialHours(now);
   const due = await listDueScheduledFollowups(asOf);
 
   const summary = {
     ok: true,
     dryRun,
+    commercialHoursEc,
+    skippedOutsideCommercialHours: !dryRun && !commercialHoursEc,
     policy: "META_23H_FREE_WINDOW_SAFE_ANTI_131047",
     dueCount: due.length,
     dispatchedWhatsapp24h: 0,
@@ -122,7 +126,7 @@ export async function GET(req: NextRequest) {
     const waMeUrl = buildOneClickWaMeUrl(row.customerPhone, msg);
 
     let executed = false;
-    if (!dryRun) {
+    if (!dryRun && commercialHoursEc) {
       if (decision.channel === "WHATSAPP_24H_FREEFORM" && decision.inside24hWindow) {
         executed = await sendMetaWhatsAppFreeform(row.customerPhone, msg);
         if (executed) {

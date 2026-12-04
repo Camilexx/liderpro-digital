@@ -10,6 +10,71 @@
 
 export const QUOTE_FOLLOWUP_DELAY_HOURS = 18;
 export const MAX_META_FREE_WINDOW_HOURS = 23.0;
+export const EC_COMMERCIAL_START_MINUTES = 8 * 60; // 08:00 EC
+export const EC_COMMERCIAL_END_MINUTES = 20 * 60 + 30; // 20:30 EC
+
+function getEcuadorTimeParts(date: Date): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  minutesOfDay: number;
+} {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Guayaquil",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(date);
+  const get = (type: string) => Number.parseInt(parts.find((p) => p.type === type)?.value || "0", 10);
+  const year = get("year");
+  const month = get("month");
+  const day = get("day");
+  const rawHour = get("hour");
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = get("minute");
+  return { year, month, day, hour, minute, minutesOfDay: hour * 60 + minute };
+}
+
+export function isEcuadorCommercialHours(now: Date = new Date()): boolean {
+  const { minutesOfDay } = getEcuadorTimeParts(now);
+  return minutesOfDay >= EC_COMMERCIAL_START_MINUTES && minutesOfDay <= EC_COMMERCIAL_END_MINUTES;
+}
+
+export function computeCommercialQuoteFollowupDueAt(lastInboundAt: Date): Date {
+  const ec = getEcuadorTimeParts(lastInboundAt);
+  const m = ec.minutesOfDay;
+  // America/Guayaquil es UTC-5 todo el año
+  const makeEcDate = (dayOffset: number, hour: number, minute: number) =>
+    new Date(Date.UTC(ec.year, ec.month - 1, ec.day + dayOffset, hour + 5, minute, 0, 0));
+
+  // 08:00..10:30 EC -> 19:45 EC del mismo día
+  if (m >= 8 * 60 && m <= 10 * 60 + 30) {
+    return makeEcDate(0, 19, 45);
+  }
+  // 10:31..14:00 EC -> 08:15 EC del día siguiente
+  if (m >= 10 * 60 + 31 && m <= 14 * 60) {
+    return makeEcDate(1, 8, 15);
+  }
+  // 14:01..23:59 EC -> exactamente +18.0h (08:01..17:59 EC del día siguiente)
+  if (m >= 14 * 60 + 1) {
+    return new Date(lastInboundAt.getTime() + QUOTE_FOLLOWUP_DELAY_HOURS * 3600000);
+  }
+  // 00:00..07:59 EC -> si +18h <= 20:15 EC del mismo día usa +18h; si pasa de 20:15 EC agenda 19:45 EC del mismo día
+  const plus18 = new Date(lastInboundAt.getTime() + QUOTE_FOLLOWUP_DELAY_HOURS * 3600000);
+  const plus18Ec = getEcuadorTimeParts(plus18);
+  const sameEcDay =
+    plus18Ec.year === ec.year && plus18Ec.month === ec.month && plus18Ec.day === ec.day;
+  if (sameEcDay && plus18Ec.minutesOfDay <= 20 * 60 + 15) {
+    return plus18;
+  }
+  return makeEcDate(0, 19, 45);
+}
 
 export type MaintenanceServiceType =
   | "cambio_aceite"
@@ -349,7 +414,7 @@ export function buildQuote18hFollowupPlan(params: {
   if (!isQuotedLead) return null;
 
   const baseNow = params.lastInboundAt ?? new Date();
-  const dueAt = new Date(baseNow.getTime() + QUOTE_FOLLOWUP_DELAY_HOURS * 3600000);
+  const dueAt = computeCommercialQuoteFollowupDueAt(baseNow);
   const { defaultValueUsd } = inferMaintenanceServiceType(params.sourceMessage || "");
   const estVal =
     typeof params.quotedTotalUsd === "number" && Number.isFinite(params.quotedTotalUsd) && params.quotedTotalUsd > 0

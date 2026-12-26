@@ -34,9 +34,13 @@ export interface RawPricingEntry {
   retail_hidden?: boolean;
 }
 
+export const LIDERPRO_SITE_ORIGIN = "https://www.liderpropedernales.com";
+
 export interface IndexedCatalogEntry {
   sku: string;
   parentSku?: string;
+  slug: string | null;
+  webUrl: string;
   excelCode?: string;
   brand: string;
   rawCategory: string;
@@ -182,7 +186,7 @@ const SPECIFIC_SYNONYMS_AND_FUNCTIONS: Array<{
     synonyms: ["tablero", "no deje grasoso", "sin grasa", "protector tablero", "plastico interior", "uv3"],
   },
   {
-    regex: /limpiador de tapiceria|limpiador de cuero|cera|shampoo cera|limpia parabrisas|limpia vidrios|neumaticos en espuma|areon/i,
+    regex: /limpiador de tapiceria|limpiador de cuero|\bcera(s)?\b|shampoo cera|limpia parabrisas|limpia vidrios|neumaticos en espuma|areon/i,
     subCategory: "estetica_limpieza",
     functionSummary: "Cuidado estético automotriz: limpieza profunda de tapicería, cuero, vidrios, carrocería y fragancia",
     synonyms: ["asientos", "tapiceria", "cuero", "vidrios", "llantas brillo", "perfume", "cera", "shampoo"],
@@ -286,7 +290,7 @@ function classifySubCategory(raw: RawPricingEntry): MiloSubCategory {
   if (/flush|leak stop|ceramo|ester|motor life|motor dr|molibdeno|ether|anticor/.test(name)) return "aditivos_motor";
   if (/inyector|injector|octane|cetane|dpf|catalizador|burning booster/.test(name)) return "aditivos_combustible";
   if (/radiador|blocks/.test(name)) return "aditivos_radiador";
-  if (/cockpit|uv3|tapiceria|cuero|cera|shampoo|vidrio|espuma|areon|perfume/.test(name)) return "estetica_limpieza";
+  if (/cockpit|uv3|tapiceria|cuero|\bcera(s)?\b|shampoo|vidrio|espuma|areon|perfume/.test(name)) return "estetica_limpieza";
   return "sprays_taller";
 }
 
@@ -316,18 +320,51 @@ function buildEntryDetails(raw: RawPricingEntry, subCategory: MiloSubCategory): 
   return defaults[subCategory];
 }
 
+export function toAsciiWebSlug(rawSlug: string): string {
+  return String(rawSlug || "")
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9/_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+export function resolveVerifiedWebUrl(raw: RawPricingEntry, subCategory: MiloSubCategory): string {
+  const cleanSlug = toAsciiWebSlug(raw.slug || "");
+  if (cleanSlug) {
+    return `${LIDERPRO_SITE_ORIGIN}/productos/${cleanSlug}`;
+  }
+  if (subCategory === "baterias") return `${LIDERPRO_SITE_ORIGIN}/baterias`;
+  if (subCategory === "filtros") return `${LIDERPRO_SITE_ORIGIN}/filtros`;
+  if (
+    subCategory === "lubricantes_motor" ||
+    subCategory === "transmision_caja" ||
+    subCategory === "hidraulicos_industrial" ||
+    subCategory === "combos_mannol"
+  ) {
+    return `${LIDERPRO_SITE_ORIGIN}/lubricantes`;
+  }
+  return `${LIDERPRO_SITE_ORIGIN}/productos`;
+}
+
 export const MILO_FULL_CATALOG_INDEX: IndexedCatalogEntry[] = (privatePricing as RawPricingEntry[]).map((raw) => {
   const subCategory = classifySubCategory(raw);
   const details = buildEntryDetails(raw, subCategory);
   const brand = raw.brand || "LíderPro";
   const presentation = raw.presentation || "Unidad";
   const priceIva = resolvePrice(raw);
+  const slug = (raw.slug || "").trim() || null;
+  const webUrl = resolveVerifiedWebUrl(raw, subCategory);
   const searchNorm = normalizeStr(
     `${raw.sku} ${raw.parent_sku || ""} ${brand} ${raw.category || ""} ${subCategory} ${raw.name} ${presentation} ${details.functionSummary} ${details.synonyms.join(" ")}`
   );
   return {
     sku: raw.sku,
     parentSku: raw.parent_sku,
+    slug,
+    webUrl,
     excelCode: raw.excel_code,
     brand,
     rawCategory: raw.category || "",
@@ -360,6 +397,23 @@ export function getCatalogSubcategoryCounts(): Record<MiloSubCategory, number> {
     counts[e.subCategory] = (counts[e.subCategory] || 0) + 1;
   }
   return counts;
+}
+
+export function getCatalogInventoryStats(): {
+  totalSkus: number;
+  retailActiveSkus: number;
+  directSlugUrls: number;
+  nonBatterySkus: number;
+  bySubCategory: Record<MiloSubCategory, number>;
+} {
+  const bySubCategory = getCatalogSubcategoryCounts();
+  return {
+    totalSkus: MILO_FULL_CATALOG_INDEX.length,
+    retailActiveSkus: MILO_FULL_CATALOG_INDEX.filter((e) => e.isRetail).length,
+    directSlugUrls: MILO_FULL_CATALOG_INDEX.filter((e) => Boolean(e.slug)).length,
+    nonBatterySkus: MILO_FULL_CATALOG_INDEX.filter((e) => e.isRetail && e.subCategory !== "baterias").length,
+    bySubCategory,
+  };
 }
 
 /**

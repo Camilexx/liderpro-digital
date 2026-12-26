@@ -6,6 +6,10 @@
     {
       "path": "/api/admin/hermes-audit?cron=1",
       "schedule": "0 1 * * 1"
+    },
+    {
+      "path": "/api/cron/milo-reactivation",
+      "schedule": "*/15 * * * *"
     }
   ],
   "redirects": [

@@ -78,7 +78,7 @@ interface QuickCityOption {
 }
 
 const POPULAR_CITIES: QuickCityOption[] = [
-  { id: "guayaquil", name: "Guayaquil", province: "Guayas", transitTime: "24h", transitLabel: "24 Horas (Entrega al día siguiente)", transportType: "Encomienda Interprovincial Directa o Courier", cutoff: "Corte diario: 14:00 y 18:00" },
+  { id: "guayaquil", name: "Guayaquil", province: "Guayas", transitTime: "24h", transitLabel: "24 Horas (Entrega al día siguiente)", transportType: "Despacho Nacional Coordinado o Courier", cutoff: "Corte diario: 14:00 y 18:00" },
   { id: "santo-domingo", name: "Santo Domingo", province: "Sto. Domingo", transitTime: "24h", transitLabel: "24 Horas (Conexión Directa)", transportType: "Transporte Interprovincial Directo", cutoff: "Múltiples salidas diarias continuas" },
   { id: "manta", name: "Manta / Portoviejo", province: "Manabí", transitTime: "24h", transitLabel: "24 Horas (Ruta Costera Directa)", transportType: "Transporte Intercantonal Inmediato", cutoff: "Salidas directas por E382" },
   { id: "cuenca", name: "Cuenca", province: "Azuay", transitTime: "24-48h", transitLabel: "24 a 48 Horas", transportType: "Courier Express o Transporte de Carga", cutoff: "Corte diario: 14:00" },

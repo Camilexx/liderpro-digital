@@ -160,7 +160,7 @@ export const BUSINESS_CONFIG: BusinessConfig = {
       province: "24 Provincias",
       region: "Despacho Nacional desde Pedernales",
       role: "Envíos diarios a todo el Ecuador en menos de 48h desde nuestra sede única en Pedernales para clientes particulares, talleres y flotas.",
-      address: "Despacho directo desde Pedernales por Cooperativa Interprovincial y Courier Autorizado",
+      address: "Despacho nacional coordinado desde Sucursal Pedernales (Vía al Carmen) a las 24 provincias",
       phone: "+593 96 748 9002",
       whatsapp: "593967489002",
       hours: "Lunes a Sábado: 08:00 – 18:00",
@@ -175,7 +175,7 @@ export const BUSINESS_CONFIG: BusinessConfig = {
   },
   shipping: {
     primaryMessage: "Hub Logístico Pedernales: Envíos a Todo el Ecuador (<48h)",
-    subMessage: "Transporte Interprovincial y Encomiendas a Nivel Nacional desde Pedernales",
+    subMessage: "Despacho nacional coordinado a las 24 provincias desde Sucursal Pedernales",
     disclaimer:
       "Todos los despachos salen verificados desde nuestra sede única en Pedernales (Manabí) con foto de guía y protocolo de seguridad: embalaje reforzado antiderrame para lubricantes/refrigerantes y anclaje técnico para baterías selladas.",
     zones: [

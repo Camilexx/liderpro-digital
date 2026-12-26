@@ -1,5 +1,6 @@
 import { OFFICIAL_BANK_ACCOUNT } from "@/data/businessConfig";
 import {
+  cancelPendingReactivationTouches,
   getCustomer,
   getDbStorageMode,
   getLatestOrderNeedingReceipt,
@@ -43,6 +44,7 @@ export async function handleIncomingPaymentReceipt(
 ): Promise<IncomingReceiptResult> {
   const startedAt = Date.now();
   const storageMode = getDbStorageMode();
+  await cancelPendingReactivationTouches(params.sessionId, "PAYMENT_RECEIPT_UNDER_REVIEW");
   const pendingOrder = await getLatestOrderNeedingReceipt(params.sessionId);
 
   const userLogText =

@@ -64,7 +64,7 @@ export const DESTINATION_NODES: MapCityNode[] = [
     labelDy: -6,
     labelAnchor: "end",
     transitTime: "24h",
-    transportType: "Encomienda Interprovincial Directa",
+    transportType: "Despacho Nacional Coordinado",
     popularProducts: "Aceites diésel 15W40, baterías pesadas, filtros",
     isHub: false
   },

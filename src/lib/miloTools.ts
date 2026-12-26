@@ -257,6 +257,7 @@ interface CatalogCandidatePayload {
   presentation: string;
   subCategory: string;
   priceIva: number;
+  webUrl: string;
   functionSummary: string;
   isBattery?: boolean;
   batteryBrand?: "ecuador" | "bosch";
@@ -294,6 +295,7 @@ function toCandidatePayload(
     presentation: entry.presentation,
     subCategory: entry.subCategory,
     priceIva: pricing.clientQuotedTotalUsd,
+    webUrl: entry.webUrl,
     functionSummary: entry.functionSummary,
     ...(bat && batWithPricing && batWithoutPricing
       ? {
@@ -594,10 +596,13 @@ function searchSingleQuery(
   const expanded = expandEcuadorianColloquialisms(rawQuery);
   const oos = detectOutOfStockForSingleQuery(expanded);
   if (oos) {
+    const isBrakeOrTire = /pastillas|llantas/i.test(oos);
     return {
       consulta: rawQuery,
       enStock: false,
-      nota: `Actualmente NO manejamos ${oos} en bodega. Dilo con honestidad sin inventar productos.`,
+      nota: isBrakeOrTire
+        ? `Actualmente NO manejamos ${oos} en bodega. Acláralo con honestidad sin inventar productos, y haz pivote comercial inmediato ofreciendo el kit exacto de aceite MANNOL + filtro Advance o la batería Bosch S4 / Ecuador HP para su vehículo.`
+        : `Actualmente NO manejamos ${oos} en bodega. Dilo con honestidad sin inventar productos.`,
       candidatos: [],
     };
   }

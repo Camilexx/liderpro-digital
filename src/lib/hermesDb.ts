@@ -14,6 +14,7 @@ import {
 import {
   buildEscalationInlineKeyboard,
   buildWarmEcuadorianGreeting,
+  escapeTelegramHtml,
   formatVerifiedEscalationAlert,
   formatVerifiedEscalationAlertHtml,
   resolveEscalationPaymentBadge,
@@ -25,6 +26,34 @@ import {
 
 export { buildEscalationInlineKeyboard };
 import type { MiloHumanizerState, SalesCloseStatus } from "@/lib/miloHumanizerV2";
+import type { PersistedMediaAnalysis } from "@/lib/miloVisionEngine";
+import { evaluateWarmQuoteAlertEligibility } from "@/lib/escalationGuard";
+import {
+  buildApprovedTemplatePayload,
+  buildProgressiveReactivationPlan,
+  buildTouch2InteractivePayload,
+  classifyConversationForReactivation,
+  compareReactivationRowsForClaim,
+  computeShadowToPendingPromotion,
+  computeTouch2ScheduleUtc,
+  DEFAULT_MAX_PAID_TEMPLATES_PER_DAY,
+  EC_DAYTIME_END_MINUTES,
+  evaluateTouch2MinGapFromTouch1,
+  getGuayaquilTimeParts,
+  isGuayaquilQuietHours,
+  makeGuayaquilDateUtc,
+  MIN_TOUCH3_TO_TOUCH4_GAP_MS,
+  redactCustomerNameInPreview,
+  verifyTouchImmediatelyBeforeSend,
+  type ActiveReactivationStage,
+  type ConversationClassificationInput,
+  type ConversationClassificationResult,
+  type ReactivationDispatchMode,
+  type ReactivationIntentStage,
+  type ReactivationPayloadType,
+  type ReactivationQueueStatus,
+  type ReactivationTouchStep,
+} from "@/lib/miloReactivationEngine";
 
 export type { SalesCloseStatus };
 
@@ -82,6 +111,17 @@ export interface CommercialState {
   lastRecommendedSkus?: string[];
   escalationContext?: EscalationContextSnapshot | null;
   humanizerState?: MiloHumanizerState | null;
+  lastMediaAnalysis?: PersistedMediaAnalysis | null;
+  unmappedDiagnosticAttempts?: number;
+  preOrderType?: "PRESENCIAL_RESERVATION" | "NATIONAL_DISPATCH_READY" | null;
+  reactivationState?: {
+    optedOutAt?: string | null;
+    optedOutPhrase?: string | null;
+    cooldownUntil?: string | null;
+    lastStage?: ReactivationIntentStage;
+    lastScore?: number;
+    lastEvaluatedAt?: string;
+  } | null;
   updatedAt?: string;
 }
 
@@ -372,6 +412,7 @@ interface FallbackStoreData {
     createdAt: string;
   }>;
   scheduledFollowups?: ScheduledFollowupRow[];
+  reactivationQueue?: MiloReactivationQueueRow[];
 }
 
 interface HermesDbGlobals {
@@ -422,6 +463,7 @@ function loadFallbackStore(): FallbackStoreData {
         orders: Array.isArray(parsed.orders) ? parsed.orders.slice(-500) : [],
         weeklyAudits: Array.isArray(parsed.weeklyAudits) ? parsed.weeklyAudits.slice(-50) : [],
         scheduledFollowups: Array.isArray(parsed.scheduledFollowups) ? parsed.scheduledFollowups.slice(-500) : [],
+        reactivationQueue: Array.isArray(parsed.reactivationQueue) ? parsed.reactivationQueue.slice(-1000) : [],
       };
       return g.__hermesFallbackStore;
     }
@@ -635,6 +677,53 @@ async function getPool(): Promise<Pool | null> {
         ALTER TABLE scheduled_followups ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ;
         CREATE INDEX IF NOT EXISTS idx_scheduled_followups_due_at
           ON scheduled_followups (status, due_at);
+
+        CREATE TABLE IF NOT EXISTS milo_reactivation_queue (
+          id BIGSERIAL PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          customer_phone TEXT NOT NULL,
+          customer_name TEXT,
+          touch_step SMALLINT NOT NULL CHECK (touch_step BETWEEN 1 AND 4),
+          intent_stage TEXT NOT NULL,
+          intent_score SMALLINT NOT NULL DEFAULT 0 CHECK (intent_score BETWEEN 0 AND 100),
+          status TEXT NOT NULL DEFAULT 'SHADOW_PREVIEW',
+          dispatch_mode TEXT NOT NULL DEFAULT 'SHADOW_PREVIEW',
+          payload_type TEXT NOT NULL CHECK (payload_type IN ('interactive', 'template')),
+          template_name TEXT,
+          preview_body TEXT NOT NULL,
+          wa_payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          context_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          last_inbound_at_utc TIMESTAMPTZ NOT NULL,
+          scheduled_for_utc TIMESTAMPTZ NOT NULL,
+          window_deadline_utc TIMESTAMPTZ NOT NULL,
+          cooldown_until_utc TIMESTAMPTZ,
+          claimed_at_utc TIMESTAMPTZ,
+          dispatched_at_utc TIMESTAMPTZ,
+          cancelled_at_utc TIMESTAMPTZ,
+          cancel_reason TEXT,
+          last_error TEXT,
+          wa_http_status INTEGER,
+          created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_milo_reactivation_conv_touch UNIQUE (conversation_id, touch_step)
+        );
+        CREATE INDEX IF NOT EXISTS idx_milo_reactivation_status_sched
+          ON milo_reactivation_queue (status, scheduled_for_utc ASC);
+        CREATE INDEX IF NOT EXISTS idx_milo_reactivation_conv_status
+          ON milo_reactivation_queue (conversation_id, status);
+        CREATE INDEX IF NOT EXISTS idx_milo_reactivation_paid_tpl_daily
+          ON milo_reactivation_queue (dispatched_at_utc DESC)
+          WHERE payload_type = 'template' AND status = 'DISPATCHED';
+        CREATE INDEX IF NOT EXISTS idx_milo_reactivation_cooldown
+          ON milo_reactivation_queue (conversation_id, cooldown_until_utc DESC)
+          WHERE cooldown_until_utc IS NOT NULL;
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexus_readonly') THEN
+            EXECUTE 'GRANT SELECT ON TABLE milo_reactivation_queue TO nexus_readonly';
+          END IF;
+        END
+        $$;
       `);
     })().catch((err) => {
       g.__hermesSchemaPromise = null;
@@ -784,10 +873,21 @@ export interface TelegramAlertOptions {
   replyMarkup?: Record<string, unknown>;
 }
 
-export async function sendTelegramAlert(text: string, opts?: TelegramAlertOptions): Promise<boolean> {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || "").trim();
-  if (!token || !chatId || !text.trim()) return false;
+export interface TelegramAlertDetailedResult {
+  ok: boolean;
+  httpStatus: number;
+  error?: string | null;
+}
+
+export async function sendTelegramAlertDetailed(
+  text: string,
+  opts?: TelegramAlertOptions
+): Promise<TelegramAlertDetailedResult> {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || process.env.JARVIS_TELEGRAM_BOT_TOKEN || "").trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113").trim();
+  if (!token || !chatId || !text.trim()) {
+    return { ok: false, httpStatus: 0, error: "missing_telegram_credentials" };
+  }
 
   try {
     const payload: Record<string, unknown> = {
@@ -803,12 +903,17 @@ export async function sendTelegramAlert(text: string, opts?: TelegramAlertOption
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(4500),
     });
-    return resp.ok;
-  } catch {
-    return false;
+    return { ok: resp.ok, httpStatus: resp.status, error: resp.ok ? null : `http_${resp.status}` };
+  } catch (err) {
+    return { ok: false, httpStatus: 0, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export async function sendTelegramAlert(text: string, opts?: TelegramAlertOptions): Promise<boolean> {
+  const res = await sendTelegramAlertDetailed(text, opts);
+  return res.ok;
 }
 
 export async function sendTelegramMediaAlert(params: {
@@ -1216,6 +1321,10 @@ export async function insertOrder(input: InsertOrderInput): Promise<{ order: Ord
     `💵 *Total c/IVA:* *$${savedOrder.totalUsd.toFixed(2)}*`;
 
   const telegramSent = await sendTelegramAlert(alertText);
+  await cancelPendingReactivationTouches(
+    savedOrder.sessionId,
+    savedOrder.receiptMediaId ? "PAYMENT_RECEIPT_UNDER_REVIEW" : "ORDER_COMPLETED"
+  );
   return { order: savedOrder, telegramSent };
 }
 
@@ -1329,7 +1438,12 @@ export async function markOrderReceiptPendingVerification(params: {
          RETURNING ${ORDER_SELECT_COLS}`,
         [params.orderId, cleanMedia, cleanRef]
       );
-      return rows.length > 0 ? mapPgOrderRow(rows[0]) : null;
+      if (rows.length > 0) {
+        const mapped = mapPgOrderRow(rows[0]);
+        await cancelPendingReactivationTouches(mapped.sessionId, "PAYMENT_RECEIPT_UNDER_REVIEW");
+        return mapped;
+      }
+      return null;
     }
   } catch (err) {
     console.warn("[HermesDB] markOrderReceiptPendingVerification fallback:", err instanceof Error ? err.message : String(err));
@@ -1343,6 +1457,7 @@ export async function markOrderReceiptPendingVerification(params: {
   found.receiptReference = cleanRef;
   found.receiptReceivedAt = new Date().toISOString();
   persistFallbackStore(store);
+  await cancelPendingReactivationTouches(found.sessionId, "PAYMENT_RECEIPT_UNDER_REVIEW");
   return found;
 }
 
@@ -1433,6 +1548,181 @@ export async function updateOrderStatus(
   found.status = status;
   persistFallbackStore(store);
   return { ok: true, order: found };
+}
+
+export type StaffRecipientRole = "GN" | "Mostrador" | "Personal";
+
+export interface StaffEscalationRecipient {
+  role: StaffRecipientRole;
+  phone: string;
+}
+
+export interface StaffDeliveryAttempt {
+  role: StaffRecipientRole;
+  phoneMasked: string;
+  ok: boolean;
+  httpStatus: number;
+  mode: "text" | "template_fallback_131047" | "skipped_unconfigured" | "failed";
+  metaErrorCode: number | null;
+  elapsedMs: number;
+}
+
+export interface EscalationDeliveryAudit {
+  elapsedMs: number;
+  recipients: StaffDeliveryAttempt[];
+  telegram: TelegramAlertDetailedResult;
+}
+
+function maskStaffPhone(digits: string): string {
+  if (digits.length <= 4) return "****";
+  return `${digits.slice(0, 3)}***${digits.slice(-4)}`;
+}
+
+/** Resuelve los 3 destinatarios operativos de escalamiento en paralelo (GN, Mostrador y Personal del Director). */
+export function resolveEscalationStaffRecipients(): StaffEscalationRecipient[] {
+  const rawList: Array<{ role: StaffRecipientRole; phone: string }> = [
+    {
+      role: "GN",
+      phone: (process.env.LIDERPRO_GENE_WHATSAPP || process.env.GENE_NOTIFY_PHONE || "").replace(/[^\d]/g, ""),
+    },
+    {
+      role: "Mostrador",
+      phone: (process.env.LIDERPRO_MOSTRADOR_WHATSAPP || process.env.COUNTER_NOTIFY_PHONE || "").replace(/[^\d]/g, ""),
+    },
+    {
+      role: "Personal",
+      phone: (process.env.DIRECTOR_NOTIFY_PHONE || process.env.ADMIN_NOTIFY_PHONE || "").replace(/[^\d]/g, ""),
+    },
+  ];
+  return rawList;
+}
+
+/**
+ * Envía alerta WhatsApp a un número interno con timeout rápido (<1.6s) y blindaje anti-error 131047:
+ * si Meta Cloud API rechaza texto libre por ventana de 24h cerrada (error 131047/131026/470),
+ * cae automáticamente a plantilla aprobada y registra el HTTP status real.
+ */
+export async function sendWhatsAppStaffNotificationWith131047Fallback(
+  recipient: StaffEscalationRecipient,
+  text: string,
+  templateParams: [string, string, string]
+): Promise<StaffDeliveryAttempt> {
+  const t0 = Date.now();
+  const cleanTo = (recipient.phone || "").replace(/[^\d]/g, "");
+  const phoneMasked = maskStaffPhone(cleanTo);
+  const token = (process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
+  const phoneId = META_CONFIG.phoneNumberId247;
+
+  if (!cleanTo || !token || !phoneId || !text.trim()) {
+    return {
+      role: recipient.role,
+      phoneMasked,
+      ok: false,
+      httpStatus: 0,
+      mode: "skipped_unconfigured",
+      metaErrorCode: null,
+      elapsedMs: Date.now() - t0,
+    };
+  }
+
+  const endpoint = `https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`;
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        to: cleanTo,
+        type: "text",
+        text: { body: text.slice(0, 3900) },
+      }),
+      signal: AbortSignal.timeout(1600),
+    });
+
+    if (resp.ok) {
+      return {
+        role: recipient.role,
+        phoneMasked,
+        ok: true,
+        httpStatus: resp.status,
+        mode: "text",
+        metaErrorCode: null,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+
+    let metaCode: number | null = null;
+    try {
+      const errBody = (await resp.json()) as { error?: { code?: number; error_subcode?: number } };
+      metaCode = Number(errBody?.error?.code ?? errBody?.error?.error_subcode ?? 0) || null;
+    } catch {
+      metaCode = null;
+    }
+
+    const isWindowClosed = metaCode === 131047 || metaCode === 131026 || metaCode === 470;
+    if (isWindowClosed) {
+      const tplName = (process.env.WHATSAPP_STAFF_ALERT_TEMPLATE || "liderpro_lead_alert").trim();
+      const tplLang = (process.env.WHATSAPP_STAFF_ALERT_LANG || "es").trim();
+      const tplResp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          to: cleanTo,
+          type: "template",
+          template: {
+            name: tplName,
+            language: { code: tplLang },
+            components: [
+              {
+                type: "body",
+                parameters: templateParams.map((p) => ({
+                  type: "text",
+                  text: String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180),
+                })),
+              },
+            ],
+          },
+        }),
+        signal: AbortSignal.timeout(1600),
+      });
+      return {
+        role: recipient.role,
+        phoneMasked,
+        ok: tplResp.ok,
+        httpStatus: tplResp.status,
+        mode: "template_fallback_131047",
+        metaErrorCode: metaCode,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+
+    return {
+      role: recipient.role,
+      phoneMasked,
+      ok: false,
+      httpStatus: resp.status,
+      mode: "failed",
+      metaErrorCode: metaCode,
+      elapsedMs: Date.now() - t0,
+    };
+  } catch {
+    return {
+      role: recipient.role,
+      phoneMasked,
+      ok: false,
+      httpStatus: 0,
+      mode: "failed",
+      metaErrorCode: null,
+      elapsedMs: Date.now() - t0,
+    };
+  }
 }
 
 export async function sendWhatsAppTextDirect(toPhone: string, text: string): Promise<boolean> {
@@ -1990,6 +2280,7 @@ export async function flagCustomerHumanEscalation(input: {
   telegramSent: boolean;
   debounced: boolean;
   alertPreviewMasked: string;
+  deliveryAudit?: EscalationDeliveryAudit;
 }> {
   const key = input.phoneOrSession.trim();
   if (!key) {
@@ -2164,27 +2455,88 @@ export async function flagCustomerHumanEscalation(input: {
     recentMessages,
   });
 
-  const privateAlertText = buildAlertBody(clientContactPrivate);
+  const directWaLink = digits ? `https://wa.me/${digits}` : "sin_numero_wa";
+  const executiveHeader =
+    `⚡ *LEAD CALIENTE LÍDERPRO*\n` +
+    `📲 *1-Toque WhatsApp Cliente:* ${directWaLink}\n` +
+    `🚗 *Vehículo:* ${input.vehicleLabel || "Por confirmar"}\n` +
+    `🔋 *SKU HP / Cotización:* ${input.quotedSummary || safeSummary.slice(0, 140)}\n` +
+    `——————————————\n`;
+  const privateAlertText = `${executiveHeader}${buildAlertBody(clientContactPrivate)}`;
   const alertPreviewMasked = buildAlertBody(maskedPhone);
 
   let adminWaSent = false;
   let telegramSent = false;
+  let deliveryAudit: EscalationDeliveryAudit | undefined;
+
   if (allowLiveAlerts && !debounced) {
     escalationAlertDebounce.set(key, { reasonKey, sentAtMs: nowMs });
-    const adminPhone = (process.env.ADMIN_NOTIFY_PHONE || "").replace(/[^\d]/g, "");
+    const dispatchStart = Date.now();
+    const staffRecipients = resolveEscalationStaffRecipients();
     const inlineKeyboard = buildEscalationInlineKeyboard(digits);
-    const [waOk, tgOk] = await Promise.all([
-      adminPhone ? sendWhatsAppTextDirect(adminPhone, privateAlertText) : Promise.resolve(false),
-      sendTelegramAlert(telegramHtmlBody, {
+    const tplParams: [string, string, string] = [
+      `${safeCustomerName || "Cliente"} (${directWaLink})`,
+      `${input.vehicleLabel || "Vehículo por confirmar"} | ${input.quotedSummary || safeReason}`.slice(0, 160),
+      `${safeReason} — ${input.city || "Pedernales"}`.slice(0, 160),
+    ];
+
+    const [waSettled, tgSettled] = await Promise.all([
+      Promise.allSettled(
+        staffRecipients.map((r) =>
+          sendWhatsAppStaffNotificationWith131047Fallback(r, privateAlertText, tplParams)
+        )
+      ),
+      sendTelegramAlertDetailed(telegramHtmlBody, {
         parseMode: "HTML",
         replyMarkup: inlineKeyboard,
-      }),
+      }).catch((err): TelegramAlertDetailedResult => ({
+        ok: false,
+        httpStatus: 0,
+        error: err instanceof Error ? err.message : String(err),
+      })),
     ]);
-    adminWaSent = waOk;
-    telegramSent = tgOk;
+
+    const recipientResults: StaffDeliveryAttempt[] = staffRecipients.map((r, idx) => {
+      const s = waSettled[idx];
+      if (s && s.status === "fulfilled") return s.value;
+      return {
+        role: r.role,
+        phoneMasked: maskStaffPhone(r.phone),
+        ok: false,
+        httpStatus: 0,
+        mode: "failed",
+        metaErrorCode: null,
+        elapsedMs: Date.now() - dispatchStart,
+      };
+    });
+
+    const tgResult: TelegramAlertDetailedResult = tgSettled;
+
+    adminWaSent = recipientResults.some((r) => r.ok);
+    telegramSent = tgResult.ok;
+    deliveryAudit = {
+      elapsedMs: Date.now() - dispatchStart,
+      recipients: recipientResults,
+      telegram: tgResult,
+    };
+
+    console.info(
+      "[HermesDB] escalation_3number_dispatch",
+      JSON.stringify({
+        elapsedMs: deliveryAudit.elapsedMs,
+        telegramStatus: tgResult.httpStatus,
+        recipients: recipientResults.map((r) => ({
+          role: r.role,
+          httpStatus: r.httpStatus,
+          mode: r.mode,
+          metaErrorCode: r.metaErrorCode,
+        })),
+      })
+    );
   }
 
-  return { ok: true, adminWaSent, telegramSent, debounced, alertPreviewMasked };
+  await cancelPendingReactivationTouches(key, "ESCALATED_TO_HUMAN");
+  return { ok: true, adminWaSent, telegramSent, debounced, alertPreviewMasked, deliveryAudit };
 }
 
 export async function setCustomerHumanTakeover(
@@ -2215,6 +2567,7 @@ export async function setCustomerHumanTakeover(
            updated_at = NOW()`,
         [key, untilIso, nowIso]
       );
+      await cancelPendingReactivationTouches(key, "ESCALATED_TO_HUMAN");
       return { ok: true, humanTakeoverUntil: untilIso };
     }
   } catch (err) {
@@ -2227,6 +2580,7 @@ export async function setCustomerHumanTakeover(
     store.customers[key].humanTakeoverUntil = untilIso;
     store.customers[key].updatedAt = nowIso;
     persistFallbackStore(store);
+    await cancelPendingReactivationTouches(key, "ESCALATED_TO_HUMAN");
     return { ok: true, humanTakeoverUntil: untilIso };
   }
   return { ok: false, humanTakeoverUntil: untilIso };
@@ -2312,6 +2666,7 @@ export async function confirmCustomerClosePaid(input: {
         [key, rounded]
       );
       if (rows.length > 0) {
+        await cancelPendingReactivationTouches(key, "ORDER_COMPLETED");
         return { ok: true, customer: mapPgCustomerRow(rows[0]) };
       }
       return { ok: false, customer: null };
@@ -2330,6 +2685,7 @@ export async function confirmCustomerClosePaid(input: {
   found.needsHuman = false;
   found.updatedAt = nowIso;
   persistFallbackStore(store);
+  await cancelPendingReactivationTouches(key, "ORDER_COMPLETED");
   return { ok: true, customer: found };
 }
 
@@ -3299,4 +3655,2217 @@ export async function markScheduledFollowupDispatched(
     found.dispatchChannel = channel;
     persistFallbackStore(store);
   }
+}
+
+export interface ForeignB2bSpamVerdict {
+  isSpam: boolean;
+  reason: string | null;
+}
+
+/**
+ * Filtro anti-spam para proveedores B2B extranjeros (ej. prefijos +86 u otros fuera de Ecuador +593)
+ * que envían pitches comerciales en inglés ofreciendo repuestos/fábrica/catálogo/MOQ.
+ * Nunca bloquea números ecuatorianos (+593).
+ */
+export function isForeignB2bSupplierSpam(params: {
+  phone: string;
+  text: string;
+}): ForeignB2bSpamVerdict {
+  const digits = (params.phone || "").replace(/\D/g, "");
+  const text = (params.text || "").trim();
+  if (!digits || digits.length < 10 || digits.startsWith("593")) {
+    return { isSpam: false, reason: null };
+  }
+
+  const hasSpanishBuyerIntent =
+    /\b(bater[ií]a|aceite|lubricante|filtro|refrigerante|pedernales|ecuador|cotizar|precio|cu[aá]nto|env[ií]o|camioneta|veh[ií]culo|carro|moto|factura|sri|necesito|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches)\b/i.test(
+      text
+    );
+
+  const hasEnglishSupplierPitch =
+    /\b(auto\s+parts?\s+supplier|spare\s+parts?\s+supplier|parts?\s+supplier|\bsupplier\b|\bmanufacturer\b|\boem\s+factory\b|\bfactory\b|\bmoq\b|wholesale\s+price|price\s+list|export(?:er|ing)?\s+auto|catalogue?|we\s+are\s+(?:a|an)\s+.{0,45}supplier|please\s+feel\s+free\s+to\s+contact|hope\s+we\s+can\s+be\s+friends|if\s+you\s+have\s+any\s+demand|noticed\s+you\s+are\s+on\s+market)\b/i.test(
+      text
+    );
+
+  if (hasEnglishSupplierPitch && !hasSpanishBuyerIntent) {
+    return { isSpam: true, reason: "foreign_b2b_supplier_pitch" };
+  }
+
+  // Prefijo China (+86) escribiendo saludos/pitches en inglés sin intención de compra en español
+  if (
+    digits.startsWith("86") &&
+    !hasSpanishBuyerIntent &&
+    /\b(hi|hello|dear|nice\s+to\s+meet|wechat|whatsapp|parts|factory|supplier|catalog)\b/i.test(text)
+  ) {
+    return { isSpam: true, reason: "cn_prefix_english_outreach" };
+  }
+
+  return { isSpam: false, reason: null };
+}
+
+export interface WarmQuoteStaffAlertInput {
+  sessionId: string;
+  customerPhone: string;
+  customerName?: string | null;
+  city?: string | null;
+  adTag?: string | null;
+  vehicleLabel?: string | null;
+  hasVehicleYear?: boolean;
+  turnCount?: number;
+  modalityConfirmed?: boolean;
+  intentTag?: string;
+  escalatedToHuman?: boolean;
+  orderCreated?: boolean;
+  matchedSkus: string[];
+  quotedTotalUsd?: number | null;
+  lastUserMessage?: string | null;
+  sendLiveAlerts?: boolean;
+}
+
+export interface WarmQuoteStaffAlertResult {
+  sent: boolean;
+  deduped: boolean;
+  skippedReason: string | null;
+  waSent: boolean;
+  telegramSent: boolean;
+  previewText?: string;
+}
+
+/**
+ * Alerta ejecutiva concisa de Prospecto Caliente Cotizado (máximo 1 alerta por sesión vía webhook_dedup).
+ * Notifica a Mostrador + espejo Telegram con link wa.me clicable SIN mutear a Milo.
+ */
+export async function dispatchWarmQuoteStaffAlert(
+  input: WarmQuoteStaffAlertInput
+): Promise<WarmQuoteStaffAlertResult> {
+  const digits = (input.customerPhone || "").replace(/\D/g, "");
+  if (!/^593\d{8,10}$/.test(digits)) {
+    return {
+      sent: false,
+      deduped: false,
+      skippedReason: "non_ecuador_phone",
+      waSent: false,
+      telegramSent: false,
+    };
+  }
+
+  const cleanSkus = Array.from(
+    new Set(
+      (input.matchedSkus || [])
+        .map((s) => s.trim())
+        .filter((s) => Boolean(s) && !/^0\d{3,4}-?FE(?:[A-Z0-9-]*)$/i.test(s))
+    )
+  ).slice(0, 4);
+
+  const hasVehicle = Boolean(input.vehicleLabel && input.vehicleLabel.trim().length > 1);
+  const inferredYear = Boolean(input.hasVehicleYear) || /\b(19[89]\d|20[0-2]\d)\b/.test(input.vehicleLabel || "");
+  const inferredModality =
+    typeof input.modalityConfirmed === "boolean"
+      ? input.modalityConfirmed
+      : Boolean(input.city && input.city.trim().length > 1);
+  const eligibility = evaluateWarmQuoteAlertEligibility({
+    turnCount: typeof input.turnCount === "number" ? input.turnCount : 1,
+    customerPhone: input.customerPhone,
+    hasVehicleMakeOrModel: hasVehicle,
+    hasVehicleYear: inferredYear,
+    modalityConfirmed: inferredModality,
+    quotedTotalUsd: input.quotedTotalUsd ?? null,
+    matchedSkusCount: cleanSkus.length,
+    escalatedToHuman: Boolean(input.escalatedToHuman),
+    orderCreated: Boolean(input.orderCreated),
+    intentTag: input.intentTag || "general",
+  });
+  if (!eligibility.eligible) {
+    return {
+      sent: false,
+      deduped: false,
+      skippedReason: eligibility.reason,
+      waSent: false,
+      telegramSent: false,
+    };
+  }
+
+  const hasQuoteValue = typeof input.quotedTotalUsd === "number" && Number.isFinite(input.quotedTotalUsd) && input.quotedTotalUsd > 0;
+
+  const dedupKey = `warm_quote_v1:${input.sessionId}`;
+  const claimed = await claimWebhookMessageId(dedupKey);
+  if (!claimed) {
+    return {
+      sent: false,
+      deduped: true,
+      skippedReason: "already_notified_session",
+      waSent: false,
+      telegramSent: false,
+    };
+  }
+
+  const safeName = sanitizeCustomerName(input.customerName ?? null) || "Cliente WhatsApp";
+  const cityLabel = input.city?.trim() || "Por confirmar";
+  const adTagUpper = (input.adTag || "").trim().toUpperCase();
+  const isNationalOrigin =
+    /^AD-B/.test(adTagUpper) ||
+    Boolean(input.city && !isPedernalesLocalCity(input.city));
+  const originBadge = isNationalOrigin
+    ? `[AD-B Nacional${adTagUpper ? ` · ${adTagUpper}` : ""}]`
+    : `[Local Pedernales${adTagUpper ? ` · ${adTagUpper}` : ""}]`;
+  const directWaLink = `https://wa.me/${digits}`;
+  const vehLabel = input.vehicleLabel?.trim() || "Por confirmar";
+  const skuSummary = cleanSkus.length > 0 ? cleanSkus.join(" + ") : "Cotización catálogo";
+  const totalTxt = hasQuoteValue ? `$${Number(input.quotedTotalUsd).toFixed(2)} c/IVA` : "Precio cotizado";
+  const snippet = (input.lastUserMessage || "").replace(/\s+/g, " ").trim().slice(0, 120);
+
+  const waText =
+    `🔥 *PROSPECTO CALIENTE COTIZADO (CIERRE ASISTIDO)*\n` +
+    `👤 *Cliente:* ${safeName}\n` +
+    `📍 *Origen:* ${originBadge} · *Ciudad:* ${cityLabel}\n` +
+    `📲 *1-Toque WhatsApp:* ${directWaLink}\n` +
+    `🚗 *Vehículo:* ${vehLabel}\n` +
+    `🧾 *Cotizado:* ${skuSummary} (${totalTxt})\n` +
+    (snippet ? `💬 *Mensaje:* "${snippet}"\n` : "") +
+    `ℹ️ _Milo sigue activo. Si no cierra en 15 min, escribir o llamar para cerrar._`;
+
+  const tgHtml =
+    `🔥 <b>PROSPECTO CALIENTE COTIZADO (CIERRE ASISTIDO)</b>\n` +
+    `👤 <b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <code>${escapeTelegramHtml(digits)}</code>\n` +
+    `📍 <b>Origen:</b> ${escapeTelegramHtml(originBadge)} · <b>Ciudad:</b> ${escapeTelegramHtml(cityLabel)}\n` +
+    `📲 <b>1-Toque WhatsApp:</b> <a href="${directWaLink}">${directWaLink}</a>\n` +
+    `🚗 <b>Vehículo:</b> ${escapeTelegramHtml(vehLabel)}\n` +
+    `🧾 <b>Cotizado:</b> <code>${escapeTelegramHtml(skuSummary)}</code> (${escapeTelegramHtml(totalTxt)})\n` +
+    (snippet ? `💬 <b>Mensaje:</b> "${escapeTelegramHtml(snippet)}"\n` : "") +
+    `<i>Milo sigue activo en el hilo. Si no cierra en 15 min, contactar directo para asegurar la venta.</i>`;
+
+  if (input.sendLiveAlerts === false) {
+    return {
+      sent: false,
+      deduped: false,
+      skippedReason: "dry_run",
+      waSent: false,
+      telegramSent: false,
+      previewText: waText,
+    };
+  }
+
+  const allStaff = resolveEscalationStaffRecipients();
+  const mostradorTargets = allStaff.filter((r) => r.role === "Mostrador" && r.phone);
+  const targets = mostradorTargets.length > 0 ? mostradorTargets : allStaff.filter((r) => r.role === "GN" && r.phone);
+
+  const tplParams: [string, string, string] = [
+    `${safeName} (${directWaLink})`,
+    `${vehLabel} | ${skuSummary} (${totalTxt})`.slice(0, 160),
+    `${originBadge} — ${cityLabel}`.slice(0, 160),
+  ];
+
+  const [waSettled, tgRes] = await Promise.all([
+    Promise.allSettled(
+      targets.map((r) => sendWhatsAppStaffNotificationWith131047Fallback(r, waText, tplParams))
+    ),
+    sendTelegramAlertDetailed(tgHtml, {
+      parseMode: "HTML",
+      replyMarkup: buildEscalationInlineKeyboard(digits),
+    }).catch((err): TelegramAlertDetailedResult => ({
+      ok: false,
+      httpStatus: 0,
+      error: err instanceof Error ? err.message : String(err),
+    })),
+  ]);
+
+  const waSent = waSettled.some((s) => s.status === "fulfilled" && s.value.ok);
+  const telegramSent = tgRes.ok;
+
+  console.info(
+    "[HermesDB] warm_quote_staff_alert",
+    JSON.stringify({
+      sessionSuffix: digits.slice(-4),
+      originBadge,
+      cityLabel,
+      waSent,
+      telegramSent,
+      skus: cleanSkus,
+    })
+  );
+
+  return {
+    sent: waSent || telegramSent,
+    deduped: false,
+    skippedReason: null,
+    waSent,
+    telegramSent,
+    previewText: waText,
+  };
+}
+
+// ============================================================================
+// MOTOR DE REACTIVACIÓN PROGRESIVA DE MILO V1.0 — COLA PERSISTENTE SERVERLESS
+// ============================================================================
+
+export interface MiloReactivationQueueRow {
+  id: number;
+  conversationId: string;
+  customerPhone: string;
+  customerName: string | null;
+  touchStep: ReactivationTouchStep;
+  intentStage: ActiveReactivationStage;
+  intentScore: number;
+  status: ReactivationQueueStatus;
+  dispatchMode: ReactivationDispatchMode;
+  payloadType: ReactivationPayloadType;
+  templateName: string | null;
+  previewBody: string;
+  waPayloadJson: Record<string, unknown>;
+  contextSnapshotJson: Record<string, unknown>;
+  lastInboundAtUtc: string;
+  scheduledForUtc: string;
+  windowDeadlineUtc: string;
+  cooldownUntilUtc: string | null;
+  claimedAtUtc: string | null;
+  dispatchedAtUtc: string | null;
+  cancelledAtUtc: string | null;
+  cancelReason: string | null;
+  lastError: string | null;
+  waHttpStatus: number | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export function isReactivationLiveDispatchEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.REACTIVATION_LIVE_DISPATCH || "false").trim().toLowerCase() === "true";
+}
+
+export function resolveMaxPaidTemplatesPerDay(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt((env.MAX_PAID_TEMPLATES_PER_DAY || "").trim(), 10);
+  if (Number.isFinite(raw) && raw >= 0 && raw <= 100) {
+    return raw;
+  }
+  return DEFAULT_MAX_PAID_TEMPLATES_PER_DAY;
+}
+
+export function isCustomerReactivationTemplateApproved(env: NodeJS.ProcessEnv = process.env): boolean {
+  const tpl = (env.MILO_REACTIVATION_TEMPLATE_NAME || "").trim();
+  const approvedFlag = (env.MILO_REACTIVATION_TEMPLATE_APPROVED || "false").trim().toLowerCase() === "true";
+  return Boolean(tpl && approvedFlag && tpl.toLowerCase() !== "comprobante_pendiente_verificar");
+}
+
+function mapPgReactivationRow(r: Record<string, unknown>): MiloReactivationQueueRow {
+  return {
+    id: Number(r.id),
+    conversationId: String(r.conversation_id || ""),
+    customerPhone: String(r.customer_phone || ""),
+    customerName: typeof r.customer_name === "string" ? r.customer_name : null,
+    touchStep: (Number(r.touch_step) || 1) as ReactivationTouchStep,
+    intentStage:
+      String(r.intent_stage) === "HOT_CHECKOUT_STALLED" ? "HOT_CHECKOUT_STALLED" : "WARM_PRODUCT_INTEREST",
+    intentScore: Number(r.intent_score || 0),
+    status: String(r.status || "SHADOW_PREVIEW") as ReactivationQueueStatus,
+    dispatchMode: String(r.dispatch_mode) === "LIVE" ? "LIVE" : "SHADOW_PREVIEW",
+    payloadType: String(r.payload_type) === "template" ? "template" : "interactive",
+    templateName: typeof r.template_name === "string" ? r.template_name : null,
+    previewBody: String(r.preview_body || ""),
+    waPayloadJson: (r.wa_payload_json as Record<string, unknown>) || {},
+    contextSnapshotJson: (r.context_snapshot_json as Record<string, unknown>) || {},
+    lastInboundAtUtc: r.last_inbound_at_utc ? new Date(String(r.last_inbound_at_utc)).toISOString() : new Date(0).toISOString(),
+    scheduledForUtc: r.scheduled_for_utc ? new Date(String(r.scheduled_for_utc)).toISOString() : new Date(0).toISOString(),
+    windowDeadlineUtc: r.window_deadline_utc ? new Date(String(r.window_deadline_utc)).toISOString() : new Date(0).toISOString(),
+    cooldownUntilUtc: r.cooldown_until_utc ? new Date(String(r.cooldown_until_utc)).toISOString() : null,
+    claimedAtUtc: r.claimed_at_utc ? new Date(String(r.claimed_at_utc)).toISOString() : null,
+    dispatchedAtUtc: r.dispatched_at_utc ? new Date(String(r.dispatched_at_utc)).toISOString() : null,
+    cancelledAtUtc: r.cancelled_at_utc ? new Date(String(r.cancelled_at_utc)).toISOString() : null,
+    cancelReason: typeof r.cancel_reason === "string" ? r.cancel_reason : null,
+    lastError: typeof r.last_error === "string" ? r.last_error : null,
+    waHttpStatus: r.wa_http_status !== null && r.wa_http_status !== undefined ? Number(r.wa_http_status) : null,
+    createdAtUtc: r.created_at_utc ? new Date(String(r.created_at_utc)).toISOString() : new Date().toISOString(),
+    updatedAtUtc: r.updated_at_utc ? new Date(String(r.updated_at_utc)).toISOString() : new Date().toISOString(),
+  };
+}
+
+function formatVehicleProfileSimple(v: VehicleProfile | null | undefined): string | null {
+  if (!v) return null;
+  if (v.unmappedLabel && v.unmappedLabel.trim()) return v.unmappedLabel.trim();
+  const parts = [v.make, v.model, v.year ? String(v.year) : null].filter(Boolean);
+  return parts.length > 0 ? parts.join(" ").trim() : null;
+}
+
+export async function cancelPendingReactivationTouches(
+  conversationId: string,
+  cancelReason: string
+): Promise<number> {
+  const conv = (conversationId || "").trim();
+  if (!conv) return 0;
+  const reason = (cancelReason || "CANCELLED_BY_EVENT").trim().slice(0, 180);
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = 'CANCELLED_BY_EVENT',
+                cancelled_at_utc = NOW(),
+                cancel_reason = $2,
+                updated_at_utc = NOW()
+          WHERE conversation_id = $1
+            AND status IN ('SHADOW_PREVIEW', 'PENDING', 'PROCESSING')`,
+        [conv, reason]
+      );
+      return res.rowCount ?? 0;
+    }
+  } catch (err) {
+    console.error(
+      "[HermesDB] cancelPendingReactivationTouches error:",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  const store = loadFallbackStore();
+  let cancelled = 0;
+  const nowIso = new Date().toISOString();
+  for (const row of store.reactivationQueue || []) {
+    if (
+      row.conversationId === conv &&
+      (row.status === "SHADOW_PREVIEW" || row.status === "PENDING" || row.status === "PROCESSING")
+    ) {
+      row.status = "CANCELLED_BY_EVENT";
+      row.cancelledAtUtc = nowIso;
+      row.cancelReason = reason;
+      row.updatedAtUtc = nowIso;
+      cancelled += 1;
+    }
+  }
+  if (cancelled > 0) persistFallbackStore(store);
+  return cancelled;
+}
+
+export async function recordCustomerLopdpOptOut(
+  conversationId: string,
+  matchedPhrase: string
+): Promise<void> {
+  const conv = (conversationId || "").trim();
+  if (!conv) return;
+  const nowIso = new Date().toISOString();
+  const safePhrase = (matchedPhrase || "user_opt_out").trim().slice(0, 80);
+
+  await Promise.all([
+    cancelPendingReactivationTouches(conv, `OPTED_OUT_LOPDP:${safePhrase}`),
+    cancelPendingQuoteFollowups(conv),
+  ]);
+
+  const existing = await getCustomer(conv);
+  const prevState: CommercialState = existing?.commercialState ?? {
+    cartItems: [],
+    discussedCategories: [],
+    batteryTradeIn: null,
+    salesStage: "descubrimiento",
+    lastSuggestedItems: [],
+  };
+  const nextState: CommercialState = {
+    ...prevState,
+    reactivationState: {
+      ...(prevState.reactivationState ?? {}),
+      optedOutAt: nowIso,
+      optedOutPhrase: safePhrase,
+      lastStage: "OPTED_OUT_LOPDP",
+      lastScore: 0,
+      lastEvaluatedAt: nowIso,
+    },
+    updatedAt: nowIso,
+  };
+
+  await upsertCustomer({
+    phoneOrSession: conv,
+    name: existing?.name ?? null,
+    activeVehicle: existing?.activeVehicle ?? null,
+    city: existing?.city ?? null,
+    customerType: existing?.customerType ?? "particular",
+    lastQuote: existing?.lastQuote ?? null,
+    commercialState: nextState,
+    adId: existing?.adId ?? null,
+    adTag: existing?.adTag ?? null,
+    ctwaClid: existing?.ctwaClid ?? null,
+    adHeadline: existing?.adHeadline ?? null,
+    funnelStage: existing?.funnelStage ?? "chat_iniciado",
+  });
+}
+
+async function loadConversationContextForReactivation(
+  conversationId: string,
+  now: Date
+): Promise<{
+  customer: CustomerRecord | null;
+  classificationInput: ConversationClassificationInput | null;
+  latestUserMessageAtIso: string | null;
+  latestUserMessageText: string | null;
+}> {
+  const conv = conversationId.trim();
+  if (!conv.startsWith("wa:")) {
+    return { customer: null, classificationInput: null, latestUserMessageAtIso: null, latestUserMessageText: null };
+  }
+  const phoneDigits = conv.slice(3).replace(/\D/g, "");
+  if (!phoneDigits) {
+    return { customer: null, classificationInput: null, latestUserMessageAtIso: null, latestUserMessageText: null };
+  }
+
+  let customer: CustomerRecord | null = null;
+  let messages: StoredMessageRecord[] = [];
+  let orders: OrderRecord[] = [];
+  let activeCooldownIso: string | null = null;
+
+  const pool = await getPool();
+  if (pool) {
+    const [custRes, msgRes, ordRes, cdRes] = await Promise.all([
+      pool.query<Record<string, unknown>>(
+        `SELECT * FROM customers WHERE phone_or_session = $1 LIMIT 1`,
+        [conv]
+      ),
+      pool.query<Record<string, unknown>>(
+        `SELECT id, session_id, channel, role, content, skus_used, quoted_total_usd,
+                latency_ms, intent_tag, ad_id, ad_tag, ctwa_clid, qa_flag, qa_note, created_at
+           FROM messages
+          WHERE session_id = $1
+          ORDER BY created_at DESC, id DESC
+          LIMIT 24`,
+        [conv]
+      ),
+      pool.query<Record<string, unknown>>(
+        `SELECT ${ORDER_SELECT_COLS} FROM orders WHERE session_id = $1 ORDER BY created_at DESC LIMIT 10`,
+        [conv]
+      ),
+      pool.query<{ cooldown_until_utc: string | null }>(
+        `SELECT cooldown_until_utc
+           FROM milo_reactivation_queue
+          WHERE conversation_id = $1
+            AND status = 'COOLDOWN_30D'
+            AND cooldown_until_utc > $2::timestamptz
+          ORDER BY cooldown_until_utc DESC
+          LIMIT 1`,
+        [conv, now.toISOString()]
+      ),
+    ]);
+    customer = custRes.rows[0] ? mapPgCustomerRow(custRes.rows[0]) : null;
+    messages = msgRes.rows.map(mapPgMessageRow).reverse();
+    orders = ordRes.rows.map(mapPgOrderRow);
+    if (cdRes.rows[0]?.cooldown_until_utc) {
+      activeCooldownIso = new Date(String(cdRes.rows[0].cooldown_until_utc)).toISOString();
+    }
+  } else {
+    const store = loadFallbackStore();
+    customer = store.customers[conv] ?? null;
+    messages = store.messages.filter((m) => m.sessionId === conv).slice(-24);
+    orders = store.orders.filter((o) => o.sessionId === conv).slice(-10);
+    const cdRow = (store.reactivationQueue || []).find(
+      (r) =>
+        r.conversationId === conv &&
+        r.status === "COOLDOWN_30D" &&
+        r.cooldownUntilUtc &&
+        Date.parse(r.cooldownUntilUtc) > now.getTime()
+    );
+    activeCooldownIso = cdRow?.cooldownUntilUtc ?? null;
+  }
+
+  const userMsgs = messages.filter((m) => m.role === "user");
+  const assistantMsgs = messages.filter((m) => m.role === "assistant");
+  const lastUser = userMsgs.length > 0 ? userMsgs[userMsgs.length - 1] : null;
+  const lastInboundAtIso =
+    customer?.lastInboundAt ||
+    lastUser?.createdAt ||
+    customer?.updatedAt ||
+    null;
+
+  if (!lastInboundAtIso) {
+    return { customer, classificationInput: null, latestUserMessageAtIso: null, latestUserMessageText: null };
+  }
+
+  const latestQuotedMsg = [...assistantMsgs]
+    .reverse()
+    .find((m) => (typeof m.quotedTotalUsd === "number" && m.quotedTotalUsd > 0) || m.skusUsed.length > 0);
+
+  const cartItems = customer?.commercialState?.cartItems ?? [];
+  const selectedOptIdx = customer?.lastQuote?.selectedOptionIndex;
+  const selectedQuoteOpt =
+    typeof selectedOptIdx === "number" && customer?.lastQuote?.options?.[selectedOptIdx]
+      ? customer.lastQuote.options[selectedOptIdx]
+      : customer?.lastQuote?.options?.length === 1
+      ? customer.lastQuote.options[0]
+      : null;
+
+  const cartSummary =
+    cartItems.length > 0
+      ? cartItems.map((c) => `${c.qty || 1}x ${c.name}`).join(" + ")
+      : selectedQuoteOpt?.items?.length
+      ? selectedQuoteOpt.items.map((i) => i.name).join(" + ")
+      : null;
+
+  const structuredQuoteTotalUsd =
+    cartItems.length > 0
+      ? cartItems.reduce((acc, c) => acc + Number(c.unitPriceIva || 0) * Number(c.qty || 1), 0)
+      : selectedQuoteOpt?.totalUsd ??
+        customer?.commercialState?.escalationContext?.confirmedSubtotalUsd ??
+        null;
+
+  const structuredQuoteSkus =
+    cartItems.length > 0
+      ? cartItems.map((c) => c.sku).filter(Boolean)
+      : selectedQuoteOpt?.items?.map((i) => i.sku).filter(Boolean) ?? [];
+
+  const quotedTotalUsd =
+    latestQuotedMsg?.quotedTotalUsd ??
+    structuredQuoteTotalUsd ??
+    null;
+
+  const quotedSkus = Array.from(
+    new Set([
+      ...(latestQuotedMsg?.skusUsed ?? []),
+      ...structuredQuoteSkus,
+    ])
+  ).filter(Boolean);
+
+  const activeVeh = customer?.activeVehicle ?? null;
+  const hasMappedVehicleMakeModel = Boolean(activeVeh?.make && activeVeh?.model);
+  const hasQualifiedVehicleYear = Boolean(
+    activeVeh?.year && Number(activeVeh.year) >= 1980 && Number(activeVeh.year) <= 2028
+  );
+
+  const classificationInput: ConversationClassificationInput = {
+    conversationId: conv,
+    customerPhone: phoneDigits,
+    customerName: customer?.name ?? null,
+    city: customer?.city ?? null,
+    adTag: customer?.adTag ?? messages.find((m) => m.adTag)?.adTag ?? null,
+    vehicleLabel: formatVehicleProfileSimple(activeVeh),
+    hasMappedVehicleMakeModel,
+    hasQualifiedVehicleYear,
+    funnelStage: customer?.funnelStage ?? null,
+    salesStage: customer?.commercialState?.salesStage ?? null,
+    salesCloseStatus: customer?.salesCloseStatus ?? null,
+    closedPaidUsd: customer?.closedPaidUsd ?? null,
+    needsHuman: Boolean(customer?.needsHuman),
+    humanTakeoverUntil: customer?.humanTakeoverUntil ?? null,
+    preOrderType: customer?.commercialState?.preOrderType ?? null,
+    awaitingPaymentOrder: Boolean(customer?.commercialState?.humanizerState?.awaiting_payment_order),
+    comprobanteRecibido: Boolean(customer?.commercialState?.escalationContext?.comprobanteRecibido),
+    visionCategory: customer?.commercialState?.lastMediaAnalysis?.category ?? null,
+    lastMediaAnalysis: customer?.commercialState?.lastMediaAnalysis
+      ? {
+          category: customer.commercialState.lastMediaAnalysis.category,
+          summary: customer.commercialState.lastMediaAnalysis.summary,
+          matchedSkus: customer.commercialState.lastMediaAnalysis.matchedSkus,
+          quotedTotalUsd: customer.commercialState.lastMediaAnalysis.quotedTotalUsd,
+        }
+      : null,
+    quotedProductSummary: cartSummary,
+    structuredQuoteTotalUsd: typeof structuredQuoteTotalUsd === "number" ? structuredQuoteTotalUsd : null,
+    structuredQuoteSkus,
+    quotedSkus,
+    quotedTotalUsd: typeof quotedTotalUsd === "number" ? quotedTotalUsd : null,
+    lastInboundAtIso,
+    optedOutAtIso: customer?.commercialState?.reactivationState?.optedOutAt ?? null,
+    cooldownUntilIso: activeCooldownIso ?? customer?.commercialState?.reactivationState?.cooldownUntil ?? null,
+    messages: messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      createdAt: m.createdAt,
+      skusUsed: m.skusUsed,
+      quotedTotalUsd: m.quotedTotalUsd,
+      intentTag: m.intentTag,
+    })),
+    orders: orders.map((o) => ({
+      id: o.id,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      receiptMediaId: o.receiptMediaId,
+      totalUsd: o.totalUsd,
+    })),
+    now,
+  };
+
+  return {
+    customer,
+    classificationInput,
+    latestUserMessageAtIso: lastUser?.createdAt ?? null,
+    latestUserMessageText: lastUser?.content ?? null,
+  };
+}
+
+export async function syncConversationReactivationQueue(
+  conversationId: string,
+  options: { now?: Date; env?: NodeJS.ProcessEnv } = {}
+): Promise<{
+  conversationId: string;
+  classification: ConversationClassificationResult | null;
+  enqueuedSteps: number[];
+  cancelledCount: number;
+  dispatchMode: ReactivationDispatchMode;
+}> {
+  const now = options.now ?? new Date();
+  const env = options.env ?? process.env;
+  const liveEnabled = isReactivationLiveDispatchEnabled(env);
+  const templateApprovedInWaba = isCustomerReactivationTemplateApproved(env);
+  const dispatchMode: ReactivationDispatchMode = liveEnabled ? "LIVE" : "SHADOW_PREVIEW";
+
+  const ctx = await loadConversationContextForReactivation(conversationId, now);
+  if (!ctx.classificationInput) {
+    return {
+      conversationId,
+      classification: null,
+      enqueuedSteps: [],
+      cancelledCount: 0,
+      dispatchMode,
+    };
+  }
+
+  const classification = classifyConversationForReactivation(ctx.classificationInput);
+  if (!classification.eligibleForReactivation || classification.isTerminalCancel) {
+    const cancelledCount = await cancelPendingReactivationTouches(
+      conversationId,
+      `${classification.intentStage}:${classification.reason}`
+    );
+    return {
+      conversationId,
+      classification,
+      enqueuedSteps: [],
+      cancelledCount,
+      dispatchMode,
+    };
+  }
+
+  const rollingStats = await getRolling24hReactivationStats(conversationId, now);
+  const touch3State = await getTouch3DispatchStateForConversation(conversationId);
+  const planned = buildProgressiveReactivationPlan({
+    input: ctx.classificationInput,
+    classification,
+    env,
+    now,
+    dispatchedCountLast24h: rollingStats.dispatchedCountLast24h,
+    lastDispatchedAtIso: rollingStats.lastDispatchedAtIso,
+    existingTouch1AnchorIso: rollingStats.touch1AnchorIso,
+  });
+
+  const enqueuedSteps: number[] = [];
+  const pool = await getPool();
+
+  if (pool) {
+    for (const touch of planned) {
+      const isT4WaitingT3 = touch.touchStep === 4 && touch3State.status !== "DISPATCHED";
+      const isTemplateHold =
+        (touch.payloadType === "template" && !templateApprovedInWaba) || isT4WaitingT3;
+      const rowStatus: ReactivationQueueStatus =
+        liveEnabled && !isTemplateHold ? "PENDING" : "SHADOW_PREVIEW";
+      const rowDispatchMode: ReactivationDispatchMode =
+        liveEnabled && !isTemplateHold ? "LIVE" : "SHADOW_PREVIEW";
+      const res = await pool.query<{ touch_step: number }>(
+        `INSERT INTO milo_reactivation_queue (
+           conversation_id, customer_phone, customer_name, touch_step,
+           intent_stage, intent_score, status, dispatch_mode,
+           payload_type, template_name, preview_body,
+           wa_payload_json, context_snapshot_json,
+           last_inbound_at_utc, scheduled_for_utc, window_deadline_utc,
+           cooldown_until_utc, created_at_utc, updated_at_utc
+         )
+         VALUES (
+           $1, $2, $3, $4,
+           $5, $6, $7, $8,
+           $9, $10, $11,
+           $12::jsonb, $13::jsonb,
+           $14::timestamptz, $15::timestamptz, $16::timestamptz,
+           $17::timestamptz, NOW(), NOW()
+         )
+         ON CONFLICT (conversation_id, touch_step) DO UPDATE SET
+           customer_name = COALESCE(EXCLUDED.customer_name, milo_reactivation_queue.customer_name),
+           intent_stage = EXCLUDED.intent_stage,
+           intent_score = EXCLUDED.intent_score,
+           status = EXCLUDED.status,
+           dispatch_mode = EXCLUDED.dispatch_mode,
+           payload_type = EXCLUDED.payload_type,
+           template_name = EXCLUDED.template_name,
+           preview_body = EXCLUDED.preview_body,
+           wa_payload_json = EXCLUDED.wa_payload_json,
+           context_snapshot_json = EXCLUDED.context_snapshot_json,
+           last_inbound_at_utc = EXCLUDED.last_inbound_at_utc,
+           scheduled_for_utc = EXCLUDED.scheduled_for_utc,
+           window_deadline_utc = EXCLUDED.window_deadline_utc,
+           cooldown_until_utc = EXCLUDED.cooldown_until_utc,
+           cancelled_at_utc = NULL,
+           cancel_reason = NULL,
+           updated_at_utc = NOW()
+         WHERE (
+                 milo_reactivation_queue.status NOT IN ('DISPATCHED', 'COOLDOWN_30D', 'CANCELLED_BY_EVENT', 'EXPIRED_FREE_WINDOW')
+                 OR (
+                   milo_reactivation_queue.last_inbound_at_utc < EXCLUDED.last_inbound_at_utc
+                   AND milo_reactivation_queue.status NOT IN ('DISPATCHED', 'COOLDOWN_30D')
+                 )
+               )
+           AND NOT (
+                 milo_reactivation_queue.touch_step = 1
+                 AND milo_reactivation_queue.dispatched_at_utc IS NOT NULL
+                 AND milo_reactivation_queue.dispatched_at_utc >= ($18::timestamptz - INTERVAL '24 hours')
+               )
+         RETURNING touch_step`,
+        [
+          touch.conversationId,
+          touch.customerPhone,
+          touch.customerName,
+          touch.touchStep,
+          touch.intentStage,
+          touch.intentScore,
+          rowStatus,
+          rowDispatchMode,
+          touch.payloadType,
+          touch.templateName,
+          touch.previewBody,
+          JSON.stringify(touch.waPayload),
+          JSON.stringify(touch.contextSnapshot),
+          touch.lastInboundAtUtc,
+          touch.scheduledForUtc,
+          touch.windowDeadlineUtc,
+          touch.cooldownUntilUtc,
+          now.toISOString(),
+        ]
+      );
+      if (res.rows.length > 0) {
+        enqueuedSteps.push(Number(res.rows[0].touch_step));
+      }
+    }
+  } else {
+    const store = loadFallbackStore();
+    if (!store.reactivationQueue) store.reactivationQueue = [];
+    const nowIso = now.toISOString();
+    for (const touch of planned) {
+      const isT4WaitingT3 = touch.touchStep === 4 && touch3State.status !== "DISPATCHED";
+      const isTemplateHold =
+        (touch.payloadType === "template" && !templateApprovedInWaba) || isT4WaitingT3;
+      const rowStatus: ReactivationQueueStatus =
+        liveEnabled && !isTemplateHold ? "PENDING" : "SHADOW_PREVIEW";
+      const rowDispatchMode: ReactivationDispatchMode =
+        liveEnabled && !isTemplateHold ? "LIVE" : "SHADOW_PREVIEW";
+      const existingIdx = store.reactivationQueue.findIndex(
+        (r) => r.conversationId === touch.conversationId && r.touchStep === touch.touchStep
+      );
+      if (existingIdx >= 0) {
+        const cur = store.reactivationQueue[existingIdx];
+        const isNewerCycle = Date.parse(touch.lastInboundAtUtc) > Date.parse(cur.lastInboundAtUtc) + 1000;
+        const t1SentLast24h =
+          cur.touchStep === 1 &&
+          Boolean(cur.dispatchedAtUtc) &&
+          now.getTime() - Date.parse(cur.dispatchedAtUtc!) < 24 * 3600_000;
+        if (t1SentLast24h) continue;
+        if (
+          (cur.status === "DISPATCHED" || cur.status === "COOLDOWN_30D") ||
+          ((cur.status === "CANCELLED_BY_EVENT" || cur.status === "EXPIRED_FREE_WINDOW") && !isNewerCycle)
+        ) {
+          continue;
+        }
+        store.reactivationQueue[existingIdx] = {
+          ...cur,
+          customerName: touch.customerName ?? cur.customerName,
+          intentStage: touch.intentStage,
+          intentScore: touch.intentScore,
+          status: rowStatus,
+          dispatchMode: rowDispatchMode,
+          payloadType: touch.payloadType,
+          templateName: touch.templateName,
+          previewBody: touch.previewBody,
+          waPayloadJson: touch.waPayload,
+          contextSnapshotJson: touch.contextSnapshot,
+          lastInboundAtUtc: touch.lastInboundAtUtc,
+          scheduledForUtc: touch.scheduledForUtc,
+          windowDeadlineUtc: touch.windowDeadlineUtc,
+          cooldownUntilUtc: touch.cooldownUntilUtc,
+          cancelledAtUtc: null,
+          cancelReason: null,
+          updatedAtUtc: nowIso,
+        };
+        enqueuedSteps.push(touch.touchStep);
+      } else {
+        const nextId =
+          (store.reactivationQueue.reduce((maxId, r) => Math.max(maxId, r.id), 0) || 0) + 1;
+        store.reactivationQueue.push({
+          id: nextId,
+          conversationId: touch.conversationId,
+          customerPhone: touch.customerPhone,
+          customerName: touch.customerName,
+          touchStep: touch.touchStep,
+          intentStage: touch.intentStage,
+          intentScore: touch.intentScore,
+          status: rowStatus,
+          dispatchMode: rowDispatchMode,
+          payloadType: touch.payloadType,
+          templateName: touch.templateName,
+          previewBody: touch.previewBody,
+          waPayloadJson: touch.waPayload,
+          contextSnapshotJson: touch.contextSnapshot,
+          lastInboundAtUtc: touch.lastInboundAtUtc,
+          scheduledForUtc: touch.scheduledForUtc,
+          windowDeadlineUtc: touch.windowDeadlineUtc,
+          cooldownUntilUtc: touch.cooldownUntilUtc,
+          claimedAtUtc: null,
+          dispatchedAtUtc: null,
+          cancelledAtUtc: null,
+          cancelReason: null,
+          lastError: null,
+          waHttpStatus: null,
+          createdAtUtc: nowIso,
+          updatedAtUtc: nowIso,
+        });
+        enqueuedSteps.push(touch.touchStep);
+      }
+    }
+    persistFallbackStore(store);
+  }
+
+  return {
+    conversationId,
+    classification,
+    enqueuedSteps,
+    cancelledCount: 0,
+    dispatchMode,
+  };
+}
+
+export interface ShadowPreviewItemRedacted {
+  conversationMasked: string;
+  touchStep: ReactivationTouchStep;
+  intentStage: ActiveReactivationStage;
+  intentScore: number;
+  status: ReactivationQueueStatus;
+  payloadType: ReactivationPayloadType;
+  scheduledForUtc: string;
+  lastInboundAtUtc: string;
+  previewBodyRedacted: string;
+  city: string | null;
+  vehicleLabel: string | null;
+  quotedTotalUsd: number | null;
+}
+
+export interface ShadowPreviewSeedReport {
+  scannedConversations: number;
+  eligibleConversations: number;
+  warmCount: number;
+  hotCount: number;
+  coldOrVendorSkipped: number;
+  terminalSkipped: number;
+  enqueuedTouchesTotal: number;
+  dispatchMode: ReactivationDispatchMode;
+  samplePreviews: ShadowPreviewItemRedacted[];
+}
+
+function redactConversationId(conv: string): string {
+  const digits = (conv || "").replace(/\D/g, "");
+  return digits.length >= 4 ? `wa:****${digits.slice(-4)}` : "wa:****";
+}
+
+function redactPreviewBody(body: string): string {
+  return redactCustomerNameInPreview(body);
+}
+
+/**
+ * Promueve de forma segura las filas en `SHADOW_PREVIEW` a `PENDING` al habilitar envíos reales:
+ * - Recalcula `scheduled_for_utc` vencidos a horario diurno EC (`America/Guayaquil`).
+ * - Para toques interactivos (`1` y `2`), solo promueve si el nuevo `scheduled_for_utc` sigue
+ *   estrictamente `< 23h 40m` desde `last_inbound_at_utc`; de lo contrario los expira (`EXPIRED_FREE_WINDOW`).
+ */
+export async function getRolling24hReactivationStats(
+  conversationId: string,
+  now: Date = new Date()
+): Promise<{
+  dispatchedCountLast24h: number;
+  lastDispatchedAtIso: string | null;
+  touch1AnchorIso: string | null;
+}> {
+  const sinceIso = new Date(now.getTime() - 24 * 3600_000).toISOString();
+  const pool = await getPool();
+  if (pool) {
+    const [qRes, mRes, t1Res] = await Promise.all([
+      pool.query<{ cnt: string | number; last_sent: string | Date | null }>(
+        `SELECT COUNT(*)::int AS cnt, MAX(dispatched_at_utc) AS last_sent
+           FROM milo_reactivation_queue
+          WHERE conversation_id = $1
+            AND dispatched_at_utc IS NOT NULL
+            AND dispatched_at_utc >= $2::timestamptz`,
+        [conversationId, sinceIso]
+      ),
+      pool.query<{ cnt: string | number; last_sent: string | Date | null }>(
+        `SELECT COUNT(*)::int AS cnt, MAX(created_at) AS last_sent
+           FROM messages
+          WHERE session_id = $1
+            AND role = 'assistant'
+            AND intent_tag LIKE 'milo_reactivation_touch_%'
+            AND created_at >= $2::timestamptz`,
+        [conversationId, sinceIso]
+      ),
+      pool.query<{ anchor_utc: string | Date | null }>(
+        `SELECT COALESCE(dispatched_at_utc, scheduled_for_utc) AS anchor_utc
+           FROM milo_reactivation_queue
+          WHERE conversation_id = $1
+            AND touch_step = 1
+            AND status IN ('DISPATCHED', 'PENDING', 'PROCESSING', 'SHADOW_PREVIEW')
+          ORDER BY updated_at_utc DESC, id DESC
+          LIMIT 1`,
+        [conversationId]
+      ),
+    ]);
+
+    const qCnt = Number(qRes.rows[0]?.cnt || 0);
+    const mCnt = Number(mRes.rows[0]?.cnt || 0);
+    const qLast = qRes.rows[0]?.last_sent;
+    const mLast = mRes.rows[0]?.last_sent;
+    const qLastIso = qLast ? (qLast instanceof Date ? qLast.toISOString() : String(qLast)) : null;
+    const mLastIso = mLast ? (mLast instanceof Date ? mLast.toISOString() : String(mLast)) : null;
+    const lastCandidates = [qLastIso, mLastIso].filter((x): x is string => Boolean(x));
+    const lastDispatchedAtIso =
+      lastCandidates.length > 0
+        ? new Date(Math.max(...lastCandidates.map((x) => Date.parse(x)))).toISOString()
+        : null;
+    const t1Val = t1Res.rows[0]?.anchor_utc;
+    const touch1AnchorIso = t1Val ? (t1Val instanceof Date ? t1Val.toISOString() : String(t1Val)) : null;
+    return {
+      dispatchedCountLast24h: Math.max(qCnt, mCnt),
+      lastDispatchedAtIso,
+      touch1AnchorIso,
+    };
+  }
+
+  const store = loadFallbackStore();
+  const minMs = Date.parse(sinceIso);
+  const qRows = (store.reactivationQueue || []).filter(
+    (r) => r.conversationId === conversationId && r.dispatchedAtUtc && Date.parse(r.dispatchedAtUtc) >= minMs
+  );
+  const mRows = (store.messages || []).filter(
+    (m) =>
+      m.sessionId === conversationId &&
+      m.role === "assistant" &&
+      String(m.intentTag || "").startsWith("milo_reactivation_touch_") &&
+      Date.parse(m.createdAt) >= minMs
+  );
+  const lastMsCandidates = [
+    ...qRows.map((r) => Date.parse(r.dispatchedAtUtc!)),
+    ...mRows.map((m) => Date.parse(m.createdAt)),
+  ].filter((ms) => Number.isFinite(ms));
+  const t1Row = [...(store.reactivationQueue || [])]
+    .filter(
+      (r) =>
+        r.conversationId === conversationId &&
+        r.touchStep === 1 &&
+        (r.status === "DISPATCHED" || r.status === "PENDING" || r.status === "PROCESSING" || r.status === "SHADOW_PREVIEW")
+    )
+    .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc))[0];
+
+  return {
+    dispatchedCountLast24h: Math.max(qRows.length, mRows.length),
+    lastDispatchedAtIso: lastMsCandidates.length > 0 ? new Date(Math.max(...lastMsCandidates)).toISOString() : null,
+    touch1AnchorIso: t1Row ? t1Row.dispatchedAtUtc || t1Row.scheduledForUtc : null,
+  };
+}
+
+export async function getTouch3DispatchStateForConversation(
+  conversationId: string
+): Promise<{ status: ReactivationQueueStatus | null; dispatchedAtIso: string | null }> {
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query<{ status: string; dispatched_at_utc: string | Date | null }>(
+      `SELECT status, dispatched_at_utc
+         FROM milo_reactivation_queue
+        WHERE conversation_id = $1
+          AND touch_step = 3
+        ORDER BY updated_at_utc DESC, id DESC
+        LIMIT 1`,
+      [conversationId]
+    );
+    const r = res.rows[0];
+    if (!r) return { status: null, dispatchedAtIso: null };
+    const sentVal = r.dispatched_at_utc;
+    return {
+      status: String(r.status) as ReactivationQueueStatus,
+      dispatchedAtIso: sentVal ? (sentVal instanceof Date ? sentVal.toISOString() : String(sentVal)) : null,
+    };
+  }
+  const store = loadFallbackStore();
+  const row = [...(store.reactivationQueue || [])]
+    .filter((r) => r.conversationId === conversationId && r.touchStep === 3)
+    .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc))[0];
+  return row
+    ? { status: row.status, dispatchedAtIso: row.dispatchedAtUtc }
+    : { status: null, dispatchedAtIso: null };
+}
+
+export async function getTouch1AnchorForConversation(
+  conversationId: string
+): Promise<string | null> {
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query<{ anchor_utc: string | Date | null }>(
+      `SELECT COALESCE(dispatched_at_utc, scheduled_for_utc) AS anchor_utc
+         FROM milo_reactivation_queue
+        WHERE conversation_id = $1
+          AND touch_step = 1
+          AND status IN ('DISPATCHED', 'PENDING', 'PROCESSING', 'SHADOW_PREVIEW')
+        ORDER BY updated_at_utc DESC, id DESC
+        LIMIT 1`,
+      [conversationId]
+    );
+    const val = res.rows[0]?.anchor_utc;
+    if (!val) return null;
+    return val instanceof Date ? val.toISOString() : String(val);
+  }
+  const store = loadFallbackStore();
+  const row = [...(store.reactivationQueue || [])]
+    .filter(
+      (r) =>
+        r.conversationId === conversationId &&
+        r.touchStep === 1 &&
+        (r.status === "DISPATCHED" || r.status === "PENDING" || r.status === "PROCESSING" || r.status === "SHADOW_PREVIEW")
+    )
+    .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc))[0];
+  return row ? row.dispatchedAtUtc || row.scheduledForUtc : null;
+}
+
+/**
+ * Reconcilia filas `touch_step = 2` activas (`PENDING` / `SHADOW_PREVIEW`) en Postgres:
+ * 1. Aplica la regla dura anti-spam `MIN_GAP >= 6h` respecto al `dispatched_at_utc` (o `scheduled_for_utc`) de T1:
+ *    - Si `T1 + 6h > window_deadline_utc`, transiciona T2 a `CANCELLED_BY_EVENT` (`min_gap_6h_window_conflict`).
+ *    - Si `scheduled_for_utc < T1 + 6h` y cabe dentro de `<23h40m`, reprograma T2 a `T1 + 6h + 1m`.
+ * 2. Regenera el copy y botones de T2 con V2.1 (si `verifiedTotalUsd == null`, elimina "mantener reservado el stock"
+ *    y aplica cierre consultivo breve pidiendo año/motor con botón `🚗 Indicar año/motor`).
+ */
+export async function reconcilePendingTouch2Rows(
+  options: { now?: Date } = {}
+): Promise<{
+  evaluatedCount: number;
+  blockedRepeatT1Count: number;
+  cancelledConflictCount: number;
+  rescheduledMinGapCount: number;
+  copyRefreshedCount: number;
+  details: Array<{
+    id: number;
+    conversationMasked: string;
+    touchStep: number;
+    action: string;
+    reason: string;
+    scheduledForUtc: string;
+    city: string | null;
+    verifiedTotalUsd: number | null;
+  }>;
+}> {
+  const now = options.now ?? new Date();
+  const nowIso = now.toISOString();
+  const pool = await getPool();
+  let t1PendingRows: MiloReactivationQueueRow[] = [];
+  let t2Rows: MiloReactivationQueueRow[] = [];
+
+  if (pool) {
+    const [r1, r2] = await Promise.all([
+      pool.query<Record<string, unknown>>(
+        `SELECT *
+           FROM milo_reactivation_queue
+          WHERE touch_step = 1
+            AND status IN ('PENDING', 'SHADOW_PREVIEW')
+          ORDER BY id ASC`
+      ),
+      pool.query<Record<string, unknown>>(
+        `SELECT *
+           FROM milo_reactivation_queue
+          WHERE touch_step = 2
+            AND status IN ('PENDING', 'SHADOW_PREVIEW')
+          ORDER BY id ASC`
+      ),
+    ]);
+    t1PendingRows = r1.rows.map(mapPgReactivationRow);
+    t2Rows = r2.rows.map(mapPgReactivationRow);
+  } else {
+    const store = loadFallbackStore();
+    t1PendingRows = (store.reactivationQueue || []).filter(
+      (r) => r.touchStep === 1 && (r.status === "PENDING" || r.status === "SHADOW_PREVIEW")
+    );
+    t2Rows = (store.reactivationQueue || []).filter(
+      (r) => r.touchStep === 2 && (r.status === "PENDING" || r.status === "SHADOW_PREVIEW")
+    );
+  }
+
+  let blockedRepeatT1Count = 0;
+  let cancelledConflictCount = 0;
+  let rescheduledMinGapCount = 0;
+  let copyRefreshedCount = 0;
+  const details: Array<{
+    id: number;
+    conversationMasked: string;
+    touchStep: number;
+    action: string;
+    reason: string;
+    scheduledForUtc: string;
+    city: string | null;
+    verifiedTotalUsd: number | null;
+  }> = [];
+
+  // Paso 1 (Anti-Ping-Pong T1): si la conversación ya tuvo >= 1 toque despachado en últimas 24h,
+  // restaurar a DISPATCHED (si ya tiene dispatched_at_utc) o cancelar T1 para no repetir saludo 60m después.
+  for (const row of t1PendingRows) {
+    const rolling = await getRolling24hReactivationStats(row.conversationId, now);
+    if (rolling.dispatchedCountLast24h >= 1) {
+      const nextStatus: ReactivationQueueStatus = row.dispatchedAtUtc ? "DISPATCHED" : "CANCELLED_BY_EVENT";
+      const reason = "t1_blocked_already_dispatched_24h";
+      if (pool) {
+        await pool.query(
+          `UPDATE milo_reactivation_queue
+              SET status = $2,
+                  cancelled_at_utc = CASE WHEN $2 = 'CANCELLED_BY_EVENT' THEN NOW() ELSE cancelled_at_utc END,
+                  cancel_reason = $3,
+                  updated_at_utc = NOW()
+            WHERE id = $1`,
+          [row.id, nextStatus, reason]
+        );
+      } else {
+        const store = loadFallbackStore();
+        const found = (store.reactivationQueue || []).find((r) => r.id === row.id);
+        if (found) {
+          found.status = nextStatus;
+          if (nextStatus === "CANCELLED_BY_EVENT") found.cancelledAtUtc = nowIso;
+          found.cancelReason = reason;
+          found.updatedAtUtc = nowIso;
+          persistFallbackStore(store);
+        }
+      }
+      blockedRepeatT1Count += 1;
+      details.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: 1,
+        action: nextStatus,
+        reason,
+        scheduledForUtc: row.scheduledForUtc,
+        city: typeof row.contextSnapshotJson?.city === "string" ? row.contextSnapshotJson.city : null,
+        verifiedTotalUsd:
+          typeof row.contextSnapshotJson?.quotedTotalUsd === "number"
+            ? row.contextSnapshotJson.quotedTotalUsd
+            : null,
+      });
+    }
+  }
+
+  for (const row of t2Rows) {
+    const rolling = await getRolling24hReactivationStats(row.conversationId, now);
+    const lastInDate = new Date(row.lastInboundAtUtc);
+    const idealT2Iso = Number.isFinite(lastInDate.getTime())
+      ? computeTouch2ScheduleUtc(lastInDate, row.conversationId).scheduledFor.toISOString()
+      : row.scheduledForUtc;
+    const baseSchedIso =
+      Date.parse(idealT2Iso) > Date.parse(row.scheduledForUtc) ? idealT2Iso : row.scheduledForUtc;
+
+    const anchorCandidates = [
+      rolling.touch1AnchorIso ? Date.parse(rolling.touch1AnchorIso) : Number.NaN,
+      rolling.lastDispatchedAtIso ? Date.parse(rolling.lastDispatchedAtIso) : Number.NaN,
+      rolling.dispatchedCountLast24h >= 1 && Number.isFinite(lastInDate.getTime())
+        ? lastInDate.getTime()
+        : Number.NaN,
+    ].filter((ms) => Number.isFinite(ms));
+    const strictAnchorIso =
+      anchorCandidates.length > 0 ? new Date(Math.max(...anchorCandidates)).toISOString() : null;
+
+    const gapVerdict = evaluateTouch2MinGapFromTouch1({
+      touch1AnchorIso: strictAnchorIso,
+      touch2ScheduledForIso: baseSchedIso,
+      windowDeadlineIso: row.windowDeadlineUtc,
+      now,
+    });
+
+    if (gapVerdict.action === "CANCEL_BY_EVENT" || rolling.dispatchedCountLast24h >= 2) {
+      const cancelReason =
+        rolling.dispatchedCountLast24h >= 2 ? "rolling_24h_cap_2_reached" : gapVerdict.reason;
+      if (pool) {
+        await pool.query(
+          `UPDATE milo_reactivation_queue
+              SET status = 'CANCELLED_BY_EVENT',
+                  cancelled_at_utc = NOW(),
+                  cancel_reason = $2,
+                  updated_at_utc = NOW()
+            WHERE id = $1`,
+          [row.id, cancelReason]
+        );
+      } else {
+        const store = loadFallbackStore();
+        const found = (store.reactivationQueue || []).find((r) => r.id === row.id);
+        if (found) {
+          found.status = "CANCELLED_BY_EVENT";
+          found.cancelledAtUtc = nowIso;
+          found.cancelReason = cancelReason;
+          found.updatedAtUtc = nowIso;
+          persistFallbackStore(store);
+        }
+      }
+      cancelledConflictCount += 1;
+      details.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: 2,
+        action: "CANCELLED_BY_EVENT",
+        reason: cancelReason,
+        scheduledForUtc: row.scheduledForUtc,
+        city: typeof row.contextSnapshotJson?.city === "string" ? row.contextSnapshotJson.city : null,
+        verifiedTotalUsd:
+          typeof row.contextSnapshotJson?.quotedTotalUsd === "number"
+            ? row.contextSnapshotJson.quotedTotalUsd
+            : null,
+      });
+      continue;
+    }
+
+    const effectiveSchedIso =
+      gapVerdict.action === "DEFER_MIN_GAP_6H" && gapVerdict.nextScheduledForUtc
+        ? gapVerdict.nextScheduledForUtc
+        : baseSchedIso;
+    if (gapVerdict.action === "DEFER_MIN_GAP_6H") {
+      rescheduledMinGapCount += 1;
+    }
+
+    const freshCtx = await loadConversationContextForReactivation(row.conversationId, now);
+    const freshClass = freshCtx.classificationInput
+      ? classifyConversationForReactivation(freshCtx.classificationInput)
+      : null;
+
+    if (freshClass && freshClass.eligibleForReactivation && !freshClass.isTerminalCancel) {
+      const freshCity = freshCtx.classificationInput?.city ?? null;
+      const rebuilt = buildTouch2InteractivePayload({
+        customerPhone: row.customerPhone,
+        customerName: row.customerName,
+        city: freshCity,
+        vehicleLabel: freshCtx.classificationInput?.vehicleLabel ?? null,
+        scheduledForUtc: new Date(effectiveSchedIso),
+        classification: freshClass,
+      });
+      const updatedSnapshot = {
+        ...(row.contextSnapshotJson || {}),
+        city: freshCity,
+        productFocusLabel: freshClass.productFocusLabel,
+        quotedTotalUsd: freshClass.verifiedTotalUsd,
+        quotedSkus: freshClass.verifiedSkus.slice(0, 6),
+        needsVehicleOrSpecConfirmation: freshClass.needsVehicleOrSpecConfirmation,
+        priceOmittedReason: freshClass.priceOmittedReason,
+      };
+      if (pool) {
+        await pool.query(
+          `UPDATE milo_reactivation_queue
+              SET scheduled_for_utc = $2::timestamptz,
+                  preview_body = $3,
+                  wa_payload_json = $4::jsonb,
+                  context_snapshot_json = $5::jsonb,
+                  updated_at_utc = NOW()
+            WHERE id = $1`,
+          [
+            row.id,
+            effectiveSchedIso,
+            rebuilt.previewBody,
+            JSON.stringify(rebuilt.waPayload),
+            JSON.stringify(updatedSnapshot),
+          ]
+        );
+      } else {
+        const store = loadFallbackStore();
+        const found = (store.reactivationQueue || []).find((r) => r.id === row.id);
+        if (found) {
+          found.scheduledForUtc = effectiveSchedIso;
+          found.previewBody = rebuilt.previewBody;
+          found.waPayloadJson = rebuilt.waPayload;
+          found.contextSnapshotJson = updatedSnapshot;
+          found.updatedAtUtc = nowIso;
+          persistFallbackStore(store);
+        }
+      }
+      copyRefreshedCount += 1;
+      details.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: 2,
+        action: gapVerdict.action === "DEFER_MIN_GAP_6H" ? "RESCHEDULED_AND_REFRESHED" : "COPY_REFRESHED",
+        reason: gapVerdict.reason,
+        scheduledForUtc: effectiveSchedIso,
+        city: freshCity,
+        verifiedTotalUsd: freshClass.verifiedTotalUsd,
+      });
+    }
+  }
+
+  return {
+    evaluatedCount: t1PendingRows.length + t2Rows.length,
+    blockedRepeatT1Count,
+    cancelledConflictCount,
+    rescheduledMinGapCount,
+    copyRefreshedCount,
+    details,
+  };
+}
+
+export async function getLatestReactivationContextForSession(
+  conversationId: string
+): Promise<{
+  productFocusLabel: string | null;
+  vehicleLabel: string | null;
+  city: string | null;
+  quotedTotalUsd: number | null;
+} | null> {
+  const pool = await getPool();
+  let snap: Record<string, unknown> | null = null;
+  if (pool) {
+    const res = await pool.query<{ context_snapshot_json: Record<string, unknown> | null }>(
+      `SELECT context_snapshot_json
+         FROM milo_reactivation_queue
+        WHERE conversation_id = $1
+        ORDER BY updated_at_utc DESC, id DESC
+        LIMIT 1`,
+      [conversationId]
+    );
+    snap = res.rows[0]?.context_snapshot_json ?? null;
+  } else {
+    const store = loadFallbackStore();
+    const row = [...(store.reactivationQueue || [])]
+      .filter((r) => r.conversationId === conversationId)
+      .sort((a, b) => Date.parse(b.updatedAtUtc) - Date.parse(a.updatedAtUtc) || b.id - a.id)[0];
+    snap = row?.contextSnapshotJson ?? null;
+  }
+  if (!snap || typeof snap !== "object") return null;
+  return {
+    productFocusLabel: typeof snap.productFocusLabel === "string" ? snap.productFocusLabel : null,
+    vehicleLabel: typeof snap.vehicleLabel === "string" ? snap.vehicleLabel : null,
+    city: typeof snap.city === "string" ? snap.city : null,
+    quotedTotalUsd: typeof snap.quotedTotalUsd === "number" ? snap.quotedTotalUsd : null,
+  };
+}
+
+export async function promoteShadowPreviewToPending(
+  options: { now?: Date; env?: NodeJS.ProcessEnv; advanceSameDayHotT3?: boolean } = {}
+): Promise<{
+  evaluatedCount: number;
+  promotedToPendingCount: number;
+  heldAwaitingTemplateApprovalCount: number;
+  expiredFreeWindowCount: number;
+  cancelledCount: number;
+}> {
+  const now = options.now ?? new Date();
+  const env = options.env ?? process.env;
+  const advanceSameDayHotT3 = Boolean(options.advanceSameDayHotT3);
+  const templateApprovedInWaba = isCustomerReactivationTemplateApproved(env);
+  const pool = await getPool();
+  let shadowRows: MiloReactivationQueueRow[] = [];
+
+  if (pool) {
+    const res = await pool.query<Record<string, unknown>>(
+      `SELECT * FROM milo_reactivation_queue WHERE status = 'SHADOW_PREVIEW' ORDER BY id ASC`
+    );
+    shadowRows = res.rows.map(mapPgReactivationRow);
+  } else {
+    const store = loadFallbackStore();
+    shadowRows = (store.reactivationQueue || []).filter((r) => r.status === "SHADOW_PREVIEW");
+  }
+
+  let promotedToPendingCount = 0;
+  let heldAwaitingTemplateApprovalCount = 0;
+  let expiredFreeWindowCount = 0;
+  let cancelledCount = 0;
+
+  for (const row of shadowRows) {
+    const freshCtx = await loadConversationContextForReactivation(row.conversationId, now);
+    const freshClass = freshCtx.classificationInput
+      ? classifyConversationForReactivation(freshCtx.classificationInput)
+      : null;
+
+    if (!freshClass || freshClass.isTerminalCancel || !freshClass.eligibleForReactivation) {
+      await cancelPendingReactivationTouches(
+        row.conversationId,
+        freshClass ? `${freshClass.intentStage}:${freshClass.reason}` : "missing_context_on_promotion"
+      );
+      cancelledCount += 1;
+      continue;
+    }
+
+    // Mientras MILO_REACTIVATION_TEMPLATE_APPROVED=false, retener toques pagos (3 y 4) en SHADOW_PREVIEW
+    // sin quemarlos ni enviarlos; únicamente los toques gratuitos <24h (1 y 2) pasan a PENDING.
+    if ((row.payloadType === "template" || row.touchStep === 3 || row.touchStep === 4) && !templateApprovedInWaba) {
+      heldAwaitingTemplateApprovalCount += 1;
+      continue;
+    }
+
+    // Regla dura T4: bloquea promoción de touch_step=4 hasta que touch_step=3 cumpla DISPATCHED (+ >=96h antes de enviar)
+    if (row.touchStep === 4) {
+      const t3State = await getTouch3DispatchStateForConversation(row.conversationId);
+      if (t3State.status !== "DISPATCHED" || !t3State.dispatchedAtIso) {
+        heldAwaitingTemplateApprovalCount += 1;
+        continue;
+      }
+    }
+
+    const promo = computeShadowToPendingPromotion({
+      conversationId: row.conversationId,
+      touchStep: row.touchStep,
+      payloadType: row.payloadType,
+      lastInboundAtIso: row.lastInboundAtUtc,
+      scheduledForIso: row.scheduledForUtc,
+      now,
+    });
+
+    // En Go-Live T3 (horario diurno EC), permite adelantar a `now` toques T3 HOT programados para hoy mismo (o ya vencidos sin stagger futuro)
+    let effectivePromoSched = promo.newScheduledForUtc;
+    if (promo.newStatus === "PENDING" && row.touchStep === 3 && !isGuayaquilQuietHours(now)) {
+      const nowEc = getGuayaquilTimeParts(now);
+      const schedEc = getGuayaquilTimeParts(new Date(row.scheduledForUtc));
+      const sameEcDay =
+        schedEc.year === nowEc.year && schedEc.month === nowEc.month && schedEc.day === nowEc.day;
+      const alreadyDue = Date.parse(row.scheduledForUtc) <= now.getTime();
+      if (alreadyDue || (advanceSameDayHotT3 && row.intentStage === "HOT_CHECKOUT_STALLED" && sameEcDay)) {
+        effectivePromoSched = now.toISOString();
+      }
+    }
+
+    // Al promover T3/T4 a PENDING, regenera payload con el esquema verificado de WABA 1705632021012242 (cero #132000)
+    let refreshedPreview = row.previewBody;
+    let refreshedPayload = row.waPayloadJson;
+    let refreshedTemplateName = row.templateName;
+    if (promo.newStatus === "PENDING" && (row.touchStep === 3 || row.touchStep === 4)) {
+      const tplEnvName =
+        (row.touchStep === 4
+          ? env.MILO_REACTIVATION_DAY7_TEMPLATE_NAME || env.MILO_REACTIVATION_TEMPLATE_NAME
+          : env.MILO_REACTIVATION_TEMPLATE_NAME) || row.templateName || "milo_seguimiento_cotizacion_v1";
+      const rebuiltTpl = buildApprovedTemplatePayload({
+        customerPhone: row.customerPhone,
+        customerName: freshCtx.customer?.name ?? row.customerName,
+        touchStep: row.touchStep,
+        templateName: tplEnvName,
+        classification: freshClass,
+      });
+      refreshedPreview = rebuiltTpl.previewBody;
+      refreshedPayload = rebuiltTpl.waPayload;
+      refreshedTemplateName = rebuiltTpl.sanitizedTemplateName || tplEnvName;
+    }
+
+    if (pool) {
+      await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = $2,
+                dispatch_mode = CASE WHEN $2 = 'PENDING' THEN 'LIVE' ELSE dispatch_mode END,
+                scheduled_for_utc = $3::timestamptz,
+                cancel_reason = CASE WHEN $2 <> 'PENDING' THEN $4 ELSE NULL END,
+                template_name = COALESCE($5, template_name),
+                preview_body = $6,
+                wa_payload_json = $7::jsonb,
+                updated_at_utc = NOW()
+          WHERE id = $1`,
+        [
+          row.id,
+          promo.newStatus,
+          effectivePromoSched,
+          promo.reason,
+          refreshedTemplateName,
+          refreshedPreview,
+          JSON.stringify(refreshedPayload),
+        ]
+      );
+    } else {
+      const store = loadFallbackStore();
+      const found = (store.reactivationQueue || []).find((r) => r.id === row.id);
+      if (found) {
+        found.status = promo.newStatus;
+        if (promo.newStatus === "PENDING") found.dispatchMode = "LIVE";
+        found.scheduledForUtc = effectivePromoSched;
+        if (promo.newStatus !== "PENDING") found.cancelReason = promo.reason;
+        found.templateName = refreshedTemplateName;
+        found.previewBody = refreshedPreview;
+        found.waPayloadJson = refreshedPayload;
+        found.updatedAtUtc = now.toISOString();
+        persistFallbackStore(store);
+      }
+    }
+
+    if (promo.newStatus === "PENDING") promotedToPendingCount += 1;
+    else if (promo.newStatus === "EXPIRED_FREE_WINDOW") expiredFreeWindowCount += 1;
+    else cancelledCount += 1;
+  }
+
+  return {
+    evaluatedCount: shadowRows.length,
+    promotedToPendingCount,
+    heldAwaitingTemplateApprovalCount,
+    expiredFreeWindowCount,
+    cancelledCount,
+  };
+}
+
+export async function purgeUndispatchedShadowPreviews(): Promise<number> {
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query(
+      `DELETE FROM milo_reactivation_queue WHERE status = 'SHADOW_PREVIEW'`
+    );
+    return res.rowCount ?? 0;
+  }
+  const store = loadFallbackStore();
+  const before = (store.reactivationQueue || []).length;
+  store.reactivationQueue = (store.reactivationQueue || []).filter((r) => r.status !== "SHADOW_PREVIEW");
+  persistFallbackStore(store);
+  return before - store.reactivationQueue.length;
+}
+
+export async function seedRecentLeadsShadowPreview(
+  options: {
+    lookbackDays?: number;
+    limitSessions?: number;
+    now?: Date;
+    env?: NodeJS.ProcessEnv;
+  } = {}
+): Promise<ShadowPreviewSeedReport> {
+  const now = options.now ?? new Date();
+  const env = options.env ?? process.env;
+  const lookbackDays = Math.max(1, Math.min(30, options.lookbackDays ?? 14));
+  const limitSessions = Math.max(1, Math.min(120, options.limitSessions ?? 50));
+  const sinceIso = new Date(now.getTime() - lookbackDays * 24 * 3600_000).toISOString();
+  const dispatchMode: ReactivationDispatchMode = isReactivationLiveDispatchEnabled(env)
+    ? "LIVE"
+    : "SHADOW_PREVIEW";
+
+  let sessionIds: string[] = [];
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query<{ session_id: string }>(
+      `SELECT session_id, MAX(created_at) AS last_msg_at
+         FROM messages
+        WHERE session_id LIKE 'wa:593%'
+          AND role = 'user'
+          AND created_at >= $1::timestamptz
+        GROUP BY session_id
+        ORDER BY MAX(created_at) DESC
+        LIMIT $2`,
+      [sinceIso, limitSessions]
+    );
+    sessionIds = res.rows.map((r) => String(r.session_id));
+  } else {
+    const store = loadFallbackStore();
+    const seen = new Set<string>();
+    for (const m of [...store.messages].reverse()) {
+      if (m.role === "user" && m.sessionId.startsWith("wa:593") && m.createdAt >= sinceIso) {
+        seen.add(m.sessionId);
+        if (seen.size >= limitSessions) break;
+      }
+    }
+    sessionIds = Array.from(seen);
+  }
+
+  let eligibleConversations = 0;
+  let warmCount = 0;
+  let hotCount = 0;
+  let coldOrVendorSkipped = 0;
+  let terminalSkipped = 0;
+  let enqueuedTouchesTotal = 0;
+
+  for (const sid of sessionIds) {
+    const syncRes = await syncConversationReactivationQueue(sid, { now, env });
+    const stage = syncRes.classification?.intentStage;
+    if (stage === "WARM_PRODUCT_INTEREST") {
+      eligibleConversations += 1;
+      warmCount += 1;
+      enqueuedTouchesTotal += syncRes.enqueuedSteps.length;
+    } else if (stage === "HOT_CHECKOUT_STALLED") {
+      eligibleConversations += 1;
+      hotCount += 1;
+      enqueuedTouchesTotal += syncRes.enqueuedSteps.length;
+    } else if (stage === "COLD_BOUNCE" || !stage) {
+      coldOrVendorSkipped += 1;
+    } else {
+      terminalSkipped += 1;
+    }
+  }
+
+  const samplePreviews = await listReactivationQueueRedactedPreviews(10);
+
+  return {
+    scannedConversations: sessionIds.length,
+    eligibleConversations,
+    warmCount,
+    hotCount,
+    coldOrVendorSkipped,
+    terminalSkipped,
+    enqueuedTouchesTotal,
+    dispatchMode,
+    samplePreviews,
+  };
+}
+
+export async function listReactivationQueueRedactedPreviews(
+  limit = 10
+): Promise<ShadowPreviewItemRedacted[]> {
+  const safeLimit = Math.max(1, Math.min(30, limit));
+  const pool = await getPool();
+  let rows: MiloReactivationQueueRow[] = [];
+
+  if (pool) {
+    const res = await pool.query<Record<string, unknown>>(
+      `SELECT *
+         FROM milo_reactivation_queue
+        WHERE status IN ('SHADOW_PREVIEW', 'PENDING')
+        ORDER BY touch_step ASC, intent_score DESC, scheduled_for_utc ASC
+        LIMIT $1`,
+      [safeLimit]
+    );
+    rows = res.rows.map(mapPgReactivationRow);
+  } else {
+    const store = loadFallbackStore();
+    rows = [...(store.reactivationQueue || [])]
+      .filter((r) => r.status === "SHADOW_PREVIEW" || r.status === "PENDING")
+      .sort((a, b) => a.touchStep - b.touchStep || b.intentScore - a.intentScore)
+      .slice(0, safeLimit);
+  }
+
+  return rows.map((r) => {
+    const snap = r.contextSnapshotJson || {};
+    return {
+      conversationMasked: redactConversationId(r.conversationId),
+      touchStep: r.touchStep,
+      intentStage: r.intentStage,
+      intentScore: r.intentScore,
+      status: r.status,
+      payloadType: r.payloadType,
+      scheduledForUtc: r.scheduledForUtc,
+      lastInboundAtUtc: r.lastInboundAtUtc,
+      previewBodyRedacted: redactPreviewBody(r.previewBody),
+      city: typeof snap.city === "string" ? snap.city : null,
+      vehicleLabel: typeof snap.vehicleLabel === "string" ? snap.vehicleLabel : null,
+      quotedTotalUsd: typeof snap.quotedTotalUsd === "number" ? snap.quotedTotalUsd : null,
+    };
+  });
+}
+
+async function countPaidTemplatesDispatchedTodayEc(now: Date): Promise<number> {
+  const ec = getGuayaquilTimeParts(now);
+  const startOfEcDayUtc = makeGuayaquilDateUtc(ec.year, ec.month, ec.day, 0, 0).toISOString();
+
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query<{ cnt: string | number }>(
+      `SELECT COUNT(*)::int AS cnt
+         FROM milo_reactivation_queue
+        WHERE payload_type = 'template'
+          AND status IN ('DISPATCHED', 'COOLDOWN_30D')
+          AND dispatched_at_utc >= $1::timestamptz`,
+      [startOfEcDayUtc]
+    );
+    return Number(res.rows[0]?.cnt || 0);
+  }
+
+  const store = loadFallbackStore();
+  const minMs = Date.parse(startOfEcDayUtc);
+  return (store.reactivationQueue || []).filter(
+    (r) =>
+      r.payloadType === "template" &&
+      (r.status === "DISPATCHED" || r.status === "COOLDOWN_30D") &&
+      r.dispatchedAtUtc &&
+      Date.parse(r.dispatchedAtUtc) >= minMs
+  ).length;
+}
+
+async function defaultSendWhatsAppGraphPayload(
+  waPayload: Record<string, unknown>,
+  env: NodeJS.ProcessEnv
+): Promise<{ ok: boolean; status: number; errorText?: string }> {
+  const token = (env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN || "").trim();
+  const phoneId = (env.WHATSAPP_PHONE_NUMBER_ID || META_CONFIG.phoneNumberId247 || "").trim();
+  if (!token || !phoneId) {
+    return { ok: false, status: 0, errorText: "missing_wa_credentials" };
+  }
+  const resp = await fetch(`https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(waPayload),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!resp.ok) {
+    const errText = (await resp.text().catch(() => "")).slice(0, 240);
+    return { ok: false, status: resp.status, errorText: errText };
+  }
+  return { ok: true, status: resp.status };
+}
+
+export interface ReactivationWorkerBatchResult {
+  liveDispatchEnabled: boolean;
+  dispatchMode: ReactivationDispatchMode;
+  claimedCount: number;
+  dispatchedLiveCount: number;
+  keptShadowPreviewCount: number;
+  cancelledByEventCount: number;
+  expiredFreeWindowCount: number;
+  skippedNoTemplateCount: number;
+  deferredCount: number;
+  failedCount: number;
+  paidTemplatesDispatchedToday: number;
+  maxPaidTemplatesPerDay: number;
+  processedItems: Array<{
+    id: number;
+    conversationMasked: string;
+    touchStep: ReactivationTouchStep;
+    action: string;
+    reason: string;
+    finalStatus: ReactivationQueueStatus;
+  }>;
+}
+
+/**
+ * Worker Serverless-Safe (`FOR UPDATE SKIP LOCKED`) + Re-verificación `1ms` pre-Graph API.
+ */
+export async function claimAndProcessReactivationBatch(
+  options: {
+    batchSize?: number;
+    now?: Date;
+    env?: NodeJS.ProcessEnv;
+    sendGraphFn?: (
+      waPayload: Record<string, unknown>,
+      env: NodeJS.ProcessEnv
+    ) => Promise<{ ok: boolean; status: number; errorText?: string }>;
+  } = {}
+): Promise<ReactivationWorkerBatchResult> {
+  const now = options.now ?? new Date();
+  const nowIso = now.toISOString();
+  const env = options.env ?? process.env;
+  const batchSize = Math.max(1, Math.min(25, options.batchSize ?? 12));
+  const liveEnabled = isReactivationLiveDispatchEnabled(env);
+  const dispatchMode: ReactivationDispatchMode = liveEnabled ? "LIVE" : "SHADOW_PREVIEW";
+  const maxPaidTemplatesPerDay = resolveMaxPaidTemplatesPerDay(env);
+  const templateApprovedInWaba = isCustomerReactivationTemplateApproved(env);
+  const sendGraph = options.sendGraphFn ?? defaultSendWhatsAppGraphPayload;
+
+  // Guardia Horaria Dura en Worker: aborta cualquier despacho en vivo durante Quiet Hours (20:30–08:30 EC)
+  if (liveEnabled && isGuayaquilQuietHours(now)) {
+    return {
+      liveDispatchEnabled: liveEnabled,
+      dispatchMode,
+      claimedCount: 0,
+      dispatchedLiveCount: 0,
+      keptShadowPreviewCount: 0,
+      cancelledByEventCount: 0,
+      expiredFreeWindowCount: 0,
+      skippedNoTemplateCount: 0,
+      deferredCount: 0,
+      failedCount: 0,
+      paidTemplatesDispatchedToday: await countPaidTemplatesDispatchedTodayEc(now),
+      maxPaidTemplatesPerDay,
+      processedItems: [],
+    };
+  }
+
+  let paidTemplatesToday = await countPaidTemplatesDispatchedTodayEc(now);
+  let claimedRows: MiloReactivationQueueRow[] = [];
+
+  const pool = await getPool();
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const targetStatuses = liveEnabled ? ["PENDING"] : ["SHADOW_PREVIEW", "PENDING"];
+      const claimRes = await client.query<Record<string, unknown>>(
+        `WITH due AS (
+           SELECT q_in.id
+             FROM milo_reactivation_queue q_in
+            WHERE (
+                    (q_in.status = ANY($1::text[]) AND q_in.scheduled_for_utc <= $2::timestamptz)
+                    OR
+                    (q_in.status = 'PROCESSING' AND q_in.claimed_at_utc < ($2::timestamptz - INTERVAL '5 minutes'))
+                  )
+              AND (
+                    q_in.touch_step <> 4
+                    OR EXISTS (
+                      SELECT 1
+                        FROM milo_reactivation_queue t3
+                       WHERE t3.conversation_id = q_in.conversation_id
+                         AND t3.touch_step = 3
+                         AND t3.status = 'DISPATCHED'
+                         AND t3.dispatched_at_utc IS NOT NULL
+                         AND t3.dispatched_at_utc <= ($2::timestamptz - INTERVAL '96 hours')
+                    )
+                  )
+            ORDER BY
+              CASE WHEN touch_step IN (1, 2) THEN 0 ELSE 1 END ASC,
+              CASE WHEN touch_step IN (3, 4) THEN intent_score ELSE 0 END DESC,
+              CASE WHEN touch_step IN (3, 4) AND intent_stage = 'HOT_CHECKOUT_STALLED' THEN 0 ELSE 1 END ASC,
+              intent_score DESC,
+              scheduled_for_utc ASC,
+              id ASC
+            LIMIT $3
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE milo_reactivation_queue q
+            SET status = CASE WHEN $4::boolean THEN 'PROCESSING' ELSE q.status END,
+                claimed_at_utc = $2::timestamptz,
+                updated_at_utc = NOW()
+           FROM due
+          WHERE q.id = due.id
+          RETURNING q.*`,
+        [targetStatuses, nowIso, batchSize, liveEnabled]
+      );
+      await client.query("COMMIT");
+      // Re-ordenar tras RETURNING (Postgres UPDATE..FROM no preserva ORDER BY de la CTE)
+      // para garantizar que toques pagos (3,4) consuman el tope diario en orden estricto intent_score DESC.
+      claimedRows = claimRes.rows.map(mapPgReactivationRow).sort(compareReactivationRowsForClaim);
+    } catch (txErr) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+  } else {
+    const store = loadFallbackStore();
+    const due = (store.reactivationQueue || [])
+      .filter((r) => {
+        const isStatusEligible = liveEnabled
+          ? r.status === "PENDING"
+          : r.status === "PENDING" || r.status === "SHADOW_PREVIEW";
+        const isClaimable =
+          isStatusEligible &&
+          Date.parse(r.scheduledForUtc) <= now.getTime();
+        const isStaleProcessing =
+          r.status === "PROCESSING" &&
+          r.claimedAtUtc &&
+          Date.parse(r.claimedAtUtc) < now.getTime() - 5 * 60_000;
+        return isClaimable || Boolean(isStaleProcessing);
+      })
+      .sort(compareReactivationRowsForClaim)
+      .slice(0, batchSize);
+
+    for (const r of due) {
+      if (liveEnabled) r.status = "PROCESSING";
+      r.claimedAtUtc = nowIso;
+      r.updatedAtUtc = nowIso;
+    }
+    if (due.length > 0) persistFallbackStore(store);
+    claimedRows = due.map((r) => ({ ...r }));
+  }
+
+  const result: ReactivationWorkerBatchResult = {
+    liveDispatchEnabled: liveEnabled,
+    dispatchMode,
+    claimedCount: claimedRows.length,
+    dispatchedLiveCount: 0,
+    keptShadowPreviewCount: 0,
+    cancelledByEventCount: 0,
+    expiredFreeWindowCount: 0,
+    skippedNoTemplateCount: 0,
+    deferredCount: 0,
+    failedCount: 0,
+    paidTemplatesDispatchedToday: paidTemplatesToday,
+    maxPaidTemplatesPerDay,
+    processedItems: [],
+  };
+
+  async function finalizeRow(
+    rowId: number,
+    updates: {
+      status: ReactivationQueueStatus;
+      scheduledForUtc?: string;
+      dispatchedAtUtc?: string | null;
+      cancelledAtUtc?: string | null;
+      cancelReason?: string | null;
+      lastError?: string | null;
+      waHttpStatus?: number | null;
+      dispatchMode?: ReactivationDispatchMode;
+    }
+  ): Promise<void> {
+    if (pool) {
+      await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = $2,
+                scheduled_for_utc = COALESCE($3::timestamptz, scheduled_for_utc),
+                dispatched_at_utc = COALESCE($4::timestamptz, dispatched_at_utc),
+                cancelled_at_utc = COALESCE($5::timestamptz, cancelled_at_utc),
+                cancel_reason = COALESCE($6, cancel_reason),
+                last_error = $7,
+                wa_http_status = COALESCE($8, wa_http_status),
+                dispatch_mode = COALESCE($9, dispatch_mode),
+                updated_at_utc = NOW()
+          WHERE id = $1`,
+        [
+          rowId,
+          updates.status,
+          updates.scheduledForUtc ?? null,
+          updates.dispatchedAtUtc ?? null,
+          updates.cancelledAtUtc ?? null,
+          updates.cancelReason ?? null,
+          updates.lastError ?? null,
+          updates.waHttpStatus ?? null,
+          updates.dispatchMode ?? null,
+        ]
+      );
+      return;
+    }
+    const store = loadFallbackStore();
+    const found = (store.reactivationQueue || []).find((r) => r.id === rowId);
+    if (found) {
+      found.status = updates.status;
+      if (updates.scheduledForUtc) found.scheduledForUtc = updates.scheduledForUtc;
+      if (updates.dispatchedAtUtc !== undefined) found.dispatchedAtUtc = updates.dispatchedAtUtc;
+      if (updates.cancelledAtUtc !== undefined) found.cancelledAtUtc = updates.cancelledAtUtc;
+      if (updates.cancelReason !== undefined) found.cancelReason = updates.cancelReason;
+      if (updates.lastError !== undefined) found.lastError = updates.lastError;
+      if (updates.waHttpStatus !== undefined) found.waHttpStatus = updates.waHttpStatus;
+      if (updates.dispatchMode) found.dispatchMode = updates.dispatchMode;
+      found.updatedAtUtc = nowIso;
+      persistFallbackStore(store);
+    }
+  }
+
+  // Re-verificación fresca 1ms antes de enviar cada fila
+  for (const row of claimedRows) {
+    const freshCtx = await loadConversationContextForReactivation(row.conversationId, now);
+    const freshClass: ConversationClassificationResult = freshCtx.classificationInput
+      ? classifyConversationForReactivation(freshCtx.classificationInput)
+      : {
+          conversationId: row.conversationId,
+          intentStage: "COLD_BOUNCE",
+          intentScore: 0,
+          eligibleForReactivation: false,
+          isTerminalCancel: true,
+          reason: "missing_conversation_context",
+          detectedOptOutPhrase: null,
+          inferredModality: "unconfirmed",
+          productFocusLabel: "",
+          verifiedTotalUsd: null,
+          verifiedSkus: [],
+          needsVehicleOrSpecConfirmation: true,
+          priceOmittedReason: "missing_conversation_context",
+          frictionHint: "vehicle_confirmation",
+        };
+
+    const rollingStats = await getRolling24hReactivationStats(row.conversationId, now);
+    const touch3State =
+      row.touchStep === 4 ? await getTouch3DispatchStateForConversation(row.conversationId) : null;
+
+    const verdict = verifyTouchImmediatelyBeforeSend({
+      touchStep: row.touchStep,
+      payloadType: row.payloadType,
+      templateName: row.templateName,
+      queuedLastInboundAtIso: row.lastInboundAtUtc,
+      currentCustomerLastInboundAtIso: freshCtx.customer?.lastInboundAt ?? null,
+      touch1SentOrScheduledAtIso: rollingStats.touch1AnchorIso,
+      touch3Status: touch3State?.status ?? null,
+      touch3DispatchedAtIso: touch3State?.dispatchedAtIso ?? null,
+      windowDeadlineIso: row.windowDeadlineUtc,
+      dispatchedCountLast24h: rollingStats.dispatchedCountLast24h,
+      lastDispatchedAtIso: rollingStats.lastDispatchedAtIso,
+      latestUserMessageAtIso: freshCtx.latestUserMessageAtIso,
+      latestUserMessageText: freshCtx.latestUserMessageText,
+      classificationNow: freshClass,
+      paidTemplatesDispatchedToday: paidTemplatesToday,
+      maxPaidTemplatesPerDay,
+      liveDispatchEnabled: liveEnabled,
+      templateApprovedInWaba,
+      now,
+    });
+
+    if (verdict.action === "CANCEL_BY_EVENT") {
+      if (
+        verdict.reason === "min_gap_6h_window_conflict" ||
+        verdict.reason === "t1_blocked_already_dispatched_24h"
+      ) {
+        // Solo cancela la fila afectada (T1 repetido o T2 en conflicto 6h), preservando los demás pasos válidos
+        const finalSt: ReactivationQueueStatus =
+          verdict.reason === "t1_blocked_already_dispatched_24h" && row.dispatchedAtUtc
+            ? "DISPATCHED"
+            : "CANCELLED_BY_EVENT";
+        await finalizeRow(row.id, {
+          status: finalSt,
+          cancelledAtUtc: finalSt === "CANCELLED_BY_EVENT" ? nowIso : null,
+          cancelReason: verdict.reason,
+        });
+      } else {
+        await cancelPendingReactivationTouches(row.conversationId, verdict.reason);
+      }
+      result.cancelledByEventCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: verdict.action,
+        reason: verdict.reason,
+        finalStatus: "CANCELLED_BY_EVENT",
+      });
+      continue;
+    }
+
+    if (verdict.action === "KEEP_SHADOW_PREVIEW") {
+      await finalizeRow(row.id, {
+        status: "SHADOW_PREVIEW",
+        dispatchMode: "SHADOW_PREVIEW",
+        lastError: null,
+      });
+      result.keptShadowPreviewCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: verdict.action,
+        reason: verdict.reason,
+        finalStatus: "SHADOW_PREVIEW",
+      });
+      continue;
+    }
+
+    if (verdict.action === "EXPIRE_FREE_WINDOW") {
+      await finalizeRow(row.id, {
+        status: "EXPIRED_FREE_WINDOW",
+        cancelReason: verdict.reason,
+      });
+      result.expiredFreeWindowCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: verdict.action,
+        reason: verdict.reason,
+        finalStatus: "EXPIRED_FREE_WINDOW",
+      });
+      continue;
+    }
+
+    if (verdict.action === "SKIP_NO_APPROVED_TEMPLATE") {
+      const nextStatus: ReactivationQueueStatus =
+        row.touchStep === 4 ? "COOLDOWN_30D" : "SKIPPED_OUTSIDE_24H_NO_TEMPLATE";
+      await finalizeRow(row.id, {
+        status: nextStatus,
+        cancelReason: verdict.reason,
+      });
+      result.skippedNoTemplateCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: verdict.action,
+        reason: verdict.reason,
+        finalStatus: nextStatus,
+      });
+      continue;
+    }
+
+    if (
+      verdict.action === "DEFER_QUIET_HOURS" ||
+      verdict.action === "DEFER_MIN_GAP_6H" ||
+      verdict.action === "DEFER_TOUCH4_PREREQUISITE" ||
+      verdict.action === "DEFER_FINOPS_DAILY_CAP"
+    ) {
+      await finalizeRow(row.id, {
+        status: "PENDING",
+        scheduledForUtc: verdict.nextScheduledForUtc,
+        cancelReason: verdict.reason,
+      });
+      result.deferredCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: verdict.action,
+        reason: verdict.reason,
+        finalStatus: "PENDING",
+      });
+      continue;
+    }
+
+    // DISPATCH_LIVE: llamada real a WhatsApp Cloud API
+    const sendRes = await sendGraph(row.waPayloadJson, env);
+    if (sendRes.ok) {
+      const finalStatus: ReactivationQueueStatus =
+        row.touchStep === 4 ? "COOLDOWN_30D" : "DISPATCHED";
+      await finalizeRow(row.id, {
+        status: finalStatus,
+        dispatchMode: "LIVE",
+        dispatchedAtUtc: nowIso,
+        waHttpStatus: sendRes.status,
+        lastError: null,
+      });
+      if (row.payloadType === "template") {
+        paidTemplatesToday += 1;
+      }
+      // Tras despachar T3, alinea T4 existente a >= T3_dispatched + 96h (fuera de Quiet Hours)
+      if (row.touchStep === 3) {
+        let minT4Date = new Date(now.getTime() + MIN_TOUCH3_TO_TOUCH4_GAP_MS);
+        if (isGuayaquilQuietHours(minT4Date)) {
+          const ecT4 = getGuayaquilTimeParts(minT4Date);
+          const dayOffset = ecT4.minutesOfDay >= EC_DAYTIME_END_MINUTES ? 1 : 0;
+          minT4Date = makeGuayaquilDateUtc(ecT4.year, ecT4.month, ecT4.day + dayOffset, 9, 15);
+        }
+        const minT4Iso = minT4Date.toISOString();
+        if (pool) {
+          await pool.query(
+            `UPDATE milo_reactivation_queue
+                SET scheduled_for_utc = GREATEST(scheduled_for_utc, $2::timestamptz),
+                    updated_at_utc = NOW()
+              WHERE conversation_id = $1
+                AND touch_step = 4
+                AND status IN ('SHADOW_PREVIEW', 'PENDING')`,
+            [row.conversationId, minT4Iso]
+          );
+        }
+      }
+      await insertMessage({
+        sessionId: row.conversationId,
+        channel: "whatsapp",
+        role: "assistant",
+        content: row.previewBody,
+        intentTag: `milo_reactivation_touch_${row.touchStep}`,
+      });
+      result.dispatchedLiveCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: "DISPATCH_LIVE",
+        reason: "sent_ok",
+        finalStatus,
+      });
+    } else {
+      await finalizeRow(row.id, {
+        status: "FAILED",
+        dispatchMode: "LIVE",
+        waHttpStatus: sendRes.status,
+        lastError: sendRes.errorText || `http_${sendRes.status}`,
+      });
+      result.failedCount += 1;
+      result.processedItems.push({
+        id: row.id,
+        conversationMasked: redactConversationId(row.conversationId),
+        touchStep: row.touchStep,
+        action: "DISPATCH_LIVE_FAILED",
+        reason: sendRes.errorText || `http_${sendRes.status}`,
+        finalStatus: "FAILED",
+      });
+    }
+  }
+
+  result.paidTemplatesDispatchedToday = paidTemplatesToday;
+  return result;
+}
+
+export async function getReactivationQueueSummary(): Promise<{
+  storageMode: "postgres" | "local_fallback";
+  byStatusAndStep: Array<{ status: string; touchStep: number; intentStage: string; count: number }>;
+}> {
+  const pool = await getPool();
+  if (pool) {
+    const res = await pool.query<Record<string, unknown>>(
+      `SELECT status, touch_step, intent_stage, COUNT(*)::int AS cnt
+         FROM milo_reactivation_queue
+        GROUP BY status, touch_step, intent_stage
+        ORDER BY touch_step ASC, status ASC`
+    );
+    return {
+      storageMode: "postgres",
+      byStatusAndStep: res.rows.map((r) => ({
+        status: String(r.status),
+        touchStep: Number(r.touch_step),
+        intentStage: String(r.intent_stage),
+        count: Number(r.cnt),
+      })),
+    };
+  }
+
+  const store = loadFallbackStore();
+  const map = new Map<string, { status: string; touchStep: number; intentStage: string; count: number }>();
+  for (const r of store.reactivationQueue || []) {
+    const key = `${r.status}:${r.touchStep}:${r.intentStage}`;
+    const cur = map.get(key) || { status: r.status, touchStep: r.touchStep, intentStage: r.intentStage, count: 0 };
+    cur.count += 1;
+    map.set(key, cur);
+  }
+  return {
+    storageMode: "local_fallback",
+    byStatusAndStep: Array.from(map.values()),
+  };
 }

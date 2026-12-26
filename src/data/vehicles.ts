@@ -481,13 +481,25 @@ export const VEHICLE_DATABASE: VehicleMake[] = [
     make: "Volkswagen / Renault",
     models: [
       {
-        model: "Volkswagen Amarok / Gol / Jetta / Bora",
+        model: "Volkswagen Amarok / Jetta / Bora",
         years: [2008, 2012, 2016, 2020, 2024],
-        engines: ["2.0L BiTDI Turbo Diésel", "1.6L 8V MSI Gasolina", "2.0L TSI / 2.5L 5-Cilindros"],
+        engines: ["2.0L BiTDI Turbo Diésel", "2.0L TSI / 2.5L 5-Cilindros"],
         recommendedCategories: {
           baterias: ["0277B6548"],
           lubricantes: ["LP-LUR-008", "LP-LUR-014", "LP-LUR-038"],
           filtros: ["AA-5827", "LP-FIL-058", "078AO-2870", "080AOE-9496ST", "078AC-30020", "078AFP-079"],
+          refrigerantes: ["LP-LUR-002", "LP-LUR-003", "LP-LUR-004"],
+          aditivos: ["LP-MAN-002", "LP-MAN-003", "LP-MAN-004"]
+        }
+      },
+      {
+        model: "Volkswagen Gol (1.6 / 1.8)",
+        years: [2008, 2009, 2010, 2011, 2012, 2013, 2014],
+        engines: ["1.6L 8V Power / MSI Gasolina", "1.8L AP Gasolina"],
+        recommendedCategories: {
+          baterias: ["02742HPIS4", "03042-HP", "03042-HP-I", "03034-HP"],
+          lubricantes: ["LP-LUR-008", "LP-LUR-014", "LP-LUR-038"],
+          filtros: ["078AO-2870", "080AO-2870ST", "AA-5827", "078AFP-079"],
           refrigerantes: ["LP-LUR-002", "LP-LUR-003", "LP-LUR-004"],
           aditivos: ["LP-MAN-002", "LP-MAN-003", "LP-MAN-004"]
         }
@@ -526,9 +538,21 @@ export const VEHICLE_DATABASE: VehicleMake[] = [
         years: [2017, 2020, 2023, 2025],
         engines: ["1.5L Acteco VVT", "1.5L Turbo SQRE4T15C"],
         recommendedCategories: {
-          baterias: ["02724HPIS4", "02724HPS4", "02742FES3"],
+          baterias: ["02724HPIS4", "02724HPS4", "03042-HP", "02742HPIS4"],
           lubricantes: ["LP-LUR-009", "LP-LUR-010", "LP-LUR-011"],
           filtros: ["AA-9123", "AA-9124", "080AO-3614ST", "080AC- 4418", "078AFP-079"],
+          refrigerantes: ["LP-LUR-002", "LP-LUR-003", "LP-LUR-004"],
+          aditivos: ["LP-MAN-002", "LP-MAN-003", "LP-MAN-004"]
+        }
+      },
+      {
+        model: "Chery Tiggo 7 Pro (1.5T)",
+        years: [2020, 2021, 2022, 2023, 2024, 2025],
+        engines: ["1.5L Turbo SQRE4T15C Gasolina"],
+        recommendedCategories: {
+          baterias: ["02742HPIS4", "03042-HP", "03042-HP-I", "02724HPS4", "02724HPIS4"],
+          lubricantes: ["LP-LUR-010", "LP-LUR-011", "LP-LUR-012", "LP-LUR-013"],
+          filtros: ["080AO-3614ST", "AA-9123", "078AFP-079"],
           refrigerantes: ["LP-LUR-002", "LP-LUR-003", "LP-LUR-004"],
           aditivos: ["LP-MAN-002", "LP-MAN-003", "LP-MAN-004"]
         }

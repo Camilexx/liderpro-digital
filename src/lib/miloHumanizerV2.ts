@@ -17,6 +17,28 @@
  * Sin dependencias de Next.js: importable directamente desde `node --test` (Node >= 22.18).
  */
 
+import type { AutomotiveVisionAnalysis } from "@/lib/miloVisionEngine";
+
+const LOCAL_COUNTER_RESERVATION_QUESTION =
+  "¿Te lo dejo separado en mostrador de Vía al Carmen a tu nombre para hoy o mañana? Dime a qué hora aproximada pasas.";
+
+function buildLocalCounterReservationReply(params: {
+  vehicleLabel?: string | null;
+  productLabel?: string | null;
+  quotedTotalUsd?: number | null;
+}): string {
+  const hasQuote = typeof params.quotedTotalUsd === "number" && Number.isFinite(params.quotedTotalUsd) && params.quotedTotalUsd > 0;
+  if (hasQuote) {
+    const vehTxt = params.vehicleLabel ? ` para tu ${params.vehicleLabel}` : "";
+    const prodTxt = params.productLabel || "tu repuesto exacto";
+    return `${prodTxt}${vehTxt} sale $${Number(params.quotedTotalUsd).toFixed(2)} c/IVA con chequeo de alternador e instalación gratis en nuestro local de Vía al Carmen (frente a la gasolinera). ${LOCAL_COUNTER_RESERVATION_QUESTION}`;
+  }
+  return (
+    "Estamos en Pedernales (Vía al Carmen, frente a la gasolinera) y hacemos chequeo de alternador e instalación gratis en local. " +
+    "Dime marca, modelo y año de tu vehículo para darte el precio exacto y dejártelo separado en mostrador."
+  );
+}
+
 export const MAX_BUBBLE_CHARS = 280;
 export const MAX_BUBBLES_PER_TURN = 1;
 export const FREE_SHIPPING_THRESHOLD_USD = 35.0;
@@ -33,6 +55,7 @@ export type TwoStageImageCategory = "FOTO_PRODUCTO_REPUESTO" | "COMPROBANTE_TRAN
 
 export interface CatalogPricingRow {
   sku: string;
+  slug?: string;
   brand?: string;
   category?: string;
   name: string;
@@ -52,6 +75,8 @@ export interface OrderLineSpec {
   unitPriceUsd: number;
 }
 
+export type BatteryGroupCode = "N40" | "NS40" | "NS60" | "G65" | "G66" | "G31_SHD" | "N100" | "G27" | "G24" | "G42";
+
 export interface MiloHumanizerState {
   ciudad_entrega: string | null;
   tipo_motor_combustible: MotorFuelType | null;
@@ -64,6 +89,7 @@ export interface MiloHumanizerState {
   litros_totales: number | null;
   viscosidad: string | null;
   marca_solicitada: string | null;
+  marca_no_manejada?: string | null;
   flete_cotizado: string | null;
   ctwa_clid: string | null;
   ad_id: string | null;
@@ -75,6 +101,7 @@ export interface MiloHumanizerState {
   battery_brand: "ecuador" | "bosch" | null;
   battery_qty?: number;
   battery_amp_requested?: number | null;
+  battery_group_code?: BatteryGroupCode | null;
   battery_trade_in?: boolean | null;
   qty_15w40: number;
   qty_10w40: number;
@@ -117,6 +144,7 @@ export interface HumanizerTurnResult {
   maxBubbleChars: number;
   quotedTotalUsd: number | null;
   skusUsed: string[];
+  webUrl: string | null;
   intentTag: string;
   escalated: boolean;
   escalationPacket: HumanizerEscalationPacket | null;
@@ -203,6 +231,7 @@ const VEHICLE_PATTERNS: Array<{
   { rx: /\baccent\b|\bcreta\b/i, label: "Hyundai", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\bgrand\s*vitara\b|\bvitara\b|\bswift\b|\bbaleno\b/i, label: "Suzuki", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\bcr[\s-]?v\b|\bcivic\b|\bhr[\s-]?v\b/i, label: "Honda", defaultFuel: "gasolina", defaultLiters: 5 },
+  { rx: /\btiggo\s*7(?:\s*pro(?:\s*max)?)?\b/i, label: "Chery Tiggo 7 Pro 1.5T", defaultFuel: "gasolina", defaultLiters: 5 },
   { rx: /\btiggo\b/i, label: "Chery Tiggo", defaultFuel: "gasolina", defaultLiters: 5 },
   { rx: /\bsail\b/i, label: "Chevrolet Sail", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\baveo\b|\bspark\b|\bonix\b|\btracker\b|\bgroove\b/i, label: "Chevrolet", defaultFuel: "gasolina", defaultLiters: 4 },
@@ -255,6 +284,7 @@ export function createEmptyHumanizerState(
     litros_totales: initial?.litros_totales ?? null,
     viscosidad: initial?.viscosidad ?? null,
     marca_solicitada: initial?.marca_solicitada ?? null,
+    marca_no_manejada: initial?.marca_no_manejada ?? null,
     flete_cotizado: initial?.flete_cotizado ?? null,
     ctwa_clid: initial?.ctwa_clid ?? null,
     ad_id: initial?.ad_id ?? null,
@@ -266,6 +296,7 @@ export function createEmptyHumanizerState(
     battery_brand: initial?.battery_brand ?? null,
     battery_qty: typeof initial?.battery_qty === "number" && initial.battery_qty >= 1 ? initial.battery_qty : 1,
     battery_amp_requested: typeof initial?.battery_amp_requested === "number" ? initial.battery_amp_requested : null,
+    battery_group_code: initial?.battery_group_code ?? null,
     battery_trade_in: typeof initial?.battery_trade_in === "boolean" ? initial.battery_trade_in : null,
     qty_15w40: Number(initial?.qty_15w40 || 0),
     qty_10w40: Number(initial?.qty_10w40 || 0),
@@ -538,6 +569,119 @@ const FAKE_TRACKING_OR_DISPATCH_RX =
  *     (ej. "Perfecto, Emerson." -> reconstruye resumen de pedido + total exacto c/IVA + paso único).
  *  3) PROHIBIDO reiniciar saludo de bienvenida en frío cuando turnCount >= 2.
  */
+export function toAsciiSlugSegment(rawSlug: string): string {
+  return String(rawSlug || "")
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9/_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+/**
+ * Fuerza URLs ASCII puras en cualquier enlace `liderpropedernales.com` (ej. `baterias-ecuador`, cero `baterías`).
+ */
+export function sanitizeWebUrlsAscii(text: string): string {
+  return String(text || "").replace(
+    /(?:https?:\/\/)?(?:www\.)?liderpropedernales\.com\/[^\s)\],;!?"]+/gi,
+    (url) =>
+      url
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/%C3%AD/gi, "i")
+        .replace(/%C3%A1/gi, "a")
+        .replace(/%C3%A9/gi, "e")
+        .replace(/%C3%B3/gi, "o")
+        .replace(/%C3%BA/gi, "u")
+        .replace(/%C3%B1/gi, "n")
+  );
+}
+
+export function isPurePoliteThanksMessage(text: string): boolean {
+  const clean = String(text || "").trim();
+  if (!clean || clean.length > 90) return false;
+  if (/\?|\$\d|\d\s*(?:litros?|galon|caneca|ah|amp|bater)/i.test(clean)) return false;
+  return /^(?:[¡!]?\s*)?(?:ok(?:i|ey|ay)?|listo|perfecto|entendido|ch[eé]vere|excelente|genial|muy\s+bien|dale|bien|bueno|ya\s+listo|est[aá]\s+bien)?[\s,!.]*(?:muchas?\s+|mil\s+|un\s+mill[oó]n\s+de\s+)?gracias(?:\s+(?:por\s+(?:la\s+|su\s+|tu\s+)?(?:informaci[oó]n|info|ayuda|atenci[oó]n|dato|cotizaci[oó]n|respuesta)|de\s+todas\s+maneras|igual|amigo|milo))?[\s!.,🙏👍👌😊]*$/i.test(
+    clean
+  );
+}
+
+/**
+ * Detecta rechazo suave de cierre (`wa:****9641`: "No tiene gracias", "No tienen gracias", "No hay gracias", "No gracias")
+ * para cerrar con cortesía SIN repetir cotizaciones previas y cancelar toques automáticos.
+ */
+export function isSoftDeclineMessage(text: string): boolean {
+  const clean = String(text || "").trim();
+  if (!clean || clean.length > 100) return false;
+  const ascii = clean
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  return (
+    /\bno\s+(?:tiene[ns]?|hay|me\s+sirve)\s*,?\s*gracias\b/.test(ascii) ||
+    /\bno\s+gracias\b/.test(ascii) ||
+    /\bno\s+es\s+lo\s+que\s+busco\b/.test(ascii)
+  );
+}
+
+const BATTERY_FRESHNESS_OR_WARRANTY_RX =
+  /\b(de\s+qu[eé]\s+a[ñn]o\s+son|qu[eé]\s+a[ñn]o\s+(?:son|vienen|tienen|es\s+la\s+bater[ií]a)|a[ñn]os?\s+pasados?|fecha\s+de\s+fabricaci[oó]n|lote\s+(?:fresco|reciente|nuevo)|stock\s+viejo|garant[ií]a|resuelv\w*\s+la\s+garant[ií]a)\b/i;
+
+export function hasBrokenLiterArithmetic(text: string): boolean {
+  const s = String(text || "");
+  if (/\b(?:2\.215|3\.785)\s*l\b/i.test(s)) return true;
+  // Detecta error grave tipo "$46.50 el litro" / "$38.50 por litro" en aceite de motor
+  const perLiterMatches = s.matchAll(/\$\s*(\d+(?:\.\d{1,2})?)\s*(?:el\s+litro|por\s+litro|\/\s*l\b|\/\s*litro)/gi);
+  for (const m of perLiterMatches) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val >= 25) return true;
+  }
+  return false;
+}
+
+export function detectCityOnlyMessage(rawText: string): string | null {
+  const clean = String(rawText || "").trim();
+  if (!clean || clean.length > 55) return null;
+  const ascii = clean
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[¡!¿?.,;:()[\]"']/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!ascii) return null;
+  // Si menciona producto, vehículo, viscosidad, amperaje o año, no es respuesta solo-ciudad
+  if (
+    /\b(aceite|bateria|baterias|filtro|combo|kit|litro|litros|galon|caneca|precio|cuanto|cuesta|vale|amp|ah|ap|n40|ns40|ns60|shd|bosch|ecuador|mannol|mobil|valvoline|amalie|kendall|dmax|hilux|sail|aveo|spark|sportage|tucson|montero|ranger|frontier|l200|corolla|yaris|vitara|tiggo|hino)\b|\d{2,4}/i.test(
+      ascii
+    )
+  ) {
+    return null;
+  }
+  const stripped = ascii
+    .replace(
+      /^(?:hola\s+|buen(?:os|as)\s+(?:dias|tardes|noches)\s+)?(?:(?:yo\s+)?(?:soy|estoy|vivo|me\s+encuentro|es|seria|envio|enviar|despacho)\s+)?(?:en\s+|de\s+|desde\s+|para\s+|a\s+|hacia\s+)?(?:la\s+ciudad\s+de\s+|ciudad\s+de\s+|canton\s+)?/i,
+      ""
+    )
+    .replace(/\s+(?:por\s+favor|porfa|pf|gracias|ecuador)$/i, "")
+    .trim();
+  if (!stripped) return null;
+  for (const [token, canonical] of ECUADOR_CITIES) {
+    const tokenAscii = token
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+    if (stripped === tokenAscii) {
+      return canonical;
+    }
+  }
+  return null;
+}
+
 export function validateAndRepairClosingReply(params: {
   reply: string;
   userMessage: string;
@@ -546,6 +690,7 @@ export function validateAndRepairClosingReply(params: {
   turnCount?: number;
   orderCreated?: boolean;
   comprobanteRecibido?: boolean;
+  escalatedToHuman?: boolean;
   isPedernalesLocal?: boolean;
   quotedTotalUsd?: number | null;
   itemSummary?: string | null;
@@ -624,6 +769,37 @@ export function validateAndRepairClosingReply(params: {
       reasons.push("stripped_turn2_greeting_reset");
       out = strippedGreeting.charAt(0).toUpperCase() + strippedGreeting.slice(1);
     }
+  }
+
+  // 4. Fuerza URLs ASCII sin tildes (`baterias-ecuador`, cero `baterías`)
+  const asciiUrlOut = sanitizeWebUrlsAscii(out);
+  if (asciiUrlOut !== out) {
+    reasons.push("sanitized_non_ascii_web_url");
+    out = asciiUrlOut;
+  }
+
+  // 5. Candado Anti-Punto-Muerto en Cotizaciones (`wa:****1745`):
+  // Ninguna respuesta con precio cotizado puede cerrar en punto final sin pregunta de avance/CTA,
+  // EXCEPTO cuando la sesión está en comprobante en revisión, orden cerrada o escalamiento humano.
+  const isTerminalNonQuestion =
+    Boolean(params.orderCreated) ||
+    Boolean(params.comprobanteRecibido) ||
+    Boolean(params.escalatedToHuman) ||
+    stage === "pedido_confirmado" ||
+    stage === "escalamiento_humano" ||
+    /comprobante\s+recibido|paso\s+ahora\s+mismo\s+a\s+verificaci[oó]n|en\s+revisi[oó]n|pas[eé]\s+tu\s+(?:detalle|caso|consulta)\s+a\s+(?:nuestro\s+)?asesor|asesor\s+de\s+l[ií]derpro|atender[aá]\s+personalmente|no\s+enviaremos\s+m[aá]s\s+recordatorios|no\s+te\s+enviaremos\s+m[aá]s\s+recordatorios|liberamos\s+la\s+reserva|transfiere\s+a\s+banco\s+pichincha|env[ií]ame\s+tu\s+ruc/i.test(
+      out
+    );
+  if (/\$\s*\d/.test(out) && !out.includes("?") && !isTerminalNonQuestion) {
+    const ctaQ = params.isPedernalesLocal
+      ? "¿Retiras en Vía al Carmen o domicilio?"
+      : "¿A qué ciudad la enviamos?";
+    const trimmedBase = out.replace(/[.\s]+$/, "");
+    const withCta = `${trimmedBase}. ${ctaQ}`;
+    out = withCta.length <= MAX_BUBBLE_CHARS
+      ? withCta
+      : `${fitMicroBubble(trimmedBase, MAX_BUBBLE_CHARS - ctaQ.length - 2).replace(/[.\s]+$/, "")}. ${ctaQ}`;
+    reasons.push("injected_missing_quote_cta_question");
   }
 
   return {
@@ -1041,18 +1217,31 @@ function extractEntitiesIntoState(
 
   if (low.includes("valvoline")) {
     state.marca_solicitada = "VALVOLINE";
+    state.marca_no_manejada = null;
   } else if (low.includes("fanfaro") || low.includes("fanaro")) {
     state.marca_solicitada = "FANFARO";
+    state.marca_no_manejada = null;
   } else if (low.includes("motul")) {
     state.marca_solicitada = "MOTUL";
+    state.marca_no_manejada = null;
   } else if (low.includes("mobil")) {
     state.marca_solicitada = "MOBIL";
+    state.marca_no_manejada = null;
   } else if (low.includes("amalie")) {
     state.marca_solicitada = "AMALIE";
+    state.marca_no_manejada = null;
   } else if (low.includes("aroil")) {
     state.marca_solicitada = "AROIL";
+    state.marca_no_manejada = null;
   } else if (low.includes("mannol") || low.includes("magnol") || low.includes("magno")) {
     state.marca_solicitada = "MANNOL";
+    state.marca_no_manejada = null;
+  } else {
+    const uncarriedBrandMatch = low.match(/\b(kendall|castrol|shell|havoline|pennzoil|gulf)\b/i);
+    if (uncarriedBrandMatch) {
+      const rawB = uncarriedBrandMatch[1];
+      state.marca_no_manejada = rawB.charAt(0).toUpperCase() + rawB.slice(1).toLowerCase();
+    }
   }
 
   const isElectricalEmergency =
@@ -1075,13 +1264,87 @@ function extractEntitiesIntoState(
     }
   }
 
-  const batAmpMatch = low.match(/\b(42|45|55|64|65|70|75|85|88|95|104|105|160)\s*(?:ah|amperios?|amp\b)/i);
-  if (batAmpMatch) {
-    state.battery_amp_requested = Number(batAmpMatch[1]);
+  const hasBatteryCueNow =
+    state.wants_battery || /\b(bater[ií]a|ecuador|bosch|amper(?:i?[ao]s?|aje)|placas?)\b/i.test(low);
+  const batAmpMatch =
+    low.match(
+      /\b(42|45|50|55|62|64|65|66|70|75|80|84|85|88|95|100|104|105|110|120|160)\s*(?:ah|ap|amperios?|amp)\b/i
+    ) ||
+    (hasBatteryCueNow
+      ? low.match(
+          /\b(42|45|50|55|62|64|65|66|70|75|80|84|85|88|95|100|104|105|110|120|160)\s*h\b/i
+        )
+      : null);
+  const explicitAmpInTurn = batAmpMatch ? Number(batAmpMatch[1]) : null;
+  if (explicitAmpInTurn !== null) {
+    state.battery_amp_requested = explicitAmpInTurn;
+    state.wants_battery = true;
+  }
+
+  let explicitGroupInTurn: BatteryGroupCode | null = null;
+  if (/\b(?:31\s*shd|grupo\s*31|g\s*31)\b/i.test(low)) {
+    explicitGroupInTurn = "G31_SHD";
+    state.battery_amp_requested = explicitAmpInTurn ?? 105;
+    state.wants_battery = true;
+  } else if (/\bn\s*100\b/i.test(low)) {
+    explicitGroupInTurn = "N100";
+    state.battery_amp_requested = explicitAmpInTurn ?? 104;
+    state.wants_battery = true;
+  } else if (/\bns\s*60\b/i.test(low)) {
+    explicitGroupInTurn = "NS60";
+    state.battery_amp_requested = explicitAmpInTurn;
+    state.wants_battery = true;
+  } else if (/\bns\s*40\b/i.test(low)) {
+    explicitGroupInTurn = "NS40";
+    state.battery_amp_requested = explicitAmpInTurn ?? 45;
+    state.wants_battery = true;
+  } else if (/\bn\s*40\b/i.test(low)) {
+    explicitGroupInTurn = "N40";
+    state.battery_amp_requested = explicitAmpInTurn ?? 50;
+    state.wants_battery = true;
+  } else if (/\b(?:66\s*(?:ap|ah|amp|h)(?:\s*c4)?|grupo\s*66)\b/i.test(low)) {
+    explicitGroupInTurn = "G66";
+    state.battery_amp_requested = explicitAmpInTurn ?? 66;
+    state.wants_battery = true;
+  } else if (/\bgrupo\s*65\b/i.test(low)) {
+    explicitGroupInTurn = "G65";
+    state.battery_amp_requested = explicitAmpInTurn ?? 65;
+    state.wants_battery = true;
+  } else if (/\bgrupo\s*27\b/i.test(low)) {
+    explicitGroupInTurn = "G27";
+    state.battery_amp_requested = explicitAmpInTurn;
     state.wants_battery = true;
   } else if (/\bgrupo\s*24\b/i.test(low)) {
-    state.battery_amp_requested = 65;
+    explicitGroupInTurn = "G24";
+    state.battery_amp_requested = explicitAmpInTurn ?? 65;
     state.wants_battery = true;
+  } else if (/\bgrupo\s*42\b/i.test(low)) {
+    explicitGroupInTurn = "G42";
+    state.battery_amp_requested = explicitAmpInTurn;
+    state.wants_battery = true;
+  }
+
+  if (explicitGroupInTurn !== null) {
+    // Sobreescribe siempre el grupo en sesión (evita fijar G31_SHD cuando el cliente cambia a N40/NS60/etc.)
+    state.battery_group_code = explicitGroupInTurn;
+  } else if (explicitAmpInTurn !== null) {
+    // El cliente pidió explícitamente un nuevo amperaje (ej. 65Ah, 65 H, 55Ah, 75Ah) sin código de grupo:
+    // sobreescribe `battery_group_code` en sesión para liberar cualquier G31_SHD/N100 anterior (`wa:****9641`).
+    if (explicitAmpInTurn >= 100) {
+      state.battery_group_code = explicitAmpInTurn === 104 ? "N100" : "G31_SHD";
+    } else if (explicitAmpInTurn === 66) {
+      state.battery_group_code = "G66";
+    } else if (explicitAmpInTurn === 65) {
+      state.battery_group_code = "G65";
+    } else if (explicitAmpInTurn >= 80) {
+      state.battery_group_code = "G27";
+    } else if (explicitAmpInTurn === 64 || (explicitAmpInTurn >= 70 && explicitAmpInTurn <= 75)) {
+      state.battery_group_code = "G24";
+    } else if (explicitAmpInTurn >= 50) {
+      state.battery_group_code = "G42";
+    } else {
+      state.battery_group_code = "NS40";
+    }
   }
 
   if (/(entregando|dejando|entrego|llevo|con)\s+(?:la\s+|mi\s+|las?\s+\d+\s+)?(?:bater[ií]a\s+)?(?:usada|vieja)/i.test(low)) {
@@ -1258,6 +1521,7 @@ export function runMiloHumanizerTurn(params: {
   isImageAttachment?: boolean;
   imageCaption?: string | null;
   imageFilename?: string | null;
+  visionAnalysis?: AutomotiveVisionAnalysis | null;
 }): HumanizerTurnResult {
   const state = createEmptyHumanizerState(params.prevState);
   const skuMap = buildSkuMap(params.catalog);
@@ -1304,7 +1568,10 @@ export function runMiloHumanizerTurn(params: {
   const isPedernales = Boolean(state.ciudad_entrega && state.ciudad_entrega.toLowerCase() === "pedernales");
   const isNational = state.ciudad_entrega
     ? !isPedernales
-    : Boolean(state.ad_tag && ["AD-B06", "AD-B12", "AD-B13"].includes(state.ad_tag));
+    : Boolean(
+        (state.ad_tag && /^AD-B[A-Z0-9-]*$/i.test(state.ad_tag)) ||
+        /\[\s*AD-B[A-Z0-9-]*\s*\]/i.test(normalizedUserText)
+      );
 
   const shipNote = isPedernales
     ? "con retiro express en Vía al Carmen o envío local gratis en compras desde $35"
@@ -1344,99 +1611,181 @@ export function runMiloHumanizerTurn(params: {
   const valv20w50Gal = getSkuPrice(skuMap, "038LUB-PC2050-0100", 19.9);
   const valv10w30Lit = getSkuPrice(skuMap, "LP-LUR-004-5", 5.9);
 
-  // 1. Clasificador de Imágenes en Dos Etapas: FOTO_PRODUCTO_REPUESTO vs COMPROBANTE_TRANSFERENCIA (Caso #31 Isuzu)
+  // 1. Motor de Visión Automotriz V2 (7 categorías estructuradas) + Clasificador de Imágenes
+  const cityOnlyMatched = detectCityOnlyMessage(normalizedUserText);
   const looksLikeAttachment = Boolean(params.isImageAttachment) || low.includes("[comprobante adjunto");
   if (looksLikeAttachment) {
-    const twoStage = classifyInboundImageTwoStage({
-      caption: params.imageCaption ?? normalizedUserText,
-      filename: params.imageFilename,
-      hasPendingPaymentOrder: state.awaiting_payment_order,
-      visionSummary: params.imageCaption,
-      visionLooksLikeReceipt: low.includes("[comprobante adjunto") ? true : null,
-    });
-    if (twoStage.finalCategory === "FOTO_PRODUCTO_REPUESTO") {
-      intentTag = "foto_producto_referencia";
-      const photoVisc = twoStage.detectedViscosity || state.viscosidad || (state.tipo_motor_combustible === "diesel" ? "15W-40" : null);
-      if (twoStage.detectedProductType === "refrigerante" || state.product_domain === "refrigerante") {
-        const cool = resolveCatalogCoolantSkus(params.catalog, state.coolant_spec ?? "af12_g12");
-        const pGal = resolveExactSriCatalogPrice(cool.galonRow ?? undefined) || 23.45;
-        const pLit = resolveExactSriCatalogPrice(cool.litroRow ?? undefined) || 5.5;
-        skusUsed = [cool.galonRow?.sku, cool.litroRow?.sku].filter((s): s is string => Boolean(s));
-        state.quoted_total_usd = pGal;
-        rawBubble =
-          `Recibí la foto: sí tenemos ${cool.specLabel} en stock a $${pLit.toFixed(2)} el litro (1L) ` +
-          `o $${pGal.toFixed(2)} la garrafa (5L) c/IVA (envío gratis en compras desde $35). ¿Cuántas unidades necesitas?`;
-      } else if (twoStage.detectedProductType === "bateria" || state.wants_battery) {
-        skusUsed = ["03042-FE", "02742HPIS4"];
-        state.quoted_total_usd = 89.74;
-        rawBubble =
-          `Recibí la foto de la batería: tenemos Ecuador 55Ah $89.74 (-35% con usada) y Bosch S4 55Ah $112.33 (-25% con usada) c/IVA ` +
-          `(o 65Ah 4x4 desde $106.89), instalación gratis en Pedernales. ¿Para qué vehículo y año es?`;
-      } else if (photoVisc === "15W-40") {
-        const pKit15 = priceWithPolicy(c15w40KitBase, isNational, isPedernales).finalUsd;
-        const pCan15 = priceWithPolicy(c15Base, isNational, isPedernales).finalUsd;
-        skusUsed = ["012MN7104-1", "COMBO-MANNOL-2A", "COMBO-MANNOL-3A"];
-        state.quoted_total_usd = pKit15;
-        const vehTxt = state.vehiculo_modelo ? ` para tu ${state.vehiculo_modelo}` : "";
-        rawBubble =
-          `Recibí la foto del envase${vehTxt}: tenemos MANNOL 15W-40 Turbo Diésel en stock a $${l15w40.toFixed(2)} el litro (1L), ` +
-          `$${pKit15.toFixed(2)} el kit 7L + filtro, o $${pCan15.toFixed(2)} la caneca 20L c/IVA. ¿Qué presentación prefieres?`;
-      } else if (photoVisc && photoVisc !== "5W-40") {
-        const galRow = resolveCatalogUnitSku(params.catalog, {
-          viscosity: photoVisc,
-          unit: "galon",
-          brand: state.marca_solicitada,
-          fuel: state.tipo_motor_combustible,
-        });
-        const litRow = resolveCatalogUnitSku(params.catalog, {
-          viscosity: photoVisc,
-          unit: "litro",
-          brand: state.marca_solicitada,
-          fuel: state.tipo_motor_combustible,
-        });
-        const pGal = galRow ? priceWithPolicy(resolveExactSriCatalogPrice(galRow), isNational, isPedernales).finalUsd : c5w30Base;
-        const pLit = litRow ? resolveExactSriCatalogPrice(litRow) : l5w30;
-        skusUsed = [galRow?.sku, litRow?.sku].filter((s): s is string => Boolean(s));
-        state.quoted_total_usd = pGal;
-        const presLbl = galRow && /5\s*l/i.test(`${galRow.name} ${galRow.presentation || ""}`) ? "garrafa 5L" : "galón 4L";
-        rawBubble =
-          `Recibí la foto: sí tenemos equivalente exacto ${galRow?.brand || "MANNOL"} ${photoVisc} en stock ` +
-          `a $${pLit.toFixed(2)} el litro (1L) o $${pGal.toFixed(2)} en ${presLbl} c/IVA. ¿Cuántos litros lleva tu motor?`;
+    if (params.visionAnalysis) {
+      const vis = params.visionAnalysis;
+      if (vis.category === "PAYMENT_RECEIPT") {
+        intentTag = "comprobante_pendiente_verificacion";
+        rawBubble = vis.recommendedReply;
+      } else if (vis.category === "LOW_CLARITY_NEEDS_GUIDED_RETRY") {
+        intentTag = "low_clarity_guided_retry";
+        rawBubble = vis.guidedRetryReply || vis.recommendedReply;
       } else {
-        const pKit540 = priceWithPolicy(c5w40Base, isNational, isPedernales).finalUsd;
-        skusUsed = ["012MN7904-1", "COMBO-MANNOL-2B"];
-        state.quoted_total_usd = pKit540;
-        rawBubble =
-          `Recibí la foto del envase. Sí tenemos esa línea MANNOL original en bodega: ` +
-          `el litro (1L) 5W-40 sale $${l5w40.toFixed(2)} y el kit 7L + filtro + regalo $${pKit540.toFixed(2)} c/IVA. ` +
-          `¿Te armo el kit completo o litros sueltos?`;
+        intentTag = vis.outOfStockNotice ? "producto_sin_stock" : "foto_producto_referencia";
+        skusUsed = vis.matchedSkus;
+        if (vis.quotedTotalUsd !== null && vis.quotedTotalUsd > 0) {
+          state.quoted_total_usd = vis.quotedTotalUsd;
+        }
+        if (vis.extracted.viscosity && !state.viscosidad) {
+          state.viscosidad = vis.extracted.viscosity;
+        }
+        if (vis.vehicleMatch) {
+          state.vehiculo_modelo = `${vis.vehicleMatch.make} ${vis.vehicleMatch.model}`.trim();
+          if (vis.vehicleMatch.year) state.vehiculo_anio = vis.vehicleMatch.year;
+        }
+        rawBubble = vis.recommendedReply;
       }
     } else {
-      intentTag = "comprobante_pendiente_verificacion";
-      rawBubble = isPedernales
-        ? "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
-          "y apenas se acredite coordinamos tu retiro en local o entrega urbana en Pedernales."
-        : "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
-          "y apenas se acredite coordinamos el despacho con foto de tu guía.";
+      const twoStage = classifyInboundImageTwoStage({
+        caption: params.imageCaption ?? normalizedUserText,
+        filename: params.imageFilename,
+        hasPendingPaymentOrder: state.awaiting_payment_order,
+        visionSummary: params.imageCaption,
+        visionLooksLikeReceipt: low.includes("[comprobante adjunto") ? true : null,
+      });
+      if (twoStage.finalCategory === "FOTO_PRODUCTO_REPUESTO") {
+        intentTag = "foto_producto_referencia";
+        const photoVisc = twoStage.detectedViscosity || state.viscosidad || (state.tipo_motor_combustible === "diesel" ? "15W-40" : null);
+        if (twoStage.detectedProductType === "refrigerante" || state.product_domain === "refrigerante") {
+          const cool = resolveCatalogCoolantSkus(params.catalog, state.coolant_spec ?? "af12_g12");
+          const pGal = resolveExactSriCatalogPrice(cool.galonRow ?? undefined) || 23.45;
+          const pLit = resolveExactSriCatalogPrice(cool.litroRow ?? undefined) || 5.5;
+          skusUsed = [cool.galonRow?.sku, cool.litroRow?.sku].filter((s): s is string => Boolean(s));
+          state.quoted_total_usd = pGal;
+          rawBubble =
+            `Recibí la foto: sí tenemos ${cool.specLabel} en stock a $${pLit.toFixed(2)} el litro (1L) ` +
+            `o $${pGal.toFixed(2)} la garrafa (5L) c/IVA (envío gratis en compras desde $35). ¿Cuántas unidades necesitas?`;
+        } else if (twoStage.detectedProductType === "bateria" || state.wants_battery) {
+          const ec42Row = skuMap.get("03042-HP");
+          const bo42Row = skuMap.get("02742HPIS4");
+          const ec24Row = skuMap.get("03024-HP-I");
+          const ec42Con = ec42Row ? Math.round((Math.round((ec42Row.base_price_no_iva || ec42Row.quoted_pvp_iva / 1.15) * 100) * 65 * 115) / 10000) / 100 : 99.71;
+          const bo42Con = bo42Row ? Math.round((Math.round((bo42Row.base_price_no_iva || bo42Row.quoted_pvp_iva / 1.15) * 100) * 75 * 115) / 10000) / 100 : 112.33;
+          const ec24Con = ec24Row ? Math.round((Math.round((ec24Row.base_price_no_iva || ec24Row.quoted_pvp_iva / 1.15) * 100) * 65 * 115) / 10000) / 100 : 120.88;
+          skusUsed = ["03042-HP", "02742HPIS4"];
+          state.quoted_total_usd = ec42Con;
+          rawBubble =
+            `Recibí la foto de la batería: tenemos Ecuador 42 HP 62Ah $${ec42Con.toFixed(2)} y Bosch 42 HP S4 55Ah $${bo42Con.toFixed(2)} c/IVA (precio entregando tu batería usada en parte de pago; ` +
+            `o Grupo 24 HP 4x4 desde $${ec24Con.toFixed(2)}), instalación y chequeo de carga sin costo en Pedernales. ¿Para qué vehículo y año es?`;
+        } else if (photoVisc === "15W-40") {
+          const pKit15 = priceWithPolicy(c15w40KitBase, isNational, isPedernales).finalUsd;
+          const pCan15 = priceWithPolicy(c15Base, isNational, isPedernales).finalUsd;
+          skusUsed = ["012MN7104-1", "COMBO-MANNOL-2A", "COMBO-MANNOL-3A"];
+          state.quoted_total_usd = pKit15;
+          const vehTxt = state.vehiculo_modelo ? ` para tu ${state.vehiculo_modelo}` : "";
+          rawBubble =
+            `Recibí la foto del envase${vehTxt}: tenemos MANNOL 15W-40 Turbo Diésel en stock a $${l15w40.toFixed(2)} el litro (1L), ` +
+            `$${pKit15.toFixed(2)} el kit 7L + filtro, o $${pCan15.toFixed(2)} la caneca 20L c/IVA. ¿Qué presentación prefieres?`;
+        } else if (photoVisc === "5W-40") {
+          const pKit540 = priceWithPolicy(c5w40Base, isNational, isPedernales).finalUsd;
+          skusUsed = ["012MN7904-1", "COMBO-MANNOL-2B"];
+          state.quoted_total_usd = pKit540;
+          rawBubble =
+            `Recibí la foto del envase 5W-40: tenemos MANNOL original en stock a $${l5w40.toFixed(2)} el litro (1L) ` +
+            `y el kit 7L + filtro + regalo $${pKit540.toFixed(2)} c/IVA. ¿Te armo el kit completo o litros sueltos?`;
+        } else if (photoVisc) {
+          const galRow = resolveCatalogUnitSku(params.catalog, {
+            viscosity: photoVisc,
+            unit: "galon",
+            brand: state.marca_solicitada,
+            fuel: state.tipo_motor_combustible,
+          });
+          const litRow = resolveCatalogUnitSku(params.catalog, {
+            viscosity: photoVisc,
+            unit: "litro",
+            brand: state.marca_solicitada,
+            fuel: state.tipo_motor_combustible,
+          });
+          const pGal = galRow ? priceWithPolicy(resolveExactSriCatalogPrice(galRow), isNational, isPedernales).finalUsd : c5w30Base;
+          const pLit = litRow ? resolveExactSriCatalogPrice(litRow) : l5w30;
+          skusUsed = [galRow?.sku, litRow?.sku].filter((s): s is string => Boolean(s));
+          state.quoted_total_usd = pGal;
+          const presLbl = galRow && /5\s*l/i.test(`${galRow.name} ${galRow.presentation || ""}`) ? "garrafa 5L" : "galón 4L";
+          rawBubble =
+            `Recibí la foto: sí tenemos equivalente exacto ${galRow?.brand || "MANNOL"} ${photoVisc} en stock ` +
+            `a $${pLit.toFixed(2)} el litro (1L) o $${pGal.toFixed(2)} en ${presLbl} c/IVA. ¿Cuántos litros lleva tu motor?`;
+        } else {
+          // PROHIBIDO alucinar 5W-40 o escalar al local cuando no se lee código/viscosidad en la foto
+          intentTag = "low_clarity_guided_retry";
+          rawBubble =
+            "Vi tu foto del envase o filtro, pero el código o la viscosidad del costado salió movido; " +
+            "¿me envías una foto más cerquita de las letras o me dices marca, modelo y año de tu carro?";
+        }
+      } else {
+        intentTag = "comprobante_pendiente_verificacion";
+        rawBubble = isPedernales
+          ? "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
+            "y apenas se acredite coordinamos tu retiro en local o entrega urbana en Pedernales."
+          : "Recibí tu comprobante. Lo paso ahora mismo a verificación con administración " +
+            "y apenas se acredite coordinamos el despacho con foto de tu guía.";
+      }
     }
   }
-  // 2A. Consulta de ubicación / fotos del local / factura o comprobante real (Casos #07, #19, #26 — cero reset de saludo)
+  // 1A-SoftDecline. Rechazo suave (`wa:****9641`: "No tiene gracias", "No gracias"):
+  // Cierra con cortesía SIN repetir cotizaciones previas ni disparar bucle de baterías.
+  else if (isSoftDeclineMessage(low)) {
+    intentTag = "rechazo_suave_cierre";
+    skusUsed = [];
+    rawBubble =
+      "¡Entendido, con todo gusto! Disculpa si no era la medida exacta que buscabas; aquí quedamos a las órdenes en LíderPro Pedernales cuando necesites verificar otro amperaje o repuesto. No te enviaremos más recordatorios automáticos.";
+  }
+  // 1B. Anti-bucle post-agradecimiento (`wa:****3703`): tras recibir cotización, JAMÁS repetir precios
+  else if (
+    state.turn_count > 1 &&
+    (state.quoted_total_usd !== null || state.quoted_skus.length > 0 || Boolean(state.vehiculo_modelo)) &&
+    isPurePoliteThanksMessage(low)
+  ) {
+    intentTag = "cierre_cortes_post_gracias";
+    rawBubble = isPedernales
+      ? "¡A las órdenes! Cuando gustes te dejamos el pedido separado en Vía al Carmen (con chequeo sin costo) o coordinamos domicilio.\n¿Deseas separarlo ahora o prefieres coordinar más tarde?"
+      : "¡Con todo gusto! Cuando gustes te separamos el pedido con factura SRI y envío gratis desde $35 (o retiro en Pedernales).\n¿Deseas separarlo ahora o coordinamos envío/retiro más tarde?";
+  }
+  // 1C. Respuesta solo-ciudad en consulta de batería sin vehículo/código (`wa:****4406` -> "Ambato"):
+  // Confirma envío gratis asegurado a esa ciudad y pide únicamente marca, modelo y año (o foto de su batería),
+  // SIN disparar el menú genérico 62Ah/55Ah a ciegas.
+  else if (
+    cityOnlyMatched &&
+    (state.wants_battery || Boolean(state.ad_tag && /^AD-(?:B14|B10|A10|V13-BAT|V13-4X4)$/i.test(state.ad_tag))) &&
+    !state.vehiculo_modelo &&
+    !state.battery_group_code &&
+    !state.battery_amp_requested
+  ) {
+    intentTag = "bateria_ciudad_sin_vehiculo";
+    state.ciudad_entrega = cityOnlyMatched;
+    state.quoted_total_usd = null;
+    skusUsed = [];
+    rawBubble =
+      cityOnlyMatched.toLowerCase() === "pedernales"
+        ? "¡Perfecto! En Pedernales tenemos entrega local gratis e instalación con chequeo de alternador sin costo en Vía al Carmen. ¿Me indicas marca, modelo y año de tu vehículo (o foto de tu batería actual) para pasarte el valor exacto?"
+        : `¡Perfecto! A ${cityOnlyMatched} tenemos envío gratis asegurado (<48h) con factura electrónica SRI en todas nuestras baterías. ¿Me indicas marca, modelo y año de tu vehículo (o foto de tu batería actual) para pasarte el valor exacto?`;
+  }
+  // 2A. Consulta de ubicación / fotos del local / factura o comprobante real (Protocolo Cotizar + Reservar Turno)
   else if (
     state.order_lines.length === 0 &&
     !normalizeViscosity(low) &&
     !/\b(bater[ií]a|refrigerante|coolant|af12|g12|g11)\b/i.test(low) &&
-    /\b(fotos?\s+del\s+local|d[oó]nde\s+quedan|d[oó]nde\s+est[aá]n\s+ubicados|de\s+(?:qu[eé]|k)\s+parte\s+me\s+escribe|de\s+d[oó]nde\s+me\s+escribe|comprobante\s+real\s+del\s+pedido|dan\s+factura|emiten\s+factura)\b/i.test(
+    /\b(fotos?\s+del\s+local|d[oó]nde\s+quedan|d[oó]nde\s+est[aá]n\s+ubicados|en\s+d[oó]nde\s+est[aá]n\s+ubicados|de\s+(?:qu[eé]|k)\s+parte\s+me\s+escribe|de\s+d[oó]nde\s+me\s+escribe|comprobante\s+real\s+del\s+pedido|dan\s+factura|emiten\s+factura)\b/i.test(
       low
     )
   ) {
     intentTag = "info_confianza_local_sri";
-    const quoteCtx =
-      state.quoted_total_usd !== null && state.quoted_total_usd > 0
-        ? ` Tu cotización activa sigue lista en $${state.quoted_total_usd.toFixed(2)} c/IVA.`
-        : "";
-    rawBubble =
-      `Somos tienda física LíderPro en Pedernales (Vía al Carmen, frente a la gasolinera) y emitimos orden numerada y factura electrónica autorizada por el SRI.${quoteCtx} ` +
-      `¿Deseas confirmar tu pedido para retiro o envío?`;
+    if (state.quoted_total_usd !== null && state.quoted_total_usd > 0) {
+      rawBubble = isNational && !isPedernales
+        ? `Somos tienda física LíderPro en Pedernales (Vía al Carmen, frente a la gasolinera) y emitimos factura electrónica SRI. Tu cotización sigue lista en $${state.quoted_total_usd.toFixed(2)} c/IVA con envío gratis. ¿A qué ciudad despachamos?`
+        : buildLocalCounterReservationReply({
+            vehicleLabel: state.vehiculo_modelo,
+            productLabel: "Tu cotización con factura SRI",
+            quotedTotalUsd: state.quoted_total_usd,
+          });
+    } else {
+      rawBubble = buildLocalCounterReservationReply({
+        vehicleLabel: state.vehiculo_modelo,
+        quotedTotalUsd: null,
+      });
+    }
   }
   // 2B. Solicitud de foto real del envase
   else if (/\b(fotito|foto del|ver foto)\b/i.test(low)) {
@@ -1445,6 +1794,42 @@ export function runMiloHumanizerTurn(params: {
     rawBubble =
       `Es el envase alemán MANNOL Diesel Turbo 5W-40 original ($${l5w40.toFixed(2)}/L o $${c5w40Base.toFixed(2)} ` +
       `el kit 7L + filtro). Ya pido a bodega que te pasen foto real por aquí; ¿para qué ciudad sería?`;
+  }
+  // 2C. Pivote comercial limpio para líneas fuera de inventario (pastillas/discos de freno y llantas/neumáticos)
+  else if (
+    !/\b(limpia\s+frenos|spray|espuma|llanta\s+doctor|abrillantador|tratamiento|aditivo|sellador|bater[ií]a|aceite|lubricante|5w-?30|10w-?40|15w-?40|5w-?40)\b/i.test(
+      low
+    ) &&
+    /\b(pastillas?(?:\s+de\s+freno)?|balatas?|discos?\s+de\s+freno|zapatas?(?:\s+de\s+freno)?|llantas?|neum[aá]ticos?|cauchos?|rin(?:es)?\s*\d*|aros?)\b/i.test(
+      low
+    )
+  ) {
+    intentTag = "producto_sin_stock";
+    const isBrakeQuery = /\b(pastillas?|balatas?|discos?\s+de\s+freno|zapatas?)\b/i.test(low);
+    const isTireQuery = /\b(llantas?|neum[aá]ticos?|cauchos?|rin(?:es)?\s*\d*|aros?)\b/i.test(low);
+    const lineLabel =
+      isBrakeQuery && isTireQuery
+        ? "pastillas de freno ni llantas"
+        : isBrakeQuery
+        ? "pastillas ni discos de freno"
+        : "llantas ni neumáticos";
+    const vehHint = state.vehiculo_modelo ? ` para tu ${state.vehiculo_modelo}` : " para tu vehículo";
+    rawBubble =
+      `Con gusto te confirmo: por ahora no manejamos ${lineLabel} en LíderPro, ` +
+      `pero sí contamos con stock inmediato de kits exactos de aceite MANNOL alemán + filtro Advance y baterías Bosch S4 / Ecuador HP${vehHint} ` +
+      `(con envío gratis en toda batería HP y pedidos desde $35). ` +
+      `${state.vehiculo_modelo ? `¿Te cotizo el kit de aceite + filtro o la batería exacta para tu ${state.vehiculo_modelo}?` : "¿Qué marca, modelo y año tiene tu vehículo para cotizarte el kit de aceite o la batería exacta?"}`;
+  }
+  // 2D. Pivote honesto para aceite 2T / JASO FD / guadañas / motosierras (fuera de inventario actual — 0 loop ni 5W-40)
+  else if (
+    /\b(aceite\s+2\s*t|\b2\s*t\b.*(?:jaso|guada[ñn]a|motosierra|husqvarna|stihl)|jaso\s*fd|guada[ñn]as?\s*2\s*tiempos|motosierra\s*2\s*t)\b/i.test(
+      low
+    )
+  ) {
+    intentTag = "producto_sin_stock";
+    rawBubble =
+      "Con gusto te confirmo: por ahora no manejamos aceite 2T (JASO FD para guadañas o motosierras) en LíderPro. " +
+      "Sí tenemos stock completo de aceites MANNOL/Mobil para autos, camionetas 4x4, motos 4T y baterías HP. ¿Buscas repuesto para algún vehículo?";
   }
   // 3. Objeción de pago / contra entrega (tacto consultivo, cero cuenta bancaria prematura)
   else if (/(contra entrega|pago con tu entrega|depositar primero|c[oó]mo es el pago)/i.test(low)) {
@@ -1473,6 +1858,58 @@ export function runMiloHumanizerTurn(params: {
         "En Pedernales pagas al recibir; a otras ciudades enviamos gratis desde $35 con factura SRI y foto de guía, " +
         "y solo te pasamos datos de pago cuando confirmes. ¿Para qué vehículo y ciudad cotizamos?";
     }
+  }
+  // 3B. Objeción de año de fabricación / lote fresco y garantía de baterías (`wa:****0174`)
+  // Responde PRIMERO lote fresco de fábrica + garantía escrita + factura SRI antes de pedir modelo.
+  else if (
+    (state.wants_battery || /\b(bater[ií]a|n\s*40|ns\s*40|ns\s*60|31\s*shd|66\s*ap)\b/i.test(low)) &&
+    BATTERY_FRESHNESS_OR_WARRANTY_RX.test(low)
+  ) {
+    intentTag = "objecion_garantia_lote_bateria";
+    const groupCode = state.battery_group_code;
+    const targetSku =
+      groupCode === "N40"
+        ? "030N40-HP"
+        : groupCode === "NS40"
+        ? "030NS40-HP"
+        : groupCode === "G31_SHD" || (state.battery_amp_requested ?? 0) >= 100
+        ? "03031-SHD"
+        : groupCode === "N100"
+        ? "030N100-SHD-I"
+        : groupCode === "G65" || groupCode === "G66"
+        ? "03065-HP"
+        : groupCode === "G24"
+        ? "03024-HP-I"
+        : "03042-HP";
+    const row = skuMap.get(targetSku) || skuMap.get("03042-HP");
+    const baseNoIva = row?.base_price_no_iva || (row ? row.quoted_pvp_iva / 1.15 : 116.91);
+    const conUsadaBase = Math.round((Math.round(baseNoIva * 100) * 65 * 115) / 10000) / 100;
+    const sinUsadaBase = Math.round((Math.round(baseNoIva * 100) * 70 * 115) / 10000) / 100;
+    const conUsada = priceWithPolicy(conUsadaBase, isNational, isPedernales).finalUsd;
+    const sinUsada = priceWithPolicy(sinUsadaBase, isNational, isPedernales).finalUsd;
+    skusUsed = [targetSku];
+    state.quoted_total_usd = isNational && !isPedernales ? sinUsada : conUsada;
+    const codeLabel =
+      groupCode === "N40"
+        ? "Ecuador N40 HP 50Ah"
+        : groupCode === "NS40"
+        ? "Ecuador NS40 HP 45Ah"
+        : groupCode === "NS60"
+        ? "Ecuador N40/42 HP"
+        : groupCode === "G31_SHD"
+        ? "Ecuador 31 SHD 105Ah"
+        : groupCode === "G65"
+        ? "Ecuador 65 HP 65Ah"
+        : "Ecuador HP";
+    const priceSnippet =
+      isNational && !isPedernales
+        ? `La ${codeLabel} sale $${sinUsada.toFixed(2)} c/IVA con envío gratis.`
+        : `La ${codeLabel} sale $${conUsada.toFixed(2)} (con usada) o $${sinUsada.toFixed(2)} sin usada c/IVA.`;
+    const askTail = state.vehiculo_modelo
+      ? `¿Te la separamos para tu ${state.vehiculo_modelo}?`
+      : "¿Para qué modelo, año y ciudad la necesitas?";
+    rawBubble =
+      `Todas nuestras baterías son de lote fresco de fábrica (rotación mensual, cero stock viejo), con garantía escrita y factura SRI. ${priceSnippet} ${askTail}`;
   }
   // 4. Equivalencia FANFARO = marca hermana MANNOL (SCT Germany)
   else if (state.marca_solicitada === "FANFARO" && /fanf?aro/i.test(low)) {
@@ -1508,6 +1945,63 @@ export function runMiloHumanizerTurn(params: {
         `Si sumas filtro o aditivo hasta $35 llevas envío gratis en <48h. ¿Llevas 10W-30 o 20W-50?`;
     }
   }
+  // 5A. Marca de lubricante fuera de inventario (`wa:****1764`: Kendall 20W-50 6L -> aritmética separada galón + cuartos)
+  else if (
+    Boolean(state.marca_no_manejada) &&
+    /\b(kendall|castrol|shell|havoline|pennzoil|gulf)\b/i.test(low)
+  ) {
+    intentTag = "marca_no_manejada_alternativa";
+    const reqBrand = state.marca_no_manejada || "esa marca";
+    const visc = state.viscosidad || "20W-50";
+    const desiredLiters = Math.max(1, state.litros_totales ?? 4);
+
+    const mobilGal = resolveCatalogUnitSku(params.catalog, { viscosity: visc, unit: "galon", brand: "MOBIL" });
+    const mobilLit = resolveCatalogUnitSku(params.catalog, { viscosity: visc, unit: "litro", brand: "MOBIL" });
+    const mannolGal = resolveCatalogUnitSku(params.catalog, { viscosity: visc, unit: "galon", brand: "MANNOL" });
+    const mannolLit = resolveCatalogUnitSku(params.catalog, { viscosity: visc, unit: "litro", brand: "MANNOL" });
+
+    const primaryGal = mobilGal || mannolGal;
+    const primaryLit = mobilGal ? mobilLit : mannolLit;
+    const primaryBrand = mobilGal ? "Mobil" : "MANNOL";
+    if (primaryGal && primaryLit) {
+      const baseL = /5\s*l/i.test(`${primaryGal.name} ${primaryGal.presentation || ""}`) ? 5 : 4;
+      const extraQty = Math.max(0, desiredLiters - baseL);
+      const galUsd = resolveExactSriCatalogPrice(primaryGal);
+      const litUsd = resolveExactSriCatalogPrice(primaryLit);
+      const totalBase = Number(((Math.round(galUsd * 100) + Math.round(litUsd * 100) * extraQty) / 100).toFixed(2));
+      const priced = priceWithPolicy(totalBase, isNational, isPedernales);
+      skusUsed = extraQty > 0 ? [primaryGal.sku, primaryLit.sku] : [primaryGal.sku];
+      state.quoted_total_usd = priced.finalUsd;
+      state.sku_o_kit = skusUsed.join("+");
+      state.litros_totales = baseL + extraQty;
+      const breakdown =
+        extraQty > 0
+          ? `1 galón (${baseL}L) $${galUsd.toFixed(2)} + ${extraQty}L extra ($${litUsd.toFixed(2)} c/u) = $${priced.finalUsd.toFixed(2)} c/IVA`
+          : `1 galón (${baseL}L) $${priced.finalUsd.toFixed(2)} c/IVA`;
+      const altSnippet =
+        mobilGal && mannolGal && mannolLit
+          ? (() => {
+              const mExtra = Math.max(0, desiredLiters - 5);
+              const mGal = resolveExactSriCatalogPrice(mannolGal);
+              const mLit = resolveExactSriCatalogPrice(mannolLit);
+              const mTot = priceWithPolicy(
+                Number(((Math.round(mGal * 100) + Math.round(mLit * 100) * mExtra) / 100).toFixed(2)),
+                isNational,
+                isPedernales
+              ).finalUsd;
+              return `; o MANNOL ${visc} (${desiredLiters}L) en $${mTot.toFixed(2)}`;
+            })()
+          : "";
+      const askTxt = isPedernales
+        ? "¿Lo prefieres para retiro en Vía al Carmen o domicilio?"
+        : state.ciudad_entrega
+        ? `¿Te lo separamos para envío a ${state.ciudad_entrega}?`
+        : "¿Cuál prefieres y a qué ciudad sería?";
+      rawBubble = `No manejamos ${reqBrand}, pero en ${visc} tenemos ${primaryBrand}: ${breakdown}${altSnippet}. ${askTxt}`;
+    } else {
+      rawBubble = `No manejamos ${reqBrand}, pero tenemos stock original en MANNOL, Mobil, Amalie y Valvoline en ${visc} con factura SRI. ¿Qué marca y ciudad prefieres?`;
+    }
+  }
   // 5B. Confirmación de compra / dirección / transferencia / total final en sesión activa (Casos #19 y #52 — CERO truncamiento y CERO guía falsa)
   else if (
     state.turn_count > 1 &&
@@ -1541,7 +2035,7 @@ export function runMiloHumanizerTurn(params: {
         : `Resumen de tu pedido${qtyBatTxt}${totalTxt} en Pedernales. Confírmame si prefieres entrega a domicilio con pago al recibir o retiro en Vía al Carmen, o envíame RUC/cédula y comprobante a Pichincha Cta. 2216090525.`
       : `Resumen de tu pedido${qtyBatTxt}${totalTxt} con envío gratis incluido. Transfiere a Banco Pichincha Cta. Ahorros 2216090525 de Adrián Mosquera y envíame el comprobante junto con tu cédula o RUC para despachar.`;
   }
-  // 5C. Consulta de tiempo de instalación express en local Pedernales (taxista/urgencia -> 10-15 min, ZERO <48h!)
+  // 5C. Consulta de tiempo de instalación express en local Pedernales (Protocolo Cotizar + Reservar Turno)
   else if (
     (isPedernales || state.wants_battery) &&
     /(en\s+cu[aá]ntos\s+minutos|cu[aá]nto\s+(?:se\s+)?demor|cu[aá]nto\s+tard|volver\s+a\s+trabajar|instalaci[oó]n\s+(?:express|r[aá]pida|en\s+el\s+local)|instalan\s+en\s+el\s+local)/i.test(
@@ -1550,9 +2044,11 @@ export function runMiloHumanizerTurn(params: {
   ) {
     intentTag = "instalacion_express_pedernales";
     rawBubble =
-      "En nuestro local de Vía al Carmen (frente a la gasolinera) te instalamos la batería en 10 a 15 minutos express mientras esperas, con escaneo de alternador gratis, o vamos gratis a tu punto en Pedernales. ¿Pasas enseguida o te enviamos técnico?";
+      state.quoted_total_usd !== null && state.quoted_total_usd > 0
+        ? `Instalamos en 10 a 15 minutos en nuestro local de Vía al Carmen (frente a la gasolinera) con chequeo de alternador gratis ($${state.quoted_total_usd.toFixed(2)} c/IVA). ${LOCAL_COUNTER_RESERVATION_QUESTION}`
+        : "Instalamos en 10 a 15 minutos en nuestro local de Vía al Carmen (frente a la gasolinera) con chequeo de alternador gratis. Dime marca, modelo y año de tu vehículo para cotizarte exacto y dejártelo separado en mostrador.";
   }
-  // 5D. Solicitud Doble (aceite + revisar/escaneo de batería en el mismo mensaje -> cotiza AMBOS!)
+  // 5D. Solicitud Doble (aceite + revisar/escaneo de batería en el mismo mensaje -> cotiza AMBOS respetando Local vs Nacional!)
   else if (
     /\b(aceite|cambio\s+de\s+aceite|5\s*w\s*-?\s*30|10\s*w\s*-?\s*40|15\s*w\s*-?\s*40|5\s*w\s*-?\s*40|20\s*w\s*-?\s*50|mannol|sint[eé]tico)\b/i.test(
       low
@@ -1569,29 +2065,37 @@ export function runMiloHumanizerTurn(params: {
     );
     const isDieselDual = state.tipo_motor_combustible === "diesel";
     const dualComboSku = isDieselDual ? (state.viscosidad === "5W-40" ? "COMBO-MANNOL-2B" : "COMBO-MANNOL-2A") : "COMBO-MANNOL-1B";
-    const dualComboUsd =
+    const dualComboUsd = priceWithPolicy(
       dualComboSku === "COMBO-MANNOL-2B"
         ? c5w40Base
         : dualComboSku === "COMBO-MANNOL-2A"
         ? c15w40KitBase
-        : c5w30Base;
+        : c5w30Base,
+      isNational,
+      isPedernales
+    ).finalUsd;
     const dualComboLabel =
       dualComboSku === "COMBO-MANNOL-2B"
         ? "MANNOL 5W-40 (7L)"
         : dualComboSku === "COMBO-MANNOL-2A"
         ? "MANNOL 15W-40 (7L)"
         : "MANNOL 5W-30 (5L)";
-    const dualBatSku = isPickupDual ? "03024-FE" : "03042-FE";
+    const dualBatSku = isPickupDual ? "03024-HP-I" : "03042-HP";
     const dualBatRow = skuMap.get(dualBatSku);
-    const dualBatBase = dualBatRow?.base_price_no_iva ?? (isPickupDual ? 142.99 : 120.05);
+    const dualBatBase = dualBatRow?.base_price_no_iva ?? (isPickupDual ? 161.71 : 133.39);
     const dualBatConUsada = Math.round((Math.round(dualBatBase * 100) * 65 * 115) / 10000) / 100;
-    const dualAmp = isPickupDual ? "65Ah" : "55Ah";
+    const dualBatSinUsada = priceWithPolicy(
+      Math.round((Math.round(dualBatBase * 100) * 70 * 115) / 10000) / 100,
+      isNational,
+      isPedernales
+    ).finalUsd;
+    const dualAmp = isPickupDual ? "85Ah HP" : "62Ah HP";
     skusUsed = [dualComboSku, dualBatSku];
     state.quoted_total_usd = dualComboUsd;
     rawBubble =
-      `Para ${vehDual}: combo ${dualComboLabel} + filtro Advance + regalo sale $${dualComboUsd.toFixed(2)} c/IVA, ` +
-      `y el escaneo de batería y alternador es $0 GRATIS (si necesitara cambio, Ecuador ${dualAmp} $${dualBatConUsada.toFixed(2)} con usada). ` +
-      `¿Pasas hoy por Vía al Carmen en Pedernales?`;
+      isNational && !isPedernales
+        ? `Para ${vehDual}: combo ${dualComboLabel} + filtro Advance sale $${dualComboUsd.toFixed(2)} c/IVA y la batería Ecuador ${dualAmp} $${dualBatSinUsada.toFixed(2)} c/IVA, ambos con envío gratis nacional (<48h). ¿A qué ciudad te los enviamos?`
+        : `Para ${vehDual}: combo ${dualComboLabel} + filtro Advance sale $${dualComboUsd.toFixed(2)} c/IVA, y el chequeo de batería/alternador es gratis en local (Ecuador ${dualAmp} $${dualBatConUsada.toFixed(2)} con usada). ${LOCAL_COUNTER_RESERVATION_QUESTION}`;
   }
   // 6. Baterías (cálculo dinámico 100% desde catálogo oficial SRI: Bosch 25%/20%, Ecuador 35%/30% — CERO precios quemados)
   else if (
@@ -1611,16 +2115,57 @@ export function runMiloHumanizerTurn(params: {
       vNormBat
     );
     const isTruckBat = /\b(hino|dutro|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo)\b/.test(vNormBat);
+    const isCode65Ah =
+      state.battery_group_code === "G65" ||
+      (state.battery_amp_requested === 65 && state.battery_group_code !== "G24" && state.battery_group_code !== "G66");
     const isGroup24Requested =
       isPickupBat ||
+      state.battery_group_code === "G24" ||
       (typeof state.battery_amp_requested === "number" &&
         state.battery_amp_requested >= 64 &&
-        state.battery_amp_requested <= 75) ||
+        state.battery_amp_requested <= 75 &&
+        state.battery_group_code !== "G66" &&
+        !isCode65Ah) ||
       /\bgrupo\s*24\b/i.test(low);
+    const isHighAmp100Plus =
+      state.battery_group_code === "G31_SHD" ||
+      state.battery_group_code === "N100" ||
+      (typeof state.battery_amp_requested === "number" && state.battery_amp_requested >= 100);
+    const isCodeN40 = state.battery_group_code === "N40" || state.battery_group_code === "NS40";
+    const isCodeNS60 = state.battery_group_code === "NS60";
+    const isCode66Ah = state.battery_group_code === "G66" || state.battery_amp_requested === 66;
 
-    const ecSku = isTruckBat ? "03027-HP" : isGroup24Requested ? "03024-FE" : "03042-FE";
-    const boSku = isTruckBat ? "02727HPS4" : isGroup24Requested ? "02724HPS4" : "02742HPIS4";
-    const ecRow = skuMap.get(ecSku) || skuMap.get("03042-FE");
+    const ecSku = isHighAmp100Plus
+      ? state.battery_group_code === "N100"
+        ? "030N100-SHD-I"
+        : "03031-SHD"
+      : isCodeN40
+      ? state.battery_group_code === "NS40"
+        ? "030NS40-HP"
+        : "030N40-HP"
+      : isCodeNS60
+      ? "030N40-HP"
+      : isCode65Ah || isCode66Ah
+      ? "03065-HP"
+      : isTruckBat || state.battery_group_code === "G27"
+      ? "03027-HP"
+      : isGroup24Requested
+      ? "03024-HP-I"
+      : "03042-HP";
+    const boSku = isHighAmp100Plus
+      ? "030N100-SHD-I"
+      : isCodeN40
+      ? "02742HPIS4"
+      : isCodeNS60
+      ? "02742HPIS4"
+      : isCode65Ah || isCode66Ah
+      ? "02724HPS4"
+      : isTruckBat || state.battery_group_code === "G27"
+      ? "02727HPS4"
+      : isGroup24Requested
+      ? "02724HPS4"
+      : "02742HPIS4";
+    const ecRow = skuMap.get(ecSku) || skuMap.get("03042-HP");
     const boRow = skuMap.get(boSku) || skuMap.get("02742HPIS4");
 
     const calcExactBattery = (row: CatalogPricingRow | undefined, isBosch: boolean) => {
@@ -1632,30 +2177,51 @@ export function runMiloHumanizerTurn(params: {
       const baseCents = Math.round(baseNoIva * 100);
       const dConPct = isBosch ? 25 : 35;
       const dSinPct = isBosch ? 20 : 30;
-      const conUsada = Math.round((baseCents * (100 - dConPct) * 115) / 10000) / 100;
-      const sinUsada = Math.round((baseCents * (100 - dSinPct) * 115) / 10000) / 100;
+      const conUsadaBase = Math.round((baseCents * (100 - dConPct) * 115) / 10000) / 100;
+      const sinUsadaBase = Math.round((baseCents * (100 - dSinPct) * 115) / 10000) / 100;
+      const conUsada = priceWithPolicy(conUsadaBase, isNational, isPedernales).finalUsd;
+      const sinUsada = priceWithPolicy(sinUsadaBase, isNational, isPedernales).finalUsd;
       const fallbackAmp = isTruckBat ? "95Ah" : isGroup24Requested ? (isBosch ? "64Ah" : "65Ah") : "55Ah";
-      return { sku: row.sku, amp: row.presentation || fallbackAmp, conUsada, sinUsada };
+      return {
+        sku: row.sku,
+        slug: row.slug,
+        amp: row.presentation || fallbackAmp,
+        conUsadaBase,
+        sinUsadaBase,
+        conUsada,
+        sinUsada,
+      };
     };
 
     const ecCalc = calcExactBattery(ecRow, false);
-    const boCalc = calcExactBattery(boRow, true);
+    const boCalc = calcExactBattery(boRow, boSku !== "030N100-SHD-I");
     const qtyBat = Math.max(1, state.battery_qty ?? 1);
-    skusUsed = [ecCalc?.sku, boCalc?.sku].filter((s): s is string => Boolean(s));
+    skusUsed = (state.battery_brand === "bosch" ? [boCalc?.sku, ecCalc?.sku] : [ecCalc?.sku, boCalc?.sku]).filter(
+      (s): s is string => Boolean(s)
+    );
+    const batDestLabel = state.ciudad_entrega && !isPedernales ? state.ciudad_entrega : "tu ciudad";
+    const batServiceNote =
+      isNational && !isPedernales
+        ? `con despacho y Envío GRATIS a ${batDestLabel} desde Sucursal Pedernales`
+        : "con instalación y chequeo sin costo en Sucursal Pedernales (Vía al Carmen)";
 
-    const unitChosen =
+    const unitBaseChosen =
       state.battery_brand === "bosch"
-        ? (state.battery_trade_in === false ? boCalc?.sinUsada : boCalc?.conUsada)
-        : (state.battery_trade_in === false ? ecCalc?.sinUsada : ecCalc?.conUsada);
+        ? (state.battery_trade_in === false || (isNational && !isPedernales) ? boCalc?.sinUsadaBase : boCalc?.conUsadaBase)
+        : (state.battery_trade_in === false || (isNational && !isPedernales) ? ecCalc?.sinUsadaBase : ecCalc?.conUsadaBase);
     state.quoted_total_usd =
-      unitChosen !== undefined && unitChosen !== null
-        ? Number(((Math.round(unitChosen * 100) * qtyBat) / 100).toFixed(2))
+      unitBaseChosen !== undefined && unitBaseChosen !== null
+        ? priceWithPolicy(Number(((Math.round(unitBaseChosen * 100) * qtyBat) / 100).toFixed(2)), isNational, isPedernales).finalUsd
         : null;
+    if (isNational && !isPedernales) {
+      state.flete_cotizado = "envio_gratis_incluido";
+    }
 
     const isLocalUrgencyPedernales =
-      isEmergencyNow ||
-      ((isPedernales || state.ad_tag === "AD-A10" || state.ad_tag === "AD-V13-BAT" || /\bpedernales\b/i.test(low)) &&
-        /\burgente\b/i.test(low));
+      !isNational &&
+      (isEmergencyNow ||
+        ((isPedernales || state.ad_tag === "AD-A10" || state.ad_tag === "AD-V13-BAT" || /\bpedernales\b/i.test(low)) &&
+          /\burgente\b/i.test(low)));
     if (isLocalUrgencyPedernales && (isPedernales || !state.ciudad_entrega)) {
       urgentLocalPedernales = true;
       intentTag = "cotizacion_bateria_emergencia";
@@ -1663,52 +2229,124 @@ export function runMiloHumanizerTurn(params: {
     const asksBatteryFor35 =
       /\bbater[ií]as?\s+(?:de\s+|a\s+)?\$?\s*35\b|\b(?:una|1)\s+de\s+\$?\s*35\b/i.test(low);
 
-    if (asksBatteryFor35 && ecCalc && boCalc) {
-      rawBubble =
-        `Batería Ecuador ${ecCalc.amp} $89.74 (-35% con usada) o Bosch S4 ${boCalc.amp} $112.33 (-25% con usada) c/IVA ` +
-        `($35 es la compra mínima para envío local gratis, no el precio de una batería). ¿Para qué modelo y año la buscas?`;
+    // Equivalencias directas para códigos técnicos (`>=100Ah` / `31 SHD 105Ah`, `N40/NS40`, `NS60`, `66Ah/66Ap C4`)
+    if (isHighAmp100Plus && ecCalc) {
+      const shd31 = calcExactBattery(skuMap.get("03031-SHD"), false) || ecCalc;
+      const n100 = calcExactBattery(skuMap.get("030N100-SHD-I"), false);
+      skusUsed = n100 ? ["03031-SHD", "030N100-SHD-I"] : ["03031-SHD"];
+      state.quoted_total_usd = isNational && !isPedernales ? shd31.sinUsada : shd31.conUsada;
+      const n100Bit = n100
+        ? ` y N100 SHD 104Ah en $${(isNational && !isPedernales ? n100.sinUsada : n100.conUsada).toFixed(2)}`
+        : "";
+      const price31 =
+        isNational && !isPedernales
+          ? `$${shd31.sinUsada.toFixed(2)} c/IVA con envío gratis nacional`
+          : `$${shd31.conUsada.toFixed(2)} (con usada) o $${shd31.sinUsada.toFixed(2)} sin usada c/IVA`;
+      const ask31 = state.ciudad_entrega
+        ? `¿Te separamos la 31 SHD 105Ah para ${state.ciudad_entrega}?`
+        : "¿Para qué ciudad la necesitas o retiras en Pedernales?";
+      rawBubble = `Para 100Ah+ / descarga pesada tenemos Batería Ecuador 31 SHD 105Ah en ${price31}${n100Bit}, con factura SRI y garantía escrita. ${ask31}`;
+    } else if (isCodeN40 && ecCalc) {
+      const codeLbl = state.battery_group_code === "NS40" ? "NS40 HP 45Ah" : "N40 HP 50Ah";
+      const priceN40 =
+        isNational && !isPedernales
+          ? `$${ecCalc.sinUsada.toFixed(2)} c/IVA con envío gratis`
+          : `$${ecCalc.conUsada.toFixed(2)} (con usada) o $${ecCalc.sinUsada.toFixed(2)} sin usada c/IVA`;
+      const askN40 = state.ciudad_entrega
+        ? `¿Confirmamos polaridad (borne derecho/izquierdo) para ${state.ciudad_entrega}?`
+        : "¿Nos confirmas ciudad y si el borne positivo va a la derecha o izquierda?";
+      rawBubble = `Sí tenemos Batería Ecuador ${codeLbl} (lote fresco + garantía escrita): ${priceN40}. ${askN40}`;
+    } else if (isCodeNS60 && ecCalc && boCalc) {
+      const ec42 = calcExactBattery(skuMap.get("03042-HP"), false);
+      skusUsed = ["030N40-HP", "03042-HP", "02742HPIS4"];
+      const pN40 = isNational && !isPedernales ? ecCalc.sinUsada : ecCalc.conUsada;
+      const p42 = ec42 ? (isNational && !isPedernales ? ec42.sinUsada : ec42.conUsada) : pN40;
+      const modeLbl = isNational && !isPedernales ? "con envío gratis" : "(con usada en Pedernales)";
+      rawBubble = `Para equivalente NS60 tenemos Ecuador N40 HP 50Ah en $${pN40.toFixed(2)} y 42 HP 62Ah en $${p42.toFixed(2)} c/IVA ${modeLbl}. ¿Nos confirmas tu ciudad y polaridad (borne derecho/izquierdo)?`;
+    } else if (isCode65Ah && qtyBat === 1 && !isLocalUrgencyPedernales && ecCalc && boCalc) {
+      skusUsed = state.battery_brand === "bosch" ? ["02724HPS4", "03065-HP"] : ["03065-HP", "02724HPS4"];
+      const p65 = isNational && !isPedernales ? ecCalc.sinUsada : ecCalc.conUsada;
+      const p65Sin = ecCalc.sinUsada;
+      const pBo = isNational && !isPedernales ? boCalc.sinUsada : boCalc.conUsada;
+      state.quoted_total_usd = state.battery_brand === "bosch" ? pBo : p65;
+      const price65Txt =
+        isNational && !isPedernales
+          ? `Ecuador 65 HP 65Ah en $${p65Sin.toFixed(2)} y Bosch S4 64Ah en $${pBo.toFixed(2)} c/IVA con envío gratis nacional`
+          : `Ecuador 65 HP 65Ah en $${p65.toFixed(2)} (con usada; $${p65Sin.toFixed(2)} sin usada) y Bosch S4 64Ah en $${pBo.toFixed(2)} c/IVA en Pedernales`;
+      const ask65 = state.ciudad_entrega
+        ? `¿Confirmamos polaridad (borne derecho/izquierdo) para ${state.ciudad_entrega}?`
+        : "¿Para qué ciudad la necesitas y qué polaridad (borne derecho/izquierdo) lleva tu vehículo?";
+      rawBubble = `Sí tenemos en 65Ah (lote fresco + factura SRI): ${price65Txt}. ${ask65}`;
+    } else if (isCode66Ah && ecCalc && boCalc) {
+      const ec66 = calcExactBattery(skuMap.get("03066-HP"), false);
+      skusUsed = ec66 ? ["03065-HP", "03066-HP", "02724HPS4"] : ["03065-HP", "02724HPS4"];
+      const p65 = isNational && !isPedernales ? ecCalc.sinUsada : ecCalc.conUsada;
+      const pBo = isNational && !isPedernales ? boCalc.sinUsada : boCalc.conUsada;
+      const p84Bit = ec66
+        ? ` (o Ecuador 66 HP 84Ah en $${(isNational && !isPedernales ? ec66.sinUsada : ec66.conUsada).toFixed(2)})`
+        : "";
+      const modeLbl = isNational && !isPedernales ? "con envío gratis" : "(con usada en Pedernales)";
+      const ask66 = state.ciudad_entrega
+        ? `¿Confirmamos polaridad (borne derecho/izquierdo) para ${state.ciudad_entrega}?`
+        : "¿En qué ciudad estás y el borne positivo va a la derecha o izquierda?";
+      rawBubble = `Para reemplazo de tu 66Ah tenemos equivalente directa Ecuador 65 HP 65Ah en $${p65.toFixed(2)} y Bosch S4 64Ah en $${pBo.toFixed(2)}${p84Bit} c/IVA ${modeLbl}. ${ask66}`;
+    } else if (asksBatteryFor35 && ecCalc && boCalc) {
+      rawBubble = isNational && !isPedernales
+        ? `Batería Ecuador ${ecCalc.amp} $${ecCalc.sinUsada.toFixed(2)} o Bosch S4 ${boCalc.amp} $${boCalc.sinUsada.toFixed(2)} c/IVA ${batServiceNote} ($35 es el mínimo para envío gratis en otros repuestos). ¿Para qué modelo y año la buscas?`
+        : `Batería Ecuador ${ecCalc.amp} $${ecCalc.conUsada.toFixed(2)} o Bosch S4 ${boCalc.amp} $${boCalc.conUsada.toFixed(2)} c/IVA (entregando tu usada; $35 es el mínimo de envío gratis, no el precio de una batería). ¿Para qué modelo y año la buscas?`;
     } else if (qtyBat >= 2 && ecCalc && boCalc) {
       const useBosch = state.battery_brand === "bosch";
       const chosen = useBosch ? boCalc : ecCalc;
-      const unitUsd = state.battery_trade_in === false ? chosen.sinUsada : chosen.conUsada;
-      const totalUsd = Number(((Math.round(unitUsd * 100) * qtyBat) / 100).toFixed(2));
+      const useNoTrade = state.battery_trade_in === false || (isNational && !isPedernales);
+      const unitBaseUsd = useNoTrade ? chosen.sinUsadaBase : chosen.conUsadaBase;
+      const baseTotalUsd = Number(((Math.round(unitBaseUsd * 100) * qtyBat) / 100).toFixed(2));
+      const totalUsd = priceWithPolicy(baseTotalUsd, isNational, isPedernales).finalUsd;
+      const unitEffUsd = Number((totalUsd / qtyBat).toFixed(2));
       const brandLbl = useBosch ? `Bosch S4 ${chosen.amp}` : `Ecuador ${chosen.amp}`;
-      const descLbl = useBosch
-        ? (state.battery_trade_in === false ? "-20% sin usada" : "-25% dejando usadas")
-        : (state.battery_trade_in === false ? "-30% sin usada" : "-35% dejando usadas");
+      const descLbl = useNoTrade
+        ? "sin entregar batería usada"
+        : "precio entregando tu batería usada en parte de pago";
       state.quoted_total_usd = totalUsd;
       state.awaiting_payment_order = true;
       rawBubble =
         `Para tu flota: ${qtyBat} baterías ${brandLbl} (${descLbl}) salen $${totalUsd.toFixed(2)} c/IVA ` +
-        `($${unitUsd.toFixed(2)} c/u) con factura electrónica SRI y entrega/instalación gratis en Pedernales. ` +
+        `($${unitEffUsd.toFixed(2)} c/u) con factura SRI y ${batServiceNote}. ` +
         `¿Confirmamos para enviarte datos y facturar?`;
     } else if (isLocalUrgencyPedernales && ecCalc && boCalc) {
       if (rawVeh) {
         rawBubble =
-          `Para ${veh}: Batería Ecuador ${ecCalc.amp} $${ecCalc.conUsada.toFixed(2)} (-35% con usada) o Bosch S4 ${boCalc.amp} $${boCalc.conUsada.toFixed(2)} (-25% con usada) c/IVA; ` +
-          `domicilio gratis en Pedernales en 15 min con escaneo y pago al recibir. ¿Me envías tu pin de ubicación GPS por WhatsApp?`;
+          `Para ${veh}: Batería Ecuador ${ecCalc.amp} $${ecCalc.conUsada.toFixed(2)} o Bosch S4 ${boCalc.amp} $${boCalc.conUsada.toFixed(2)} c/IVA (entregando tu usada); ` +
+          `atención a domicilio en Sucursal Pedernales con chequeo de carga sin costo y pago al recibir. ¿Me envías tu pin GPS por WhatsApp?`;
       } else {
         rawBubble =
-          `Batería Ecuador ${ecCalc.amp} $${ecCalc.conUsada.toFixed(2)} (-35% con usada) o Bosch S4 ${boCalc.amp} $${boCalc.conUsada.toFixed(2)} (-25% con usada) c/IVA; ` +
-          `domicilio gratis en Pedernales en 15 min con pago al recibir. ¿Me envías tu pin de ubicación GPS por WhatsApp y el modelo de tu vehículo?`;
+          `Batería Ecuador ${ecCalc.amp} $${ecCalc.conUsada.toFixed(2)} o Bosch S4 ${boCalc.amp} $${boCalc.conUsada.toFixed(2)} c/IVA (entregando tu usada); ` +
+          `atención a domicilio en Sucursal Pedernales con pago al recibir. ¿Me envías tu pin GPS y modelo de vehículo?`;
       }
     } else if (state.battery_brand === "bosch" && boCalc) {
+      rawBubble = isNational && !isPedernales
+        ? `Para ${veh}, la Bosch S4 ${boCalc.amp} sale $${boCalc.sinUsada.toFixed(2)} c/IVA ${batServiceNote}. ¿Confirmamos tu año exacto y ciudad para despachar?`
+        : `Para ${veh}, la Bosch S4 ${boCalc.amp} sale $${boCalc.conUsada.toFixed(2)} (entregando tu usada) o $${boCalc.sinUsada.toFixed(2)} sin usada c/IVA, ${batServiceNote}. ¿Retiras en local o domicilio?`;
+    } else if (state.battery_brand === "ecuador" && state.battery_trade_in === true && ecCalc && !isNational) {
       rawBubble =
-        `Para ${veh}, la Bosch S4 ${boCalc.amp} sale $${boCalc.conUsada.toFixed(2)} entregando usada (-25%) o $${boCalc.sinUsada.toFixed(2)} sin usada (-20%) c/IVA, con instalación y chequeo gratis en Pedernales. ¿Retiras en local (10-15 min) o domicilio?`;
-    } else if (state.battery_brand === "ecuador" && state.battery_trade_in === true && ecCalc) {
-      rawBubble =
-        `Para ${veh}, la Batería Ecuador ${ecCalc.amp} dejando tu usada (-35%) sale exactamente $${ecCalc.conUsada.toFixed(2)} c/IVA, con instalación y escaneo de alternador $0 GRATIS en Pedernales. ¿Me envías tu ubicación o pasas por Vía al Carmen?`;
+        `Para ${veh}, la Batería Ecuador ${ecCalc.amp} sale exactamente $${ecCalc.conUsada.toFixed(2)} c/IVA (entregando tu usada), ${batServiceNote}. ¿Me envías tu ubicación o pasas por Vía al Carmen?`;
     } else if (/\b(amper(?:i?[ao]s?|aje))\b/i.test(low) && !rawVeh && !isGroup24Requested && ecCalc) {
+      const p42Ec = priceWithPolicy(ecCalc.conUsadaBase, isNational, isPedernales).finalUsd;
+      const p42Bo = priceWithPolicy(112.34, isNational, isPedernales).finalUsd;
+      const p24Ec = priceWithPolicy(120.88, isNational, isPedernales).finalUsd;
+      const p24Bo = priceWithPolicy(136.03, isNational, isPedernales).finalUsd;
       rawBubble =
-        `En stock c/IVA (con usada): auto 55Ah Ecuador $${ecCalc.conUsada.toFixed(2)} / Bosch S4 $112.33, 4x4 64Ah-65Ah Ecuador $106.89 / Bosch $136.02, además de 45Ah y 95Ah-160Ah (envío local gratis en compras desde $35). ¿Para qué modelo y año la buscas?`;
+        `En stock c/IVA (${isNational && !isPedernales ? batServiceNote : "con usada en Pedernales"}): auto Ecuador HP $${p42Ec.toFixed(2)} / Bosch S4 $${p42Bo.toFixed(2)}, 4x4 Ecuador HP $${p24Ec.toFixed(2)} / Bosch S4 $${p24Bo.toFixed(2)}. ¿Para qué modelo y año la buscas?`;
     } else if (ecCalc && boCalc) {
       const leadVeh = rawVeh ? `Para ${veh}: ` : "";
       const trailQ = rawVeh ? "¿Cuál prefieres?" : "¿Para qué modelo y año la buscas?";
-      rawBubble =
-        `${leadVeh}Batería Ecuador ${ecCalc.amp} en $${ecCalc.conUsada.toFixed(2)} con usada ($${ecCalc.sinUsada.toFixed(2)} sin usada) y Bosch S4 ${boCalc.amp} en $${boCalc.conUsada.toFixed(2)} ($${boCalc.sinUsada.toFixed(2)} sin usada) c/IVA, instalación gratis en Pedernales (envío local gratis en compras desde $35). ${trailQ}`;
+      rawBubble = isNational && !isPedernales
+        ? `${leadVeh}Batería Ecuador ${ecCalc.amp} en $${ecCalc.sinUsada.toFixed(2)} y Bosch S4 ${boCalc.amp} en $${boCalc.sinUsada.toFixed(2)} c/IVA ${batServiceNote}. ${trailQ}`
+        : `${leadVeh}Batería Ecuador ${ecCalc.amp} en $${ecCalc.conUsada.toFixed(2)} (con usada; $${ecCalc.sinUsada.toFixed(2)} sin usada) y Bosch S4 ${boCalc.amp} en $${boCalc.conUsada.toFixed(2)} ($${boCalc.sinUsada.toFixed(2)} sin usada) c/IVA, ${batServiceNote}. ${trailQ}`;
     } else {
+      const pEcMin = priceWithPolicy(99.71, isNational, isPedernales).finalUsd;
+      const pBoMin = priceWithPolicy(112.34, isNational, isPedernales).finalUsd;
       rawBubble =
-        `Baterías Ecuador desde $89.74 (55Ah, -35% con usada) y Bosch S4 desde $112.33 (55Ah, -25% con usada) c/IVA; instalación gratis en Pedernales y envío local gratis en compras desde $35. ¿Para qué modelo y año la buscas?`;
+        `Baterías Ecuador HP desde $${pEcMin.toFixed(2)} y Bosch S4 HP desde $${pBoMin.toFixed(2)} c/IVA, ${batServiceNote}. ¿Para qué modelo y año la buscas?`;
     }
   }
   // 6B. Pedidos mixtos generales (canecas + cuartos/litros/galones resueltos dinámicamente sobre 426 SKUs)
@@ -1934,22 +2572,41 @@ export function runMiloHumanizerTurn(params: {
   else if (
     state.turn_count === 1 &&
     state.ad_tag &&
-    ["AD-B12", "AD-B06", "AD-B13", "AD-V13-BAT", "AD-V13-4X4", "AD-V13-5W30", "AD-V13-7L", "AD-A10", "AD-A16", "AD-A01"].includes(state.ad_tag) &&
+    ["AD-B10", "AD-B12", "AD-B06", "AD-B13", "AD-V13-BAT", "AD-V13-4X4", "AD-V13-5W30", "AD-V13-7L", "AD-A10", "AD-A16", "AD-A01"].includes(state.ad_tag) &&
     !state.vehiculo_modelo
   ) {
     intentTag = `ad_hook_${state.ad_tag.toLowerCase()}`;
-    if (state.ad_tag === "AD-V13-BAT" || state.ad_tag === "AD-A10") {
-      skusUsed = ["03042-FE", "02742HPIS4"];
-      state.quoted_total_usd = 89.74;
+    if (state.ad_tag === "AD-B10") {
+      const ec27Row = skuMap.get("03027-HP");
+      const bo27Row = skuMap.get("02727HPS4");
+      const ec27Base = ec27Row ? Math.round((Math.round((ec27Row.base_price_no_iva || ec27Row.quoted_pvp_iva / 1.15) * 100) * 70 * 115) / 10000) / 100 : 146.97;
+      const bo27Base = bo27Row ? Math.round((Math.round((bo27Row.base_price_no_iva || bo27Row.quoted_pvp_iva / 1.15) * 100) * 80 * 115) / 10000) / 100 : 163.26;
+      const ec27Nat = priceWithPolicy(ec27Base, true, true).finalUsd;
+      const bo27Nat = priceWithPolicy(bo27Base, true, true).finalUsd;
+      skusUsed = ["03027-HP", "02727HPS4"];
+      state.quoted_total_usd = ec27Nat;
       rawBubble =
-        `Batería Ecuador 55Ah $89.74 (-35% con usada) y Bosch S4 55Ah $112.33 (-25% con usada) c/IVA; ` +
-        `instalación a domicilio $0 gratis en Pedernales (envío local gratis en compras desde $35). ¿Para qué modelo y año la buscas?`;
+        `Baterías Grupo 27 HP para camionetas con ENVÍO GRATIS a todo Ecuador: Ecuador 27 HP 95Ah $${ec27Nat.toFixed(2)} y Bosch S4 27 HP 88Ah $${bo27Nat.toFixed(2)} c/IVA (también tenemos Grupo 42 HP, 24 HP y 31 SHD para camiones). ¿Para qué marca, modelo, año y ciudad la necesitas?`;
+    } else if (state.ad_tag === "AD-V13-BAT" || state.ad_tag === "AD-A10") {
+      const ec42Row = skuMap.get("03042-HP");
+      const bo42Row = skuMap.get("02742HPIS4");
+      const ec42Con = ec42Row ? Math.round((Math.round((ec42Row.base_price_no_iva || ec42Row.quoted_pvp_iva / 1.15) * 100) * 65 * 115) / 10000) / 100 : 99.71;
+      const bo42Con = bo42Row ? Math.round((Math.round((bo42Row.base_price_no_iva || bo42Row.quoted_pvp_iva / 1.15) * 100) * 75 * 115) / 10000) / 100 : 112.33;
+      skusUsed = ["03042-HP", "02742HPIS4"];
+      state.quoted_total_usd = ec42Con;
+      rawBubble =
+        `Batería Ecuador 42 HP 62Ah $${ec42Con.toFixed(2)} y Bosch 42 HP S4 55Ah $${bo42Con.toFixed(2)} c/IVA (precio entregando tu batería usada en parte de pago); ` +
+        `instalación y chequeo de carga sin costo en nuestro local de Vía al Carmen (Pedernales). ¿Para qué marca, modelo y año la buscas?`;
     } else if (state.ad_tag === "AD-V13-4X4") {
-      skusUsed = ["03024-FE", "02724HPS4"];
-      state.quoted_total_usd = 106.89;
+      const ec24Row = skuMap.get("03024-HP-I");
+      const bo24Row = skuMap.get("02724HPS4");
+      const ec24Con = ec24Row ? Math.round((Math.round((ec24Row.base_price_no_iva || ec24Row.quoted_pvp_iva / 1.15) * 100) * 65 * 115) / 10000) / 100 : 120.88;
+      const bo24Con = bo24Row ? Math.round((Math.round((bo24Row.base_price_no_iva || bo24Row.quoted_pvp_iva / 1.15) * 100) * 75 * 115) / 10000) / 100 : 136.02;
+      skusUsed = ["03024-HP-I", "02724HPS4"];
+      state.quoted_total_usd = ec24Con;
       rawBubble =
-        `Grupo 24 4x4: Batería Ecuador 65Ah $106.89 (-35% con usada) y Bosch S4 64Ah $136.02 (-25% con usada) c/IVA; ` +
-        `instalación $0 gratis en Pedernales (envío local gratis en compras desde $35). ¿Para qué modelo y año la buscas?`;
+        `Grupo 24 HP 4x4: Batería Ecuador 24 HP 85Ah $${ec24Con.toFixed(2)} y Bosch 24 HP S4 64Ah $${bo24Con.toFixed(2)} c/IVA (precio entregando tu batería usada en parte de pago); ` +
+        `instalación y chequeo de carga sin costo en Vía al Carmen (Pedernales). ¿Para qué marca, modelo y año la buscas?`;
     } else if (state.ad_tag === "AD-V13-5W30" || state.ad_tag === "AD-A16") {
       skusUsed = ["COMBO-MANNOL-1B"];
       state.quoted_total_usd = c5w30Base;
@@ -2002,11 +2659,13 @@ export function runMiloHumanizerTurn(params: {
     /\b(precio|precios|peecio|cu[aá]nto\s+(?:cuesta|vale|sale)|valores|info(?:rmaci[oó]n)?|cotizar)\b/i.test(low)
   ) {
     intentTag = "consulta_precio_base_primero";
-    skusUsed = ["COMBO-MANNOL-1B", "03042-FE"];
+    const ec42RowBase = skuMap.get("03042-HP");
+    const ec42ConBase = ec42RowBase ? Math.round((Math.round((ec42RowBase.base_price_no_iva || ec42RowBase.quoted_pvp_iva / 1.15) * 100) * 65 * 115) / 10000) / 100 : 99.71;
+    skusUsed = ["COMBO-MANNOL-1B", "03042-HP"];
     state.quoted_total_usd = c5w30Base;
     rawBubble =
-      `Combos MANNOL + filtro desde $${c20w50Base.toFixed(2)} (5L) / $${c5w30Base.toFixed(2)} (5W-30 5L) y Baterías desde $89.74 (55Ah con usada) c/IVA ` +
-      `(envío local gratis en compras desde $35). ¿Para qué modelo y año lo buscas?`;
+      `Combos MANNOL + filtro desde $${c20w50Base.toFixed(2)} (5L) / $${c5w30Base.toFixed(2)} (5W-30 5L) y Baterías HP desde $${ec42ConBase.toFixed(2)} (62Ah con usada) c/IVA ` +
+      `(envío local gratis en compras desde $35). ¿Para qué marca, modelo y año lo buscas?`;
   }
   // 10. Cotización determinista por vehículo / viscosidad / caneca con memoria anti-repetición
   else if (state.vehiculo_modelo || state.viscosidad || state.wants_caneca || state.tipo_motor_combustible === "hibrido") {
@@ -2134,7 +2793,7 @@ export function runMiloHumanizerTurn(params: {
           const nameHasLiters = /\b[45]\s*l\b/i.test(galRow.name);
           const extraTxt =
             extraQty > 0
-              ? ` + ${extraQty}×1L extra (${totalLiters}L)`
+              ? ` ($${galUnitUsd.toFixed(2)}) + ${extraQty}×1L ($${litUnitUsd.toFixed(2)} c/u) [${totalLiters}L]`
               : nameHasLiters
                 ? ""
                 : ` (${baseLiters}L)`;
@@ -2272,7 +2931,35 @@ export function runMiloHumanizerTurn(params: {
   }
 
   state.quoted_skus = skusUsed;
-  const singleQBubble = enforceSingleTrailingQuestion(rawBubble);
+  const primarySlugRow = skusUsed
+    .map((s) => skuMap.get(s.toUpperCase()))
+    .find((row) => Boolean(row?.slug));
+  const resolvedWebUrl: string | null = primarySlugRow?.slug
+    ? `https://www.liderpropedernales.com/productos/${toAsciiSlugSegment(primarySlugRow.slug)}`
+    : intentTag.startsWith("cotizacion_") || intentTag === "saludo_organico"
+      ? "https://www.liderpropedernales.com/encuentra-tu-producto"
+      : null;
+
+  let bubbleWithWeb = rawBubble;
+  if (
+    resolvedWebUrl &&
+    !bubbleWithWeb.includes("liderpropedernales.com") &&
+    !state.awaiting_payment_order &&
+    intentTag !== "comprobante_pendiente_verificacion"
+  ) {
+    const candidate = `${bubbleWithWeb.trim()} Ficha: ${resolvedWebUrl}`;
+    if (candidate.length <= MAX_BUBBLE_CHARS) {
+      bubbleWithWeb = candidate;
+    } else {
+      const shortUrl = resolvedWebUrl.replace(/^https:\/\/www\./, "");
+      const candidateShort = `${bubbleWithWeb.trim()} ${shortUrl}`;
+      if (candidateShort.length <= MAX_BUBBLE_CHARS) {
+        bubbleWithWeb = candidateShort;
+      }
+    }
+  }
+
+  const singleQBubble = enforceSingleTrailingQuestion(bubbleWithWeb);
   const rawBubbles = enforceMicroBubbles(singleQBubble, MAX_BUBBLES_PER_TURN);
   const guarded = validateAndRepairClosingReply({
     reply: rawBubbles.join("\n\n"),
@@ -2281,6 +2968,7 @@ export function runMiloHumanizerTurn(params: {
     turnCount: state.turn_count,
     orderCreated: false,
     comprobanteRecibido: intentTag === "comprobante_pendiente_verificacion",
+    escalatedToHuman: state.escalated,
     isPedernalesLocal: isPedernales,
     quotedTotalUsd: state.quoted_total_usd,
     itemSummary: state.vehiculo_modelo || (skusUsed.length > 0 ? skusUsed.join(" + ") : null),
@@ -2316,6 +3004,7 @@ export function runMiloHumanizerTurn(params: {
     maxBubbleChars,
     quotedTotalUsd: state.quoted_total_usd,
     skusUsed,
+    webUrl: resolvedWebUrl,
     intentTag,
     escalated: state.escalated,
     escalationPacket,

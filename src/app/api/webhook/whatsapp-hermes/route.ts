@@ -1,37 +1,56 @@
 import crypto from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
 import { META_CONFIG } from "@/data/metaConfig";
+import { VEHICLE_DATABASE } from "@/data/vehicles";
 import privatePricing from "@/data/privatePricing.server.json";
 import {
   AUDIO_FALLBACK_REPLY_ES,
-  analyzeInboundProductPhotoBuffer,
   downloadMetaWhatsAppMedia,
   isAudioTranscriptionConfigured,
   transcribeAudioBuffer,
 } from "@/lib/audioTranscriber";
+import {
+  analyzeAutomotiveImageWithVision,
+  downloadMetaWhatsAppMediaHighRes,
+  toPersistedMediaAnalysis,
+  type AutomotiveVisionAnalysis,
+  type VisionCatalogRow,
+} from "@/lib/miloVisionEngine";
 import { formatVehicleLabel, resolveAdContext } from "@/lib/hermesCatalog";
 import {
   buildEscalationInlineKeyboard,
   cancelPendingQuoteFollowups,
+  cancelPendingReactivationTouches,
   claimInboundBurstIfWinner,
   claimWebhookMessageId,
+  dispatchWarmQuoteStaffAlert,
   flagCustomerHumanEscalation,
   getCustomer,
   getLatestOrderNeedingReceipt,
+  getLatestReactivationContextForSession,
   getRecentMessages,
   insertMessage,
+  isForeignB2bSupplierSpam,
   isInboundNonceStillCurrent,
   recordConversionEvent,
+  recordCustomerLopdpOptOut,
   registerInboundBurstMessage,
   resolvePgDebounceWindowMs,
   sendTelegramAlert,
   sendTelegramMediaAlert,
+  syncConversationReactivationQueue,
   upsertCustomer,
   upsertScheduledFollowup,
   type AdAttribution,
   type CommercialState,
   type CustomerRecord,
 } from "@/lib/hermesDb";
+import {
+  detectLopdpOptOut,
+  detectSoftDecline,
+  resolveReactivationButtonInboundContext,
+} from "@/lib/miloReactivationEngine";
+import { evaluateEscalationPolicy } from "@/lib/escalationGuard";
 import {
   buildQuote18hFollowupPlan,
   detectMaintenanceFollowupIntent,
@@ -267,6 +286,20 @@ interface MetaChangeItem {
 
 type InboundWhatsAppMessage = NonNullable<NonNullable<MetaChangeItem["value"]>["messages"]>[number];
 
+function extractInboundButtonId(msg: InboundWhatsAppMessage): string | null {
+  if (msg.type === "interactive") {
+    return (
+      msg.interactive?.button_reply?.id ||
+      msg.interactive?.list_reply?.id ||
+      null
+    );
+  }
+  if (msg.type === "button") {
+    return msg.button?.payload || msg.button?.text || null;
+  }
+  return null;
+}
+
 function extractInboundText(msg: InboundWhatsAppMessage): string {
   if (msg.type === "text" && msg.text?.body) {
     return msg.text.body.trim();
@@ -306,9 +339,14 @@ async function syncLeadFollowupsAfterTurn(params: {
   const now = new Date();
   const nowIso = now.toISOString();
   if (params.orderCreated) {
-    await cancelPendingQuoteFollowups(params.sessionId);
+    await Promise.all([
+      cancelPendingQuoteFollowups(params.sessionId),
+      cancelPendingReactivationTouches(params.sessionId, "ORDER_COMPLETED"),
+    ]);
     return;
   }
+
+  await syncConversationReactivationQueue(params.sessionId, { now });
 
   const followupIntent = detectMaintenanceFollowupIntent(params.sourceMessage, now, params.quotedTotalUsd);
   if (followupIntent?.detected) {
@@ -571,18 +609,280 @@ export async function POST(req: NextRequest) {
           const targetPhoneId = phoneId || META_CONFIG.phoneNumberId247;
           const contactName = sanitizeCustomerName(contactNameByWaId.get(from) || null);
 
-          const textBody = extractInboundText(msg);
+          let textBody = extractInboundText(msg);
+          const buttonIdOrPayload = extractInboundButtonId(msg);
           const adAttribution = extractAdAttribution(msg, textBody);
 
           // Política de calidad Meta CAPI (Orden #122): NO disparar Lead/Contact en mensajes fríos entrantes.
           // La señal CAPI (`QualifiedLead` / `Purchase`) se emite ÚNICAMENTE al confirmar pedido / intención real de pago o venta pagada.
 
-          if (textBody) {
-            const dedupKey = msg.id ? `wa:${msg.id}` : `wa_txt:${from}:${textBody.slice(0, 60)}`;
+          if (textBody || buttonIdOrPayload) {
+            const dedupKey = msg.id ? `wa:${msg.id}` : `wa_txt:${from}:${(textBody || buttonIdOrPayload || "").slice(0, 60)}`;
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
             const sessionId = `wa:${from}`;
+
+            // Al recibir cualquier interacción del cliente, cancelar toques pendientes del ciclo previo
+            await cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED");
+
+            // Guardia Anti-Spam Proveedores B2B Extranjeros (ej. +86 con pitch comercial en inglés):
+            // Registra el mensaje en Postgres para auditoría sin cotizar catálogo ni disparar alertas/seguimientos.
+            const spamVerdict = isForeignB2bSupplierSpam({ phone: from, text: textBody });
+            let isRepeatForeignSpam = false;
+            if (!spamVerdict.isSpam && !from.replace(/\D/g, "").startsWith("593")) {
+              const prevMsgs = await getRecentMessages(sessionId, 3);
+              isRepeatForeignSpam = prevMsgs.some((m) => m.intentTag === "foreign_b2b_supplier_spam");
+            }
+            if (spamVerdict.isSpam || isRepeatForeignSpam) {
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody,
+                  intentTag: "foreign_b2b_supplier_spam",
+                  adId: adAttribution?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? null,
+                });
+                console.log("[MiloWebhook] BLOCKED_FOREIGN_B2B_SUPPLIER_SPAM", {
+                  prefix: from.replace(/\D/g, "").slice(0, 3),
+                  reason: spamVerdict.reason || "repeat_foreign_spam_session",
+                });
+              });
+              continue;
+            }
+
             const existingCust = await getCustomer(sessionId);
+
+            // Detección de clic en botones del Motor de Reactivación (Toques 1/2 o Reapertura 24h desde Plantilla Toque 3/4)
+            // y cumplimiento inmediato de baja/oposición LOPDP Ecuador ("no gracias", "ya compré", "parar", "no molestar").
+            const isLikelyReactButton =
+              msg.type === "interactive" ||
+              msg.type === "button" ||
+              /^milo_react_/i.test(buttonIdOrPayload || "");
+            const reactSnap = isLikelyReactButton
+              ? await getLatestReactivationContextForSession(sessionId).catch(() => null)
+              : null;
+            const savedProdSummary =
+              existingCust?.commercialState?.cartItems?.map((i) => i.name).join(" + ") ||
+              existingCust?.lastQuote?.options?.[0]?.items?.map((i) => i.name).join(" + ") ||
+              reactSnap?.productFocusLabel ||
+              null;
+            const savedTotalUsd =
+              existingCust?.lastQuote?.options?.[0]?.totalUsd ??
+              existingCust?.commercialState?.escalationContext?.confirmedSubtotalUsd ??
+              reactSnap?.quotedTotalUsd ??
+              null;
+            const savedVehicleLabel =
+              formatVehicleLabel(existingCust?.activeVehicle ?? null) ||
+              reactSnap?.vehicleLabel ||
+              null;
+            const btnCtx = resolveReactivationButtonInboundContext({
+              buttonIdOrPayload,
+              buttonTitleOrText: textBody,
+              savedProductLabel: savedProdSummary,
+              savedTotalUsd,
+              vehicleLabel: savedVehicleLabel,
+            });
+            const optOutCheck = detectLopdpOptOut(buttonIdOrPayload || textBody);
+            const softDeclineCheck = detectSoftDecline(textBody);
+
+            if (btnCtx.isOptOut || optOutCheck.optedOut) {
+              const phrase = optOutCheck.matchedPhrase || "button_opt_out";
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || buttonIdOrPayload || "SOLICITUD_BAJA_LOPDP",
+                  intentTag: "lopdp_opt_out_request",
+                  adId: adAttribution?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? null,
+                });
+                await recordCustomerLopdpOptOut(sessionId, phrase);
+                const ack =
+                  btnCtx.softAckReply ||
+                  "Entendido, hemos registrado tu solicitud y no enviaremos más recordatorios por este medio. Cuando necesites algo en LíderPro Pedernales, aquí estaremos a tus órdenes.";
+                await sendMetaWhatsAppReply(targetPhoneId, from, ack);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: ack,
+                  intentTag: "lopdp_opt_out_confirmed",
+                });
+              });
+              continue;
+            }
+
+            if (softDeclineCheck.declined) {
+              const phrase = softDeclineCheck.matchedPhrase || "soft_decline";
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || "RECHAZO_SUAVE",
+                  intentTag: "rechazo_suave_inbound",
+                  adId: adAttribution?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? null,
+                });
+                await cancelPendingReactivationTouches(sessionId, `SOFT_DECLINE:${phrase}`);
+                const softClose =
+                  "¡Entendido, con todo gusto! Disculpa si no era la medida exacta que buscabas; aquí quedamos a las órdenes en LíderPro Pedernales cuando necesites verificar otro amperaje o repuesto. No te enviaremos más recordatorios automáticos.";
+                await sendMetaWhatsAppReply(targetPhoneId, from, softClose);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: softClose,
+                  intentTag: "rechazo_suave_cierre",
+                });
+              });
+              continue;
+            }
+
+            if (btnCtx.isSoftRelease && btnCtx.softAckReply) {
+              const softReply = btnCtx.softAckReply;
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || buttonIdOrPayload || "Liberar por ahora",
+                  intentTag: "reactivation_soft_release_inbound",
+                });
+                await sendMetaWhatsAppReply(targetPhoneId, from, softReply);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: softReply,
+                  intentTag: "reactivation_soft_release_ack",
+                });
+              });
+              continue;
+            }
+
+            if (btnCtx.isAdvisorHandoff) {
+              const advisorReply =
+                btnCtx.directContextReply ||
+                "¡Con gusto! Ya le pasé tu consulta a un asesor de LíderPro Pedernales para que te atienda personalmente por este mismo chat en seguida.";
+              queuedJobs.push(async () => {
+                const effCity = existingCust?.city ?? reactSnap?.city ?? null;
+                const isPedLocalBtn = isPedernalesLocalCity(effCity);
+                // Validar compuerta anti-bloqueo en Turno 1 (`EXPLICIT_HUMAN_REQUEST` siempre habilitado)
+                evaluateEscalationPolicy({
+                  turnCount: 1,
+                  userText: textBody || buttonIdOrPayload || "💬 Hablar con asesor",
+                  isPedernalesLocal: isPedLocalBtn,
+                  isNationalLead: !isPedLocalBtn && Boolean(effCity),
+                  hasQualifiedVehicle: Boolean(savedVehicleLabel),
+                  quotedTotalUsd: savedTotalUsd,
+                  matchedSkusCount: 0,
+                });
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || "💬 Hablar con asesor",
+                  intentTag: "reactivation_advisor_handoff_inbound",
+                  adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? existingCust?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
+                });
+                await Promise.all([
+                  cancelPendingQuoteFollowups(sessionId),
+                  cancelPendingReactivationTouches(sessionId, "ESCALATED_TO_HUMAN"),
+                ]);
+                const recent = await getRecentMessages(sessionId, 6);
+                const safeName = sanitizeCustomerName(existingCust?.name ?? contactName) || "Cliente WhatsApp";
+                const verifiedEsc = buildVerifiedEscalationPayload({
+                  cleanMessage: textBody || "💬 Hablar con asesor",
+                  customerName: safeName,
+                  city: effCity,
+                  vehicleLabel: savedVehicleLabel,
+                  quotedTotalUsd: savedTotalUsd,
+                  selectedSkusLabel: savedProdSummary,
+                  clientMentionedFilters: Boolean(existingCust?.commercialState?.escalationContext?.clientMentionedFilters),
+                  reasonOverride: "SOLICITUD DIRECTA DE ASESOR (Botón Reactivación WhatsApp)",
+                  urgency: "alta",
+                  dispatchTimingPhrase: getDispatchTimingPhraseEC(),
+                });
+                await flagCustomerHumanEscalation({
+                  phoneOrSession: sessionId,
+                  reason: verifiedEsc.reason,
+                  summary: savedProdSummary || "Cliente solicitó hablar con asesor desde botón de reactivación",
+                  urgency: "alta",
+                  customerName: existingCust?.name ?? contactName ?? null,
+                  customerPhone: from,
+                  city: effCity,
+                  adTag: adAttribution?.adTag ?? existingCust?.adTag ?? null,
+                  adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                  quotedTotalUsd: savedTotalUsd,
+                  vehicleLabel: savedVehicleLabel,
+                  quotedSummary: savedProdSummary,
+                  confirmedByClient: verifiedEsc.confirmedByClient,
+                  missingFieldsAsked: verifiedEsc.missingFieldsAsked,
+                  actionNeeded: "Atender personalmente al cliente por WhatsApp (pulsó 💬 Hablar con asesor).",
+                  howToHandle: verifiedEsc.howToHandle,
+                  suggestedReply: verifiedEsc.suggestedReply,
+                  paymentStatusLabel: verifiedEsc.paymentStatusLabel,
+                  modalidadEntrega: verifiedEsc.modalidadEntrega,
+                  comprobanteRecibido: false,
+                  recentMessages: recent,
+                  sendLiveAlerts: true,
+                });
+                await sendMetaWhatsAppReply(targetPhoneId, from, advisorReply);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: advisorReply,
+                  intentTag: "escalamiento_humano",
+                  adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? existingCust?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
+                });
+              });
+              continue;
+            }
+
+            if (btnCtx.isVehicleSpecRequest && btnCtx.directContextReply) {
+              const specReply = btnCtx.directContextReply;
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || "🚗 Indicar año/motor",
+                  intentTag: "reactivation_vehicle_spec_inbound",
+                  adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? existingCust?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
+                });
+                await cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED_VEHICLE_SPEC_BUTTON");
+                await sendMetaWhatsAppReply(targetPhoneId, from, specReply);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: specReply,
+                  intentTag: "reactivation_vehicle_spec_prompt",
+                  adId: adAttribution?.adId ?? existingCust?.adId ?? null,
+                  adTag: adAttribution?.adTag ?? existingCust?.adTag ?? null,
+                  ctwaClid: adAttribution?.ctwaClid ?? existingCust?.ctwaClid ?? null,
+                });
+              });
+              continue;
+            }
+
+            if (btnCtx.isReactivationReply && btnCtx.syntheticUserPromptForMilo) {
+              textBody = btnCtx.syntheticUserPromptForMilo;
+            }
             const muteVerdict = evaluateHumanEscalationMuteLock({
               needsHuman: existingCust?.needsHuman,
               escalatedAt: existingCust?.escalatedAt,
@@ -883,29 +1183,71 @@ export async function POST(req: NextRequest) {
                 Boolean(pendingOrder) ||
                 Boolean(existingCust?.commercialState?.humanizerState?.awaiting_payment_order);
 
-              // Etapa 1 + Descarga + Etapa 2 Visión ANTES de decidir si es comprobante bancario o foto de producto/repuesto (Caso #31)
+              // Etapa 1 + Descarga Alta Resolución + Motor Visión Automotriz V2 (7 categorías + cruce catálogo)
               let downloadedBuffer: Buffer | null = null;
               let downloadedMime = mimeType;
               let visionSummary = "";
               let visionDetectedReceipt: boolean | null = null;
+              let visionAnalysis: AutomotiveVisionAnalysis | null = null;
+
+              const adTagUpper = (adAttribution?.adTag || existingCust?.adTag || "").toUpperCase();
+              const isPedLocalImg = isPedernalesLocalCity(existingCust?.city ?? null);
+              const isNationalImg = !isPedLocalImg && (/^AD-B/i.test(adTagUpper) || Boolean(existingCust?.city));
 
               if (mediaId && waToken) {
-                const dl = await downloadMetaWhatsAppMedia(mediaId, waToken);
+                const dl = await downloadMetaWhatsAppMediaHighRes(mediaId, waToken);
                 if (dl.ok && dl.buffer) {
                   downloadedBuffer = dl.buffer;
                   downloadedMime = dl.mimeType && dl.mimeType !== "audio/ogg" ? dl.mimeType : mimeType;
                   if (msg.type === "image") {
-                    const vis = await analyzeInboundProductPhotoBuffer({
+                    visionAnalysis = await analyzeAutomotiveImageWithVision({
                       buffer: downloadedBuffer,
                       mimeType: downloadedMime,
                       caption,
+                      filename,
+                      mediaId,
+                      hasPendingPaymentOrder: hasRealPendingPaymentOrder,
+                      isNational: isNationalImg,
+                      isPedernales: isPedLocalImg,
+                      catalog: privatePricing as VisionCatalogRow[],
+                      vehicleDb: VEHICLE_DATABASE,
                     });
-                    if (vis.ok && vis.summary) {
-                      visionSummary = vis.summary;
-                      visionDetectedReceipt = Boolean(vis.looksLikeReceipt);
-                    }
+                    visionSummary = `[${visionAnalysis.category}] ${visionAnalysis.summary}`;
+                    visionDetectedReceipt = visionAnalysis.routeToPaymentVerification;
                   }
                 }
+              }
+
+              // Persistir contexto visual en Postgres (`lastMediaAnalysis`) para fusión multi-turno ("¿tienen este?", "es para mi D-Max")
+              if (visionAnalysis && !visionAnalysis.routeToPaymentVerification) {
+                const persistedMedia = toPersistedMediaAnalysis(visionAnalysis);
+                const nextVisualState: CommercialState = {
+                  cartItems: existingCust?.commercialState?.cartItems ?? [],
+                  discussedCategories: existingCust?.commercialState?.discussedCategories ?? [],
+                  batteryTradeIn: existingCust?.commercialState?.batteryTradeIn ?? null,
+                  salesStage: existingCust?.commercialState?.salesStage ?? "descubrimiento",
+                  lastSuggestedItems: existingCust?.commercialState?.lastSuggestedItems ?? [],
+                  lastRecommendedSkus: existingCust?.commercialState?.lastRecommendedSkus ?? [],
+                  escalationContext: existingCust?.commercialState?.escalationContext ?? null,
+                  humanizerState: existingCust?.commercialState?.humanizerState ?? null,
+                  lastMediaAnalysis: persistedMedia,
+                  unmappedDiagnosticAttempts: existingCust?.commercialState?.unmappedDiagnosticAttempts ?? 0,
+                  preOrderType: existingCust?.commercialState?.preOrderType ?? null,
+                  updatedAt: new Date().toISOString(),
+                };
+                await upsertCustomer({
+                  phoneOrSession: sessionId,
+                  name: existingCust?.name ?? contactName ?? null,
+                  activeVehicle: existingCust?.activeVehicle ?? null,
+                  city: existingCust?.city ?? null,
+                  customerType: existingCust?.customerType ?? "particular",
+                  commercialState: nextVisualState,
+                  adId: existingCust?.adId ?? adAttribution?.adId ?? null,
+                  adTag: existingCust?.adTag ?? adAttribution?.adTag ?? null,
+                  ctwaClid: existingCust?.ctwaClid ?? adAttribution?.ctwaClid ?? null,
+                  adHeadline: existingCust?.adHeadline ?? adAttribution?.adHeadline ?? null,
+                  funnelStage: existingCust?.funnelStage ?? "chat_iniciado",
+                });
               }
 
               const twoStage = classifyInboundImageTwoStage({
@@ -917,6 +1259,7 @@ export async function POST(req: NextRequest) {
                 visionLooksLikeReceipt: visionDetectedReceipt,
               });
               const looksLikeReceipt =
+                visionAnalysis?.routeToPaymentVerification === true ||
                 twoStage.finalCategory === "COMPROBANTE_TRANSFERENCIA" ||
                 (msg.type === "document" && twoStage.finalCategory !== "FOTO_PRODUCTO_REPUESTO");
 
@@ -935,8 +1278,13 @@ export async function POST(req: NextRequest) {
                 dispatchTimingPhrase: getDispatchTimingPhraseEC(),
               });
 
+              if (looksLikeReceipt) {
+                await Promise.all([
+                  cancelPendingQuoteFollowups(sessionId),
+                  cancelPendingReactivationTouches(sessionId, "PAYMENT_RECEIPT_UNDER_REVIEW"),
+                ]);
+              }
               if (looksLikeReceipt && existingCust) {
-                await cancelPendingQuoteFollowups(sessionId);
                 const prevCtx = existingCust.commercialState?.escalationContext;
                 const nextCommercialState: CommercialState = {
                   cartItems: existingCust.commercialState?.cartItems ?? [],
@@ -1025,6 +1373,16 @@ export async function POST(req: NextRequest) {
 
               await withWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken, async () => {
                 if (!looksLikeReceipt) {
+                  // Dedup ráfaga de múltiples fotos en <4s para evitar respuestas duplicadas (caso Bean)
+                  const imgBurstKey = `wa_img_burst:${from}:${Math.floor(Date.now() / 4000)}`;
+                  const isFirstImageInBurst = await claimWebhookMessageId(imgBurstKey);
+                  if (!isFirstImageInBurst) {
+                    console.log("[MiloWebhook] DEDUPED_MULTI_IMAGE_BURST", {
+                      toSuffix: from.slice(-4),
+                      category: visionAnalysis?.category ?? "unknown",
+                    });
+                    return;
+                  }
                   const enrichedImagePrompt = [
                     caption.trim(),
                     visionSummary ? `[Análisis visual foto cliente: ${visionSummary}]` : "[Foto de envase/producto adjunta]",
@@ -1040,6 +1398,7 @@ export async function POST(req: NextRequest) {
                     isImageAttachment: true,
                     imageCaption: [caption, visionSummary].filter(Boolean).join(" ").trim() || null,
                     imageFilename: filename,
+                    visionAnalysis,
                     timeoutMs: 11000,
                   });
                   for (const bubble of (hermes.bubbles?.length ? hermes.bubbles.slice(0, 1) : [hermes.reply])) {
@@ -1149,6 +1508,58 @@ export async function POST(req: NextRequest) {
                 "[MiloWebhook] followup_capture_nonfatal",
                 fuErr instanceof Error ? fuErr.message : String(fuErr)
               );
+            }
+            // Alerta Ejecutiva de Cierre Asistido (Warm-Quote Alert):
+            // PROHIBIDO interrumpir en Turno 1 antes de tener vehículo+año calificados Y modalidad (Local vs Nacional).
+            if (
+              !hermes.escalatedToHuman &&
+              !hermes.orderCreated &&
+              (hermes.turnCount ?? 1) >= 2 &&
+              hermes.intentTag !== "producto_sin_stock" &&
+              hermes.intentTag !== "fuera_de_tema" &&
+              hermes.intentTag !== "pregunta_ilogica"
+            ) {
+              const effVehicle = hermes.activeVehicle ?? item.existingCust?.activeVehicle ?? null;
+              const vehLabel = formatVehicleLabel(effVehicle) || null;
+              const hasVehYear = Boolean(effVehicle?.year) || /\b(19[89]\d|20[0-2]\d)\b/.test(vehLabel || "");
+              const effCity = hermes.city ?? item.existingCust?.city ?? null;
+              const effAdTag = item.adAttribution?.adTag ?? item.existingCust?.adTag ?? null;
+              const modalityConfirmed =
+                Boolean(effCity && effCity.trim().length > 1) ||
+                Boolean(effAdTag && /^AD-B/i.test(effAdTag)) ||
+                Boolean(hermes.preOrderType);
+              const hasQuoteSignal =
+                Boolean(vehLabel) &&
+                hasVehYear &&
+                modalityConfirmed &&
+                ((hermes.quotedTotalUsd !== null && hermes.quotedTotalUsd > 0) || hermes.matchedSkus.length > 0);
+              if (hasQuoteSignal) {
+                try {
+                  await dispatchWarmQuoteStaffAlert({
+                    sessionId: item.sessionId,
+                    customerPhone: item.from,
+                    customerName: item.contactName ?? item.existingCust?.name ?? null,
+                    city: effCity,
+                    adTag: effAdTag,
+                    vehicleLabel: vehLabel,
+                    hasVehicleYear: hasVehYear,
+                    turnCount: hermes.turnCount ?? 1,
+                    modalityConfirmed,
+                    intentTag: hermes.intentTag,
+                    escalatedToHuman: Boolean(hermes.escalatedToHuman),
+                    orderCreated: Boolean(hermes.orderCreated),
+                    matchedSkus: hermes.matchedSkus,
+                    quotedTotalUsd: hermes.quotedTotalUsd ?? null,
+                    lastUserMessage: consolidatedText,
+                    sendLiveAlerts: true,
+                  });
+                } catch (wqErr) {
+                  console.warn(
+                    "[MiloWebhook] warm_quote_alert_nonfatal",
+                    wqErr instanceof Error ? wqErr.message : String(wqErr)
+                  );
+                }
+              }
             }
             // CAPI Calidad: emitir QualifiedLead SOLO ante Pedido Confirmado o Intención Real de Pago
             if (

@@ -245,18 +245,18 @@ export function resolveRecommendedBatteryPair(
   );
   const isTruckHeavy = /\b(hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo)\b/.test(vNorm);
 
-  let ecSku = "03042-FE";
+  let ecSku = "03042-HP";
   let boSku = "02742HPIS4";
-  let groupLabel = "55Ah (Grupo 42)";
+  let groupLabel = "62Ah HP / 55Ah S4 (Grupo 42)";
 
   if (isTruckHeavy) {
     ecSku = "03027-HP";
     boSku = "02727HPS4";
-    groupLabel = "85-95Ah (Grupo 27)";
+    groupLabel = "85-95Ah HP (Grupo 27)";
   } else if (isHeavyDieselPickup) {
-    ecSku = "03024-FE";
+    ecSku = "03024-HP-I";
     boSku = "02724HPS4";
-    groupLabel = "64-65Ah (Grupo 24)";
+    groupLabel = "85Ah HP / 64Ah S4 (Grupo 24)";
   }
 
   const bySku = new Map<string, BatteryCatalogLikeRow>();

@@ -120,11 +120,11 @@ export const AD_CONTEXT_MAP: AdContextSpec[] = [
   {
     adTag: "AD-A10",
     adIds: ["120255987814910368"],
-    productLabel: "Baterías Ecuador y Bosch a domicilio GRATIS en Pedernales",
-    primarySku: "03042-FE",
+    productLabel: "Baterías Ecuador HP y Bosch HP en Pedernales",
+    primarySku: "03042-HP",
     defaultCustomerType: "particular",
     hintForMilo:
-      "El cliente viene del anuncio de Baterías a domicilio GRATIS en Pedernales. Si da marca/modelo/año cotiza de inmediato sin pedir grupo; si aún no da vehículo pregunta solo marca, modelo y año.",
+      "El cliente viene del anuncio de Baterías HP en Pedernales. Si da marca/modelo/año cotiza de inmediato sin pedir grupo; si aún no da vehículo pregunta solo marca, modelo y año.",
   },
   {
     adTag: "AD-A16",
@@ -172,22 +172,40 @@ export const AD_CONTEXT_MAP: AdContextSpec[] = [
       "El cliente viene del anuncio nacional de MANNOL Diesel Turbo 5W-40 (COMBO-MANNOL-2B: $97.50 c/IVA con ENVÍO GRATIS incluido a todo el Ecuador <48h; $92.50 c/IVA en bodega Pedernales). Promueve filtro + Cockpit Care con esponja de REGALO + ENVÍO GRATIS; pide vehículo y ciudad.",
   },
   {
-    adTag: "AD-V13-BAT",
-    adIds: ["V13_IMG_AD_01", "V13_VID_AD_01"],
-    productLabel: "Rescate Baterías Domicilio $0 Pedernales (Ecuador $89.74 / Bosch S4 $112.33)",
-    primarySku: "03042-FE",
+    adTag: "AD-B10",
+    adIds: [],
+    productLabel: "Baterías Bosch S4 y Ecuador HP / 31 SHD + ENVÍO GRATIS Nacional",
+    primarySku: "03027-HP",
     defaultCustomerType: "particular",
     hintForMilo:
-      "Anuncio local Pedernales Baterías Domicilio $0 GRATIS + escaneo alternador gratis: Ecuador 55Ah $89.74 (-35% con usada) / Bosch S4 55Ah $112.33 (-25% con usada) c/IVA. Instalación express 10-15 min en local o domicilio gratis Pedernales.",
+      "El cliente viene del anuncio nacional de Baterías Bosch S4 y Ecuador HP / 31 SHD con ENVÍO GRATIS a todo el Ecuador (aplicar margen nacional oculto +$5.00 sin mencionar el recargo; en envío nacional no hay entrega de chatarra física). Pide marca, modelo, año y ciudad.",
+  },
+  {
+    adTag: "AD-B",
+    adIds: [],
+    productLabel: "Catálogo Nacional LíderPro + ENVÍO GRATIS Ecuador",
+    primarySku: "03027-HP",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "El cliente viene de pauta nacional Evergreen con ENVÍO GRATIS a todo el Ecuador (toda Batería HP/SHD y pedidos desde $35 USD, aplicar +$5.00 oculto). Pide vehículo/producto y ciudad.",
+  },
+  {
+    adTag: "AD-V13-BAT",
+    adIds: ["V13_IMG_AD_01", "V13_VID_AD_01"],
+    productLabel: "Baterías HP Pedernales (Ecuador 42 HP / Bosch 42 HP S4)",
+    primarySku: "03042-HP",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "Anuncio local Pedernales Baterías HP + chequeo de alternador e instalación sin costo en local Vía al Carmen: Ecuador 42 HP 62Ah / Bosch S4 42 HP 55Ah c/IVA.",
   },
   {
     adTag: "AD-V13-4X4",
     adIds: ["V13_IMG_AD_02"],
-    productLabel: "Camionetas 4x4 D-Max / Hilux / BT-50 Grupo 24 (65Ah $106.89 / 64Ah $136.02)",
-    primarySku: "03024-FE",
+    productLabel: "Camionetas 4x4 D-Max / Hilux / BT-50 Grupo 24 HP (Ecuador 85Ah / Bosch S4 64Ah)",
+    primarySku: "03024-HP-I",
     defaultCustomerType: "particular",
     hintForMilo:
-      "Anuncio local 4x4 Grupo 24 Pedernales: SIEMPRE cotizar Grupo 24 (Ecuador 65Ah $106.89 con usada / Bosch S4 64Ah $136.02 con usada), JAMÁS bajar a 55Ah.",
+      "Anuncio local 4x4 Grupo 24 HP Pedernales: SIEMPRE cotizar Grupo 24 HP (Ecuador 24 HP 85Ah / Bosch S4 24 HP 64Ah), JAMÁS bajar a 55Ah ni ofrecer línea FE.",
   },
   {
     adTag: "AD-V13-5W30",
@@ -252,12 +270,11 @@ const HUMAN_PRODUCT_NAMES: Record<string, string> = {
   "02727HPS4": "Batería Bosch Grupo 27 S4 88 Amp",
   "02727HPIS4": "Batería Bosch Grupo 27 S4 85 Amp",
   "03024-HP-I": "Batería Ecuador Grupo 24 High Power 85 Amp (Tapa Roja)",
-  "03024-FE": "Batería Ecuador Grupo 24 Full Equipo 65 Amp",
   "02724HPIS4": "Batería Bosch Grupo 24 S4 64 Amp",
   "02724HPS4": "Batería Bosch Grupo 24 S4 64 Amp",
-  "03034-FE": "Batería Ecuador Grupo 34 Full Equipo 65 Amp",
+  "03034-HP": "Batería Ecuador Grupo 34 High Power 80 Amp (Tapa Roja)",
   "02734HPS4": "Batería Bosch Grupo 34 S4 70 Amp",
-  "03042-FE": "Batería Ecuador Grupo 42 Full Equipo 55 Amp",
+  "03042-HP": "Batería Ecuador Grupo 42 High Power 62 Amp (Tapa Roja)",
   "02742HPIS4": "Batería Bosch Grupo 42 S4 55 Amp",
   "03031-SHD": "Batería Ecuador Grupo 31 Super Heavy Duty 105 Amp",
   "030N100-SHD-I": "Batería Ecuador N100 Super Heavy Duty 104 Amp",
@@ -403,8 +420,20 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
   { make: "Suzuki", modelKeyword: "Grand Vitara", regex: /\b(grand\s*vitara|vitara\s*sz)\b/i, defaultFuel: "gasolina" },
   { make: "Suzuki", modelKeyword: "Swift", regex: /\b(swift|jimny)\b/i, defaultFuel: "gasolina" },
   { make: "Volkswagen / Renault", modelKeyword: "Amarok", regex: /\bamarok\b/i, defaultFuel: "diésel" },
+  {
+    make: "Volkswagen / Renault",
+    modelKeyword: "Volkswagen Gol",
+    regex: /\b(?:(?:volkswagen|vw)\s+gol|gol\s+(?:sedan|hatchback|power|trend|g[456]|1\.[68]|200[89]|201[0-4]))\b/i,
+    defaultFuel: "gasolina",
+  },
   { make: "Volkswagen / Renault", modelKeyword: "Duster", regex: /\b(duster|logan|sandero)\b/i, defaultFuel: "gasolina" },
   { make: "Dongfeng / Chery / Jetour", modelKeyword: "Rich 6", regex: /\brich\s*6\b/i, defaultFuel: "diésel" },
+  {
+    make: "Dongfeng / Chery / Jetour",
+    modelKeyword: "Tiggo 7 Pro",
+    regex: /\b(chery\s+)?tiggo\s*7(?:\s*pro(?:\s*max)?)?\b/i,
+    defaultFuel: "gasolina",
+  },
   { make: "Dongfeng / Chery / Jetour", modelKeyword: "Tiggo 2", regex: /\b(tiggo\s*2|x70)\b/i, defaultFuel: "gasolina" },
   { make: "Hino", modelKeyword: "Dutro", regex: /\b(hino|dutro|serie\s*300)\b/i, defaultFuel: "diésel" },
   { make: "Hino", modelKeyword: "Serie 500", regex: /\b(serie\s*500)\b/i, defaultFuel: "diésel" },
@@ -415,7 +444,7 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
 ];
 
 const UNMAPPED_VEHICLE_REGEX =
-  /\b((?:chery\s+)?tiggo\s*[3478](?:\s*pro(?:\s*max)?)?|(?:volkswagen|vw)\s+(?:gol|polo|jetta|bora|virtus|t-?cross|taos)|\bgol\b(?:\s+sedan)?|jetta|bora|polo|virtus|prado|land\s*cruiser|rush|agya|raize|captiva|groove|trailblazer|blazer|sorento|sonata|elantra|creta|santa\s*fe|tucson\s*ix|changan\s*(?:cs\d+|alsvin|hunter)?|cs35|cs55|geely\s*(?:coolray|gx3)?|coolray|dfsk\s*(?:glory\s*\d*)?|glory\s*\d*|l200|montero|asx|outlander|kicks|note|pathfinder|kwid|koleos|cx[-\s]?30|arrizo\s*\d*|jetour\s*(?:dashing|x70|t2)?)\b/i;
+  /\b((?:chery\s+)?tiggo\s*[348](?:\s*pro(?:\s*max)?)?|(?:volkswagen|vw)\s+(?:polo|jetta|bora|virtus|t-?cross|taos)|jetta|bora|polo|virtus|prado|land\s*cruiser|rush|agya|raize|captiva|groove|trailblazer|blazer|sorento|sonata|elantra|creta|santa\s*fe|tucson\s*ix|changan\s*(?:cs\d+|alsvin|hunter)?|cs35|cs55|geely\s*(?:coolray|gx3)?|coolray|dfsk\s*(?:glory\s*\d*)?|glory\s*\d*|l200|montero|asx|outlander|kicks|note|pathfinder|kwid|koleos|cx[-\s]?30|arrizo\s*\d*|jetour\s*(?:dashing|x70|t2)?)\b/i;
 
 function findVehicleDbEntry(makeHint: string, modelKeyword: string): { make: string; model: VehicleModelItem } | null {
   const mNorm = normalizeText(makeHint);
@@ -835,19 +864,19 @@ export function pickMaxTwoBatteries(
     const isCompact42 = /\b(spark|beat|aveo|sail|corsa|picanto|rio|accent|grand\s*i10|yaris|swift|onix|gol|polo|jetta|bora|virtus|tiggo\s*[2347]|groove|coolray|kicks|kwid|soluto)\b/.test(
       normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`)
     );
-    if (isCompact42 && BY_SKU.has("03042-FE") && BY_SKU.has("02742HPIS4")) {
-      candidateSkus = ["03042-FE", "02742HPIS4"];
+    if (isCompact42 && BY_SKU.has("03042-HP") && BY_SKU.has("02742HPIS4")) {
+      candidateSkus = ["03042-HP", "02742HPIS4"];
     } else {
       const recSkus = (matchedEntry?.model.recommendedCategories.baterias || []).filter((s) => s !== "ECOVLBAT");
       const smallPreferred = recSkus.filter((s) =>
-        ["03042-FE", "03034-FE", "03024-FE", "02742HPIS4", "02724HPS4", "02724HPIS4", "02734HPS4"].includes(s)
+        ["03042-HP", "03034-HP", "03024-HP-I", "02742HPIS4", "02724HPS4", "02724HPIS4", "02734HPS4"].includes(s)
       );
       const ecBat = smallPreferred.find((s) => s.startsWith("030") && BY_SKU.has(s));
       const boschBat = smallPreferred.find((s) => !s.startsWith("030") && BY_SKU.has(s));
       if (ecBat) candidateSkus.push(ecBat);
       if (boschBat) candidateSkus.push(boschBat);
       if (candidateSkus.length < 2) {
-        candidateSkus = isCompact42 ? ["03042-FE", "02742HPIS4"] : ["03024-FE", "02724HPS4"];
+        candidateSkus = isCompact42 ? ["03042-HP", "02742HPIS4"] : ["03024-HP-I", "02724HPS4"];
       }
     }
   }

@@ -119,11 +119,12 @@ export function resolveHiddenNationalShippingState(params: {
 
   const tag = (params.adTag || "").trim().toUpperCase();
   const adId = (params.adId || "").trim();
-  if (/^AD-B\d*/i.test(tag) || (adId && NATIONAL_AD_IDS.has(adId))) {
+  const inlineNationalTag = (params.userText || "").match(/\[\s*(AD-B[A-Z0-9-]*)\s*\]/i)?.[1]?.toUpperCase() || "";
+  if (/^AD-B[A-Z0-9-]*/i.test(tag) || Boolean(inlineNationalTag) || (adId && NATIONAL_AD_IDS.has(adId))) {
     return {
       mode: "national_outside_pedernales",
       applyHiddenMarkup: true,
-      reason: `national_ad:${tag || adId}`,
+      reason: `national_ad:${tag || inlineNationalTag || adId}`,
     };
   }
 

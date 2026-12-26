@@ -24,9 +24,20 @@ export async function generateStaticParams() {
   }));
 }
 
+function stripSlugAccents(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
 export async function generateMetadata({ params }: ProductPageProps): Promise<Metadata> {
   const { slug } = await params;
-  const product = PRODUCTS.find((p) => p.slug === slug);
+  const decodedMeta = decodeURIComponent(slug).trim();
+  const asciiMeta = stripSlugAccents(decodedMeta);
+  const product = PRODUCTS.find(
+    (p) => p.slug === decodedMeta || stripSlugAccents(p.slug) === asciiMeta
+  );
   if (!product) return { title: "Producto no encontrado | LiderPro Ecuador" };
 
   const title = `${product.name} (${product.sku}) | ${product.brand} Oficial — LiderPro Ecuador`;
@@ -77,8 +88,14 @@ export default async function ProductDetailPage({ params }: ProductPageProps) {
   const { slug } = await params;
   const decoded = decodeURIComponent(slug).trim();
   const lower = decoded.toLowerCase();
+  const asciiLower = stripSlugAccents(decoded);
 
-  const product = PRODUCTS.find((p) => p.slug === decoded || p.slug.toLowerCase() === lower);
+  const product = PRODUCTS.find(
+    (p) =>
+      p.slug === decoded ||
+      p.slug.toLowerCase() === lower ||
+      stripSlugAccents(p.slug) === asciiLower
+  );
 
   if (!product) {
     // Smart resolution by SKU, officialSku, or variant SKU (Zero-404 Healing)

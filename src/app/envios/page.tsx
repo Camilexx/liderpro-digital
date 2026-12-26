@@ -17,11 +17,11 @@ import ShippingFAQAccordion from "@/components/ShippingFAQAccordion";
 export const metadata: Metadata = {
   title: "Despacho Nacional desde Hub Pedernales | Envíos a las 24 Provincias",
   description:
-    "Despacho diario a nivel nacional a las 24 provincias desde nuestra Sede Central en Pedernales por transporte interprovincial y courier según destino. Mapa 2D de rutas directas, tiempos de entrega de 24h a 48h, protocolo técnico de embalaje antiderrame y facturación electrónica SRI.",
+    "Despacho nacional coordinado diario a las 24 provincias desde nuestra Sucursal Pedernales (Vía al Carmen). Mapa 2D de rutas directas, tiempos de entrega de 24h a 48h, protocolo técnico de embalaje antiderrame y facturación electrónica SRI.",
   keywords: [
     "envios repuestos automotrices ecuador",
     "despacho baterias lubricantes pedernales manabi",
-    "encomienda repuestos guayaquil manta cuenca ecuador",
+    "despacho nacional repuestos guayaquil manta cuenca ecuador",
     "logistica automotriz 24 provincias ecuador",
   ],
   alternates: {
@@ -30,7 +30,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Despacho Nacional a las 24 Provincias | LiderPro Ecuador",
     description:
-      "Logística diaria desde Bodega Matriz en Pedernales (Manabí) hacia las 24 provincias por cooperativas de transporte y couriers.",
+      "Despacho nacional coordinado diario desde Sucursal Pedernales (Vía al Carmen, Manabí) hacia las 24 provincias del Ecuador.",
     url: "https://www.liderpropedernales.com/envios",
     type: "website",
   },
@@ -235,7 +235,7 @@ export default function ShippingPage() {
                   Foto-Verificación y Guía SRI
                 </h3>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Antes de entregar al transportista o courier, el equipo toma una fotografía en báscula del bulto rotulado y te envía por WhatsApp la foto del paquete junto con la Factura Electrónica legal y el comprobante de guía para tu rastreo.
+                  Antes de salir a ruta en despacho nacional coordinado, el equipo toma una fotografía en báscula del bulto rotulado y te envía por WhatsApp la foto del paquete junto con la Factura Electrónica legal y el comprobante de guía para tu rastreo.
                 </p>
               </div>
               <div className="pt-3 border-t border-slate-100 text-[11px] font-bold text-emerald-900 bg-emerald-50/70 p-2.5 rounded-xl">
@@ -256,7 +256,7 @@ export default function ShippingPage() {
                 <span>Modalidad Logística Adaptada a Tu Cantón</span>
               </div>
               <h2 className="text-2xl sm:text-4xl font-black text-white tracking-tight">
-                Alianzas con Transporte Interprovincial y Courier Nacional
+                Despacho Nacional Coordinado a Todo el Ecuador
               </h2>
               <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
                 Para brindarte siempre la opción más conveniente, rápida y económica, no te obligamos a trabajar con una única empresa. Según tu cantón y el volumen de tu compra, coordinamos contigo directamente por WhatsApp:
@@ -264,12 +264,12 @@ export default function ShippingPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs">
                 <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-1">
-                  <strong className="text-white block font-black">Transporte Interprovincial y Encomiendas:</strong>
-                  <p className="text-slate-300">Ideal para canecas de 20L, tambores, cajas de lubricantes y baterías de gran peso. Retiro ágil en terminales terrestres o agencias autorizadas de tu ciudad.</p>
+                  <strong className="text-white block font-black">Despacho Nacional Coordinado Pesado:</strong>
+                  <p className="text-slate-300">Ideal para canecas de 20L, tambores, cajas de lubricantes y baterías HP/SHD de gran peso. Retiro ágil en puntos autorizados o entrega coordinada en tu ciudad.</p>
                 </div>
 
                 <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-1">
-                  <strong className="text-white block font-black">Servicio de Courier Especializado:</strong>
+                  <strong className="text-white block font-black">Envío Nacional Coordinado Express:</strong>
                   <p className="text-slate-300">Ideal para filtros de aire/aceite/cabina, bujías, aditivos y paquetes livianos con opción de entrega directa a tu domicilio, taller mecánico o negocio.</p>
                 </div>
               </div>
@@ -348,7 +348,7 @@ export default function ShippingPage() {
               href="/productos"
               className="btn-secondary !px-8 !py-4 text-xs font-black uppercase tracking-wider rounded-xl border border-slate-700 hover:border-slate-500 text-white w-full sm:w-auto justify-center"
             >
-              <span>Explorar Catálogo Completo (365 Ítems)</span>
+              <span>Explorar Catálogo Completo (+424 Repuestos)</span>
             </Link>
           </div>
 

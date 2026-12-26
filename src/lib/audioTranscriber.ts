@@ -1,5 +1,12 @@
+import { VEHICLE_DATABASE } from "@/data/vehicles";
 import { META_CONFIG } from "@/data/metaConfig";
+import privatePricing from "@/data/privatePricing.server.json";
 import { normalizeVoiceAsrArtifacts } from "@/lib/miloHumanizerV2";
+import {
+  analyzeAutomotiveImageWithVision,
+  type AutomotiveVisionAnalysis,
+  type VisionCatalogRow,
+} from "@/lib/miloVisionEngine";
 
 export const AUDIO_FALLBACK_REPLY_ES =
   "No logré escuchar bien tu nota de voz. ¿Me escribes en una línea qué producto o vehículo necesitas y te cotizo enseguida?";
@@ -18,8 +25,9 @@ export interface ProductPhotoAnalysisResult {
   ok: boolean;
   summary?: string;
   looksLikeReceipt?: boolean;
-  provider?: "openai" | "nvidia";
+  provider?: string;
   reason?: string;
+  visionAnalysis?: AutomotiveVisionAnalysis;
 }
 
 export function isAudioTranscriptionConfigured(): boolean {
@@ -189,82 +197,44 @@ export async function transcribeAudioBuffer(params: {
 }
 
 /**
- * Extrae datos reales de fotos de producto (batería usada, envase de aceite, placa o comprobante)
- * para que Milo entienda la imagen sin pedirle al cliente repetir lo que ya mostró.
+ * Extrae datos reales de fotos de producto (batería usada, envase de aceite, filtro, matrícula o comprobante)
+ * delegando al motor estructurado Milo Vision V2 (Gemini 2.5 Flash -> OpenAI -> NVIDIA VL -> fallback seguro).
  */
 export async function analyzeInboundProductPhotoBuffer(params: {
   buffer: Buffer;
   mimeType?: string;
   caption?: string;
+  filename?: string;
+  mediaId?: string | null;
+  hasPendingPaymentOrder?: boolean;
+  isNational?: boolean;
+  isPedernales?: boolean;
 }): Promise<ProductPhotoAnalysisResult> {
-  if (!params.buffer || params.buffer.byteLength === 0 || params.buffer.byteLength > 8 * 1024 * 1024) {
+  if (!params.buffer || params.buffer.byteLength === 0 || params.buffer.byteLength > 12 * 1024 * 1024) {
     return { ok: false, reason: "invalid_image_size" };
   }
-  const mime = (params.mimeType || "image/jpeg").startsWith("image/") ? (params.mimeType || "image/jpeg") : "image/jpeg";
-  const dataUrl = `data:${mime};base64,${params.buffer.toString("base64")}`;
-  const instruction =
-    "Analiza esta imagen enviada por un cliente de una tienda automotriz en Ecuador (baterías, aceites, filtros). " +
-    "Responde SOLO en 1 línea corta en español (máximo 28 palabras): indica si es COMPROBANTE DE PAGO o FOTO DE PRODUCTO/VEHÍCULO, " +
-    "y extrae exactamente marca, viscosidad o amperaje/grupo de batería, polaridad o modelo/placa visible. Si algo no es legible, no inventes." +
-    (params.caption ? ` Texto del cliente: "${params.caption.slice(0, 120)}".` : "");
-
-  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-  const nvidiaKey = (process.env.NVIDIA_API_KEY || process.env.NVIDIA_API_KEY_2 || "").trim();
-
-  const providers: Array<{ provider: "openai" | "nvidia"; url: string; apiKey: string; model: string }> = [];
-  if (openaiKey) {
-    providers.push({
-      provider: "openai",
-      url: "https://api.openai.com/v1/chat/completions",
-      apiKey: openaiKey,
-      model: "gpt-4o-mini",
+  try {
+    const analysis = await analyzeAutomotiveImageWithVision({
+      buffer: params.buffer,
+      mimeType: params.mimeType || "image/jpeg",
+      caption: params.caption,
+      filename: params.filename,
+      mediaId: params.mediaId ?? null,
+      hasPendingPaymentOrder: params.hasPendingPaymentOrder,
+      isNational: params.isNational,
+      isPedernales: params.isPedernales,
+      catalog: privatePricing as VisionCatalogRow[],
+      vehicleDb: VEHICLE_DATABASE,
     });
+    return {
+      ok: true,
+      summary: analysis.summary,
+      looksLikeReceipt: analysis.routeToPaymentVerification,
+      provider: analysis.provider,
+      visionAnalysis: analysis,
+    };
+  } catch (err) {
+    console.warn("[AudioTranscriber] vision_v2_error", err instanceof Error ? err.message : String(err));
+    return { ok: false, reason: "vision_unavailable" };
   }
-  if (nvidiaKey) {
-    providers.push({
-      provider: "nvidia",
-      url: "https://integrate.api.nvidia.com/v1/chat/completions",
-      apiKey: nvidiaKey,
-      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    });
-  }
-
-  for (const p of providers) {
-    try {
-      const resp = await fetch(p.url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${p.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: p.model,
-          max_tokens: 90,
-          temperature: 0.1,
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: instruction },
-                { type: "image_url", image_url: { url: dataUrl } },
-              ],
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(5500),
-      });
-      if (!resp.ok) continue;
-      const json = (await resp.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const summary = (json.choices?.[0]?.message?.content || "").replace(/\s+/g, " ").trim().slice(0, 220);
-      if (!summary) continue;
-      const looksLikeReceipt = /\b(comprobante|transferencia|dep[oó]sito|pichincha|baucher|voucher|recibo\s+de\s+pago)\b/i.test(summary);
-      return { ok: true, summary, looksLikeReceipt, provider: p.provider };
-    } catch {
-      continue;
-    }
-  }
-
-  return { ok: false, reason: "vision_unavailable" };
 }

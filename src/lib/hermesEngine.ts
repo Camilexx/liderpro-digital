@@ -59,10 +59,12 @@ import {
   createEmptyHumanizerState,
   enforceMicroBubbles,
   enforceSingleTrailingQuestion,
+  hasBrokenLiterArithmetic,
   hasRoboticOrLeakedTone,
   normalizeEcuadorianHumanCopy,
   normalizeVoiceAsrArtifacts,
   runMiloHumanizerTurn,
+  sanitizeWebUrlsAscii,
   validateAndRepairClosingReply,
   type CatalogPricingRow,
 } from "@/lib/miloHumanizerV2";
@@ -71,6 +73,12 @@ import {
   MILO_OPENAI_TOOLS,
   type MiloToolExecutionContext,
 } from "@/lib/miloTools";
+import {
+  fuseVisualContextIntoTurn,
+  toPersistedMediaAnalysis,
+  type AutomotiveVisionAnalysis,
+} from "@/lib/miloVisionEngine";
+import { evaluateEscalationPolicy } from "@/lib/escalationGuard";
 
 export interface ChatTurn {
   role: "user" | "assistant";
@@ -90,6 +98,7 @@ export interface HermesReplyOptions {
   isImageAttachment?: boolean;
   imageCaption?: string | null;
   imageFilename?: string | null;
+  visionAnalysis?: AutomotiveVisionAnalysis | null;
 }
 
 export interface HermesResult {
@@ -115,6 +124,8 @@ export interface HermesResult {
   cartTotalUsd?: number | null;
   qualifiedLeadReady?: boolean;
   paymentClosingIntentReady?: boolean;
+  turnCount?: number;
+  preOrderType?: "PRESENCIAL_RESERVATION" | "NATIONAL_DISPATCH_READY" | null;
 }
 
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
@@ -158,6 +169,7 @@ export const MILO_SYSTEM_PROMPT =
   "  • Fuera de Pedernales (todo el Ecuador en menos de 48 horas: Manabí, Esmeraldas, Santo Domingo, Guayaquil, Quito, Cuenca, Sierra, Austro y Oriente): ¡ENVÍO GRATIS INCLUIDO en pedidos desde $35.00 mediante despacho nacional coordinado <48h! REGLA INQUEBRANTABLE DE TRANSPORTE NEUTRO: PROHIBIDO nombrar, sugerir o asegurar cooperativas de transporte, Servientrega, Tramaco ni ninguna flota específica; usa SIEMPRE 'envío gratis a tu ciudad / dirección acordada' o 'despacho nacional coordinado gratis'.\n" +
   "  • CONFIDENCIALIDAD DE PRECIO ALL-IN: Los precios devueltos por tus herramientas YA vienen listos con ENVÍO GRATIS incluido cuando el cliente es de fuera de Pedernales o viene de anuncios nacionales. JAMÁS digas que hay recargo, incremento ni costo de envío aparte en compras >= $35.00. Si un cliente luego confirma retiro o entrega en Pedernales, tus herramientas recalculan automáticamente el precio directo de bodega Pedernales (preséntalo como beneficio directo en tienda/bodega).\n" +
   "  • PROMOCIONES AGRESIVAS CON ENVÍO GRATIS INCLUIDO: Vende con convicción el combo ganador: Aceite alemán MANNOL + Filtro Advance + Limpiador Cockpit Care con esponja de REGALO + ¡ENVÍO GRATIS incluido a tu ciudad en <48h! Si el pedido es menor a $35.00, empuja el cierre con gancho: 'Te faltan solo $X.XX (puedes sumar un aditivo o filtro) para llevarte ENVÍO GRATIS a todo el Ecuador'.\n" +
+  "  • REGLA DE ENLACE WEB OFICIAL (https://www.liderpropedernales.com): Cuando `buscar_en_catalogo` devuelva `webUrl` (`https://www.liderpropedernales.com/productos/<slug>`), inclúyelo de forma natural cuando ayude al cliente a ver la ficha técnica del producto o recomienda el buscador vehicular `https://www.liderpropedernales.com/encuentra-tu-producto` (+424 repuestos en stock).\n" +
   "  • REGLA INQUEBRANTABLE DE CORTE HORARIO (America/Guayaquil): PROHIBIDO sugerir 'despacharlo hoy mismo' si supera las 16:30 EC (Lun–Vie), 12:00 EC (Sáb) o en domingo; fuera de corte indica SIEMPRE 'dejarlo separado hoy en bodega y despacharlo en el primer turno hábil con foto de tu guía apenas salga a ruta'.\n" +
   "- REGLA DE ORO — CERO FRICCIÓN DE PAGO PREMATURA:\n" +
   "  • PROHIBIDO mencionar 'transferencia anticipada', 'pago previo', 'no hacemos contra entrega' ni datos bancarios en saludos, cotizaciones o seguimientos.\n" +
@@ -516,8 +528,8 @@ function sanitizeWhatsAppFormatting(
   // Regla inquebrantable de neutralidad logística y corte horario America/Guayaquil
   text = sanitizeMiloLogisticsText(text);
 
-  // Español ecuatoriano limpio: cero voseo argentino, cero tartamudeo ("tu tu"), cero "El galón (1L)"
-  text = normalizeEcuadorianHumanCopy(text);
+  // Español ecuatoriano limpio: cero voseo argentino, cero tartamudeo ("tu tu"), cero "El galón (1L)" y URLs ASCII puras
+  text = sanitizeWebUrlsAscii(normalizeEcuadorianHumanCopy(text));
 
   // Clean excessive blank lines and stray spacing
   text = text.replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim();
@@ -627,7 +639,7 @@ function formatSelectedItemsSummary(
   return source.map((i) => (i.qty > 1 ? `${i.qty}× ${i.sku}` : i.sku)).join(" + ");
 }
 
-function evaluateDeterministicEscalationSignal(params: {
+export function evaluateDeterministicEscalationSignal(params: {
   cleanMessage: string;
   city: string | null;
   customerType: CustomerType;
@@ -727,6 +739,8 @@ function evaluateDeterministicEscalationSignal(params: {
   const vehicleLabel = formatVehicleLabel(params.activeVehicle) || null;
 
   if (params.urgentLocalPedernales) {
+    const rawSkuLabel = (params.selectedSkusLabel || "03042-HP / 02742HPIS4")
+      .replace(/\b0\d{3,4}-?FE(?:[A-Z0-9-]*)\b/gi, "03042-HP");
     const verified = buildVerifiedEscalationPayload({
       bulkQuote: null,
       cleanMessage: params.cleanMessage,
@@ -735,27 +749,81 @@ function evaluateDeterministicEscalationSignal(params: {
       rucCedula: params.rucCedula ?? null,
       vehicleLabel,
       quotedTotalUsd: params.quotedTotalUsd,
-      selectedSkusLabel: params.selectedSkusLabel || "03042-FE / 02742HPIS4",
+      selectedSkusLabel: rawSkuLabel,
       clientMentionedFilters: false,
-      reasonOverride: "URGENCIA LOCAL PEDERNALES: Batería a domicilio express (15 min)",
+      reasonOverride: "URGENCIA LOCAL PEDERNALES: Batería HP atención inmediata en Vía al Carmen / WhatsApp",
       urgency: "alta",
       dispatchTimingPhrase: timing,
       comprobanteRecibido: params.comprobanteRecibido,
-      modalidadEntrega: "ENTREGA_DOMICILIO_PEDERNALES",
+      modalidadEntrega: "RETIRO_EN_LOCAL",
     });
     return {
-      reason: "URGENCIA LOCAL PEDERNALES: Batería a domicilio express (15 min)",
+      reason: "URGENCIA LOCAL PEDERNALES: Batería HP atención inmediata en Vía al Carmen / WhatsApp",
       urgency: "alta",
-      shortClientLabel: "tu despacho express en Pedernales",
+      shortClientLabel: "tu atención inmediata de batería HP en Pedernales",
       confirmedByClient: verified.confirmedByClient,
-      missingFieldsAsked: "Pin GPS WhatsApp + modelo/año del vehículo",
-      missingFieldKeys: ["direccion", "vehiculo"],
-      actionNeeded: "Coordinar salida de técnico en 15 min al recibir pin GPS del cliente (pago al recibir).",
-      howToHandle: "1) Revisar pin GPS en WhatsApp.\n2) Confirmar polaridad/grupo de batería y despachar motorizado con multímetro.",
+      missingFieldsAsked: "Marca, modelo y año exacto del vehículo",
+      missingFieldKeys: ["vehiculo"],
+      actionNeeded: "Confirmar stock HP exacto y agendar revisión de carga + instalación sin costo en Vía al Carmen.",
+      howToHandle: "1) Responder por WhatsApp 1-toque.\n2) Confirmar SKU HP exacto y recibir al cliente para chequeo con multímetro sin costo.",
       suggestedReply: verified.suggestedReply,
-      modalidadEntrega: "ENTREGA_DOMICILIO_PEDERNALES",
+      modalidadEntrega: "RETIRO_EN_LOCAL",
       comprobanteRecibido: false,
       paymentStatus: "PAGO_LOCAL_POR_CONFIRMAR",
+      paymentStatusLabel: verified.paymentStatusLabel,
+    };
+  }
+
+  // Compuerta anti-escalamiento prematuro (V2):
+  // Jamás escalar por consultas de precio frío ("cuánto cuesta"), stock ("tienen en stock") o ubicación en Turnos 1-2.
+  // La máquina de estados `escalationGuard.ts` autoriza escalamiento SOLO ante CLOSING_COMMITTED,
+  // comprobante de pago, solicitud explícita de humano/reclamo o >2 intentos fallidos en vehículo fuera de catálogo.
+  const hasExplicitClosingCommit =
+    /\b(numero\s+de\s+cuenta|cuenta\s+(?:bancaria|pichincha)|datos\s+para\s+(?:transferir|pagar)|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|quiero\s+comprar|confirmo\s+(?:el\s+)?pedido|paso\s+a\s+retirar|voy\s+a\s+retirar|separame|separamelo|apartame|dejamelo\s+separado|paso\s+hoy\s+a\s+las|paso\s+manana|enviamelo|mandamelo)\b/.test(
+      norm
+    );
+
+  if (hasExplicitClosingCommit) {
+    const rawSkuLabel = (params.selectedSkusLabel || "Catálogo LíderPro")
+      .replace(/\b0\d{3,4}-?FE(?:[A-Z0-9-]*)\b/gi, "03042-HP");
+    const isLocalPick =
+      !params.city ||
+      normalizeText(params.city) === "pedernales" ||
+      /\b(retir|separ|apart|mostrador|local|via\s+al\s+carmen|paso\s+(?:hoy|manana|a\s+las))\b/.test(norm);
+    const hotReason = isLocalPick
+      ? "PRESENCIAL_RESERVATION: Cliente confirma separación/retiro en mostrador Vía al Carmen"
+      : "NATIONAL_DISPATCH_READY: Cliente confirma intención de compra / transferencia para despacho nacional";
+    const verified = buildVerifiedEscalationPayload({
+      bulkQuote: params.bulkQuote ?? null,
+      cleanMessage: params.cleanMessage,
+      customerName: safeName,
+      city: params.city || (isLocalPick ? "Pedernales" : null),
+      rucCedula: params.rucCedula ?? null,
+      vehicleLabel,
+      quotedTotalUsd: params.quotedTotalUsd,
+      selectedSkusLabel: rawSkuLabel,
+      clientMentionedFilters: Boolean(params.clientMentionedFilters),
+      reasonOverride: hotReason,
+      urgency: "alta",
+      dispatchTimingPhrase: timing,
+      comprobanteRecibido: params.comprobanteRecibido,
+      modalidadEntrega: isLocalPick ? "RETIRO_EN_LOCAL_CONFIRMADO" : "ENVIO_NACIONAL",
+    });
+    return {
+      reason: hotReason,
+      urgency: "alta",
+      shortClientLabel: isLocalPick ? "tu reserva en mostrador de Vía al Carmen" : "tu despacho con factura SRI",
+      confirmedByClient: verified.confirmedByClient,
+      missingFieldsAsked: vehicleLabel ? "Hora aproximada de llegada o comprobante" : "Marca, modelo y año del vehículo",
+      missingFieldKeys: vehicleLabel ? ["modalidad"] : ["vehiculo"],
+      actionNeeded: isLocalPick
+        ? "Separar repuesto en mostrador Vía al Carmen a nombre del cliente y confirmar disponibilidad."
+        : "Enviar/verificar pago en Banco Pichincha Cta. 2216090525 y preparar despacho con guía.",
+      howToHandle: "1) Abrir link wa.me/ del cliente.\n2) Confirmar reserva o despacho con precio c/IVA exacto.",
+      suggestedReply: verified.suggestedReply,
+      modalidadEntrega: isLocalPick ? "RETIRO_EN_LOCAL_CONFIRMADO" : "ENVIO_NACIONAL",
+      comprobanteRecibido: Boolean(params.comprobanteRecibido),
+      paymentStatus: verified.paymentStatus,
       paymentStatusLabel: verified.paymentStatusLabel,
     };
   }
@@ -949,7 +1017,7 @@ export async function generateHermesReply(
   options: HermesReplyOptions = {}
 ): Promise<HermesResult> {
   const startedAt = Date.now();
-  const cleanMessage = normalizeVoiceAsrArtifacts(userMessage || "").trim();
+  const rawCleanMessage = normalizeVoiceAsrArtifacts(userMessage || "").trim();
   const sessionId = (options.sessionId || `anon-${startedAt}`).trim();
   const channel: ChannelType = options.channel || "demo_web";
   const shouldPersist = options.persist !== false;
@@ -961,6 +1029,15 @@ export async function generateHermesReply(
     getCustomer(sessionId),
     getRecentMessages(sessionId, 30),
   ]);
+
+  // Fusión de contexto visual persistido (`lastMediaAnalysis`) para turnos de seguimiento ("¿tienen este?", "es para mi D-Max")
+  const visualFusion = !options.isImageAttachment
+    ? fuseVisualContextIntoTurn({
+        userText: rawCleanMessage,
+        lastMediaAnalysis: persistedCustomer?.commercialState?.lastMediaAnalysis ?? null,
+      })
+    : { fused: false, enrichedPrompt: rawCleanMessage, contextBanner: null };
+  const cleanMessage = visualFusion.fused ? visualFusion.enrichedPrompt : rawCleanMessage;
 
   const burstIdSet =
     Array.isArray(options.burstMessageIds) && options.burstMessageIds.length > 0
@@ -1049,6 +1126,11 @@ export async function generateHermesReply(
           : [],
         escalationContext: persistedCustomer.commercialState.escalationContext ?? null,
         humanizerState: persistedCustomer.commercialState.humanizerState ?? null,
+        lastMediaAnalysis: options.visionAnalysis
+          ? toPersistedMediaAnalysis(options.visionAnalysis)
+          : persistedCustomer.commercialState.lastMediaAnalysis ?? null,
+        unmappedDiagnosticAttempts: Number(persistedCustomer.commercialState.unmappedDiagnosticAttempts || 0),
+        preOrderType: persistedCustomer.commercialState.preOrderType ?? null,
       }
     : {
         cartItems: [],
@@ -1059,6 +1141,9 @@ export async function generateHermesReply(
         lastRecommendedSkus: [],
         escalationContext: null,
         humanizerState: null,
+        lastMediaAnalysis: options.visionAnalysis ? toPersistedMediaAnalysis(options.visionAnalysis) : null,
+        unmappedDiagnosticAttempts: 0,
+        preOrderType: null,
       };
 
   const explicitTradeIn = extractBatteryTradeInFromText(cleanMessage);
@@ -1370,6 +1455,7 @@ export async function generateHermesReply(
     isImageAttachment: options.isImageAttachment,
     imageCaption: options.imageCaption,
     imageFilename: options.imageFilename,
+    visionAnalysis: options.visionAnalysis ?? null,
   });
   toolCtx.commercialState.humanizerState = humanizerTurn.state;
   if (!toolCtx.city && humanizerTurn.state.ciudad_entrega) {
@@ -1395,6 +1481,27 @@ export async function generateHermesReply(
         /\b(bt[-\s]?50|d[-\s]?max|dimax|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
     ) && /\b55\s*ah\b|\$112\.33|\$89\.74/i.test(finalReply);
   const llmDoubleBatteryDiscountBug = hasRoboticOrLeakedTone(finalReply);
+  const llmBrokenLiterArithmeticBug = hasBrokenLiterArithmetic(finalReply);
+  const llmHighAmpUnderSpecBug =
+    Boolean(
+      humanizerTurn.state.wants_battery &&
+      ((humanizerTurn.state.battery_amp_requested ?? 0) >= 100 ||
+        humanizerTurn.state.battery_group_code === "G31_SHD" ||
+        humanizerTurn.state.battery_group_code === "N100")
+    ) && !/\b(?:104|105|31\s*shd|n100)\b/i.test(finalReply);
+  const llmStuckHighAmpBug =
+    Boolean(
+      humanizerTurn.state.wants_battery &&
+      humanizerTurn.state.battery_group_code !== "G31_SHD" &&
+      humanizerTurn.state.battery_group_code !== "N100" &&
+      ((humanizerTurn.state.battery_amp_requested !== null &&
+        humanizerTurn.state.battery_amp_requested !== undefined &&
+        humanizerTurn.state.battery_amp_requested < 100) ||
+        Boolean(humanizerTurn.state.battery_group_code))
+    ) && /\b(?:31\s*shd|105\s*ah|104\s*ah|n100)\b/i.test(finalReply);
+  const llmBatteryCodeResetBug =
+    Boolean(humanizerTurn.state.battery_group_code) &&
+    /para\s+qu[eé]\s+modelo\s+y\s+a[ñn]o\s+la\s+buscas/i.test(finalReply);
   const llmFakeTrackingOrTruncatedBug =
     (!toolCtx.createdOrder &&
       /\b(?:acabo\s+de\s+generar\s+(?:tu|la|su)\s+gu[ií]a|gu[ií]a\s+(?:ya\s+)?generada|(?:tu\s+)?pedido\s+(?:ya\s+)?(?:fue\s+|est[aá]\s+)?despachado|ya\s+sali[oó]\s+(?:tu\s+)?(?:pedido|env[ií]o))\b/i.test(
@@ -1411,6 +1518,10 @@ export async function generateHermesReply(
     Boolean(humanizerTurn.urgentLocalPedernales) ||
     !finalReply ||
     llmFakeTrackingOrTruncatedBug ||
+    llmBrokenLiterArithmeticBug ||
+    llmHighAmpUnderSpecBug ||
+    llmStuckHighAmpBug ||
+    llmBatteryCodeResetBug ||
     llmSingleGallonOrTdiMismatch ||
     llmBareGreetingReset ||
     llmPedernalesNationalBug ||
@@ -1420,7 +1531,14 @@ export async function generateHermesReply(
     humanizerTurn.intentTag.startsWith("ad_hook_") ||
     [
       "foto_producto_referencia",
+      "low_clarity_guided_retry",
+      "producto_sin_stock",
       "info_confianza_local_sri",
+      "objecion_garantia_lote_bateria",
+      "marca_no_manejada_alternativa",
+      "cierre_cortes_post_gracias",
+      "rechazo_suave_cierre",
+      "bateria_ciudad_sin_vehiculo",
       "cotizacion_refrigerante",
       "consulta_precio_base_primero",
       "sin_stock_viscosidad",
@@ -1483,10 +1601,35 @@ export async function generateHermesReply(
 
   const selectedSkusLabel = formatSelectedItemsSummary(cartItems, toolCtx.primaryQuotedItems, matchedSkusArr);
 
-  // 6. Disparador determinístico de escalamiento verificado (Reglas 1-4, debounce 30 min)
-  if (!toolCtx.escalatedToHuman) {
+  // 6. Compuerta Anti-Escalamiento Prematuro (`escalationGuard.ts`) + Disparador determinístico verificado
+  const effectiveTurnCount = Math.max(humanizerTurn.state.turn_count, Math.floor(effectiveHistory.length / 2) + 1);
+  const isPedLocalForGuard =
+    Boolean(toolCtx.city && toolCtx.city.toLowerCase() === "pedernales") ||
+    Boolean(humanizerTurn.state.ciudad_entrega && humanizerTurn.state.ciudad_entrega.toLowerCase() === "pedernales");
+  const isNationalForGuard = toolCtx.shippingMode?.mode === "national_outside_pedernales" && !isPedLocalForGuard;
+  const unmappedVehDetected = Boolean(toolCtx.activeVehicle?.unmappedLabel && !toolCtx.activeVehicle?.make);
+  const guardVerdict = evaluateEscalationPolicy({
+    turnCount: effectiveTurnCount,
+    userText: rawCleanMessage,
+    isPedernalesLocal: isPedLocalForGuard,
+    isNationalLead: isNationalForGuard,
+    hasQualifiedVehicle: Boolean(toolCtx.activeVehicle?.make || humanizerTurn.state.vehiculo_modelo),
+    quotedTotalUsd,
+    matchedSkusCount: matchedSkusArr.length,
+    paymentReceiptReceived: Boolean(prevState.escalationContext?.comprobanteRecibido),
+    visionCategory: options.visionAnalysis?.category ?? null,
+    unmappedVehicleDetected: unmappedVehDetected,
+    unmappedDiagnosticAttempts: Number(toolCtx.commercialState.unmappedDiagnosticAttempts || 0),
+    hasConfirmedOrder: Boolean(toolCtx.createdOrder),
+  });
+  toolCtx.commercialState.unmappedDiagnosticAttempts = guardVerdict.nextUnmappedDiagnosticAttempts;
+  if (guardVerdict.preOrderType) {
+    toolCtx.commercialState.preOrderType = guardVerdict.preOrderType;
+  }
+
+  if (!toolCtx.escalatedToHuman && guardVerdict.allowEscalation) {
     const detEsc = evaluateDeterministicEscalationSignal({
-      cleanMessage,
+      cleanMessage: rawCleanMessage,
       city: toolCtx.city,
       customerType: toolCtx.customerType,
       activeVehicle: toolCtx.activeVehicle,
@@ -1603,6 +1746,7 @@ export async function generateHermesReply(
     turnCount: Math.max(humanizerTurn.state.turn_count, effectiveHistory.length + 1),
     orderCreated: Boolean(toolCtx.createdOrder),
     comprobanteRecibido: Boolean(prevState.escalationContext?.comprobanteRecibido),
+    escalatedToHuman: Boolean(toolCtx.escalatedToHuman || persistedCustomer?.needsHuman),
     isPedernalesLocal: isPedLocalFinal,
     quotedTotalUsd,
     itemSummary: selectedSkusLabel || formatVehicleLabel(toolCtx.activeVehicle) || null,
@@ -1693,5 +1837,7 @@ export async function generateHermesReply(
     cartTotalUsd,
     qualifiedLeadReady: explicitClosingIntent,
     paymentClosingIntentReady: explicitClosingIntent,
+    turnCount: effectiveTurnCount,
+    preOrderType: toolCtx.commercialState.preOrderType ?? null,
   };
 }

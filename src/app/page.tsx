@@ -99,7 +99,7 @@ const BEST_SELLER_SKUS_BY_CATEGORY: Record<string, string[]> = {
     "03031-SHD",    // Batería Ecuador 31 SHD Super Heavy Duty 105 Amp
     "03034-HP",     // Batería Ecuador 34 HP High Power 80 Amp
     "030NS40-HP",   // Batería Ecuador NS40 HP High Power 45 Amp (Asiáticos)
-    "03024-FE",     // Batería Ecuador 24 FE Full Equipo 65 Amp
+    "02742HPIS4",   // Batería Bosch S4 42 HP 55 Amp (18M/40K KM)
     "030N150-SHD",  // Batería Ecuador N150 SHD Super Heavy Duty 160 Amp
   ],
   mannol: [
@@ -189,7 +189,7 @@ export default function HomePage() {
               LiderPro Pedernales.
               <br />
               <span className="bg-gradient-to-r from-[#0A3B8C] via-[#0D47A1] to-[#0A3B8C] bg-clip-text text-transparent">
-                Baterías, lubricantes, filtros, aditivos, llantas
+                Baterías, lubricantes, filtros, aditivos y refrigerantes
               </span>
             </h1>
 
@@ -200,8 +200,8 @@ export default function HomePage() {
             {/* Quick Metrics Bar: 4 Institutional Pillars */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
               <div className="bg-slate-50/80 border border-slate-200/90 rounded-2xl p-3 text-center shadow-2xs hover:bg-white transition-colors">
-                <span className="block text-lg sm:text-xl font-black text-[#0A3B8C]">+500</span>
-                <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Referencias</span>
+                <span className="block text-lg sm:text-xl font-black text-[#0A3B8C]">+424</span>
+                <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Repuestos</span>
               </div>
               <div className="bg-slate-50/80 border border-slate-200/90 rounded-2xl p-3 text-center shadow-2xs hover:bg-white transition-colors">
                 <span className="block text-lg sm:text-xl font-black text-emerald-600">24 Provincias</span>
@@ -592,7 +592,7 @@ export default function HomePage() {
               href="/productos"
               className="text-xs font-black text-[#0A3B8C] hover:text-[#061B40] transition-colors flex items-center gap-1.5 uppercase tracking-wider shrink-0"
             >
-              <span>Ver catálogo completo ({PRODUCTS.length})</span>
+              <span>Ver catálogo completo (+424 repuestos)</span>
               <ArrowRight className="w-4 h-4" />
             </Link>
           </div>
@@ -620,7 +620,7 @@ export default function HomePage() {
               onClick={() => setSelectedSegment("todos")}
               className="btn-secondary !py-2 !px-4 !text-xs self-start md:self-auto"
             >
-              Ver selección destacada multimarca ({PRODUCTS.length} totales)
+              Ver selección destacada multimarca (+424 repuestos)
             </button>
           )}
         </div>
@@ -699,7 +699,7 @@ export default function HomePage() {
               href="/productos"
               className="text-xs font-black text-[#0A3B8C] hover:text-blue-900 transition-colors flex items-center gap-1 uppercase tracking-wider"
             >
-              <span>Ver catálogo completo ({PRODUCTS.length} referencias)</span>
+              <span>Ver catálogo completo (+424 repuestos)</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
@@ -741,7 +741,7 @@ export default function HomePage() {
                 href="/productos"
                 className="btn-gold !py-3.5 !px-6 text-xs font-black uppercase tracking-wider text-center shadow-lg"
               >
-                <span>EXPLORAR CATÁLOGO ({PRODUCTS.length})</span>
+                <span>EXPLORAR CATÁLOGO (+424 REPUESTOS)</span>
               </Link>
             </div>
           </div>

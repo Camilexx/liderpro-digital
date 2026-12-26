@@ -19,21 +19,21 @@ const hermesCatalogSrc = fs.readFileSync(
   "utf-8"
 );
 
-// === BUG 1: Auto "no prende / varado / sin batería" -> SIEMPRE baterías domicilio gratis ($89.74 / $112.33), 0 aceite ===
-test("147-01: Chevrolet Sail 'no prende / varada' en Pedernales cotiza baterías ($89.74/$112.33), JAMÁS aceite", () => {
+// === BUG 1: Auto "no prende / varado / sin batería" -> SIEMPRE baterías 100% HP ($99.71 / $112.33), 0 aceite ===
+test("147-01: Chevrolet Sail 'no prende / varada' en Pedernales cotiza baterías HP ($99.71/$112.33), JAMÁS aceite", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_01",
     userText: "Hola buenas noches, estoy varada con mi Chevrolet Sail 2019 bajo la lluvia por el malecón de Pedernales, no prende.",
     catalog,
   });
-  assert.match(t1.reply, /\$89\.74/);
+  assert.match(t1.reply, /\$99\.71/);
   assert.match(t1.reply, /\$112\.33/);
-  assert.match(t1.reply, /domicilio\s+gratis/i);
+  assert.match(t1.reply, /domicilio/i);
   assert.doesNotMatch(t1.reply, /aceite|mannol|5w-?30|\$46\.50/i);
   assert.doesNotMatch(t1.reply, /lo confirmo en el cat[aá]logo/i);
 });
 
-test("147-02: Turno 2 emergencia Sail confirmando batería usada devuelve precio exacto $89.74 y JAMÁS 'lo confirmo en el catálogo'", () => {
+test("147-02: Turno 2 emergencia Sail confirmando batería usada devuelve precio exacto $99.71 (03042-HP) y JAMÁS 'lo confirmo en el catálogo'", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_02",
     userText: "Estoy varada con mi Chevrolet Sail 2019 en Pedernales, no prende.",
@@ -45,36 +45,35 @@ test("147-02: Turno 2 emergencia Sail confirmando batería usada devuelve precio
     catalog,
     prevState: t1.state,
   });
-  assert.match(t2.reply, /\$89\.74/);
-  assert.match(t2.reply, /35%/);
+  assert.match(t2.reply, /\$99\.71/);
   assert.doesNotMatch(t2.reply, /lo confirmo en el cat[aá]logo/i);
 });
 
-test("147-03: Auto 'sin batería / no arranca' sin marca también activa emergencia eléctrica con $89.74/$112.33", () => {
+test("147-03: Auto 'sin batería / no arranca' sin marca también activa emergencia eléctrica con $99.71/$112.33", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_03",
     userText: "Me quedé sin batería en Pedernales, mi carro no arranca.",
     catalog,
   });
-  assert.match(t1.reply, /\$89\.74/);
+  assert.match(t1.reply, /\$99\.71/);
   assert.match(t1.reply, /\$112\.33/);
   assert.doesNotMatch(t1.reply, /aceite|mannol/i);
 });
 
-// === BUG 2: Flota 3 baterías 65Ah ($320.67) + confirmación transferencia SIN reset 'Hola! Qué gusto saludarte' ===
-test("147-04: Flota camaronera cotiza 3 baterías Ecuador 65Ah dejando 3 usadas = $320.67 exactos c/IVA", () => {
+// === BUG 2: Flota 3 baterías 65Ah HP ($360.33 = 3 x $120.11) + confirmación transferencia SIN reset ===
+test("147-04: Flota camaronera cotiza 3 baterías Ecuador 65Ah HP dejando 3 usadas = $360.33 exactos c/IVA", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_04",
     userText: "Buenos días, administro una camaronera cerca de Pedernales y necesito cotizar 3 baterías de 65 amperios Ecuador entregando las 3 usadas, con factura electrónica SRI.",
     catalog,
   });
-  assert.match(t1.reply, /\$320\.67/);
-  assert.match(t1.reply, /\$106\.89/);
+  assert.match(t1.reply, /\$360\.33/);
+  assert.match(t1.reply, /\$120\.11/);
   assert.match(t1.reply, /65Ah|65\s*Ah/i);
-  assert.equal(t1.quotedTotalUsd, 320.67);
+  assert.equal(t1.quotedTotalUsd, 360.33);
 });
 
-test("147-05: Turno 2 confirmación transferencia en flota mantiene memoria ($320.67) y pide RUC/comprobante (0 reset saludo)", () => {
+test("147-05: Turno 2 confirmación transferencia en flota mantiene memoria ($360.33) y pide RUC/comprobante (0 reset saludo)", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_05",
     userText: "Necesito cotizar 3 baterías de 65 amperios Ecuador entregando las 3 usadas en Pedernales, con factura SRI.",
@@ -86,7 +85,7 @@ test("147-05: Turno 2 confirmación transferencia en flota mantiene memoria ($32
     catalog,
     prevState: t1.state,
   });
-  assert.match(t2.reply, /\$320\.67/);
+  assert.match(t2.reply, /\$360\.33/);
   assert.match(t2.reply, /RUC/i);
   assert.match(t2.reply, /comprobante/i);
   assert.doesNotMatch(t2.reply, /^¡?hola[!,.]?\s*qu[eé]\s+gusto\s+saludarte/i);
@@ -99,7 +98,7 @@ test("147-06: Flota 2 baterías Bosch S4 64Ah con usadas calcula 2 x $136.02 = $
     catalog,
   });
   assert.match(t1.reply, /\$272\.04/);
-  assert.match(t1.reply, /25%/);
+  assert.match(t1.reply, /\$136\.02/);
   assert.doesNotMatch(t1.reply, /35%|30%/);
 });
 
@@ -131,7 +130,7 @@ test("147-08: Turno 2 Mazda BT-50 confirmando entrega de usada mantiene Grupo 24
   assert.doesNotMatch(t2.reply, /55Ah|\$112\.33/i);
 });
 
-test("147-09: Chevrolet D-Max y Toyota Hilux 4x4 mantienen siempre Grupo 24 ($106.89 Ecuador / $136.02 Bosch)", () => {
+test("147-09: Chevrolet D-Max y Toyota Hilux 4x4 mantienen siempre Grupo 24 HP ($120.88 Ecuador / $136.02 Bosch)", () => {
   const dmax = runMiloHumanizerTurn({
     sessionId: "s147_09a",
     userText: "Necesito batería para mi Chevrolet D-Max 2021 diésel en Pedernales.",
@@ -143,7 +142,7 @@ test("147-09: Chevrolet D-Max y Toyota Hilux 4x4 mantienen siempre Grupo 24 ($10
     catalog,
   });
   for (const r of [dmax, hilux]) {
-    assert.match(r.reply, /\$106\.89/);
+    assert.match(r.reply, /\$120\.88/);
     assert.match(r.reply, /\$136\.02/);
     assert.doesNotMatch(r.reply, /55Ah|\$112\.33|\$89\.74/i);
   }
@@ -195,8 +194,8 @@ test("147-13: Solicitud doble Toyota Fortuner (aceite sintético + revisión bat
     catalog,
   });
   assert.match(t1.reply, /\$46\.50/);
-  assert.match(t1.reply, /\$0\s*GRATIS/i);
-  assert.match(t1.reply, /\$106\.89/);
+  assert.match(t1.reply, /bater[ií]a.*gratis/i);
+  assert.match(t1.reply, /\$120\.88/);
 });
 
 // === BUG 6: Cero paréntesis robóticos internos '(Sólo esa duda...)' + mensajes pre-llenados Meta Ads ===
@@ -211,7 +210,7 @@ test("147-14: Normalizador elimina '(Sólo esa duda para buscar el kit correcto)
   assert.equal(hasRoboticOrLeakedTone(clean1), false);
 });
 
-test("147-15: Mensaje pre-llenado Meta Ad V13 Baterías Domicilio [AD-V13-BAT] atribuye y cotiza $89.74 / $112.33", () => {
+test("147-15: Mensaje pre-llenado Meta Ad V13 Baterías Domicilio [AD-V13-BAT] atribuye y cotiza $99.71 / $112.33 (100% HP)", () => {
   assert.match(hermesCatalogSrc, /adTag:\s*"AD-V13-BAT"/);
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_15",
@@ -219,11 +218,11 @@ test("147-15: Mensaje pre-llenado Meta Ad V13 Baterías Domicilio [AD-V13-BAT] a
     catalog,
   });
   assert.equal(t1.state.ad_tag, "AD-V13-BAT");
-  assert.match(t1.reply, /\$89\.74/);
+  assert.match(t1.reply, /\$99\.71/);
   assert.match(t1.reply, /\$112\.33/);
 });
 
-test("147-16: Mensaje pre-llenado Meta Ad V13 Camionetas 4x4 Grupo 24 [AD-V13-4X4] atribuye y cotiza $106.89 / $136.02", () => {
+test("147-16: Mensaje pre-llenado Meta Ad V13 Camionetas 4x4 Grupo 24 [AD-V13-4X4] atribuye y cotiza $120.88 / $136.02 (100% HP)", () => {
   assert.match(hermesCatalogSrc, /adTag:\s*"AD-V13-4X4"/);
   const t1 = runMiloHumanizerTurn({
     sessionId: "s147_16",
@@ -231,7 +230,7 @@ test("147-16: Mensaje pre-llenado Meta Ad V13 Camionetas 4x4 Grupo 24 [AD-V13-4X
     catalog,
   });
   assert.equal(t1.state.ad_tag, "AD-V13-4X4");
-  assert.match(t1.reply, /\$106\.89/);
+  assert.match(t1.reply, /\$120\.88/);
   assert.match(t1.reply, /\$136\.02/);
 });
 

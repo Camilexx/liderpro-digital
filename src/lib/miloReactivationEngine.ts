@@ -642,7 +642,7 @@ export function resolveVerifiedQuoteAndFocus(input: ConversationClassificationIn
   const allUserNorm = userMsgs.map((m) => normalizePlainEs(m.content)).join(" || ");
 
   // 1. Detectar qué pidió realmente el CLIENTE (prioridad absoluta sobre fallbacks genéricos de Milo)
-  const userAskedBattery = /\b(bateria|bosch|s4|27\s*hp|31\s*shd|amper|ah|placas|n40|arranque)\b/.test(allUserNorm);
+  const userAskedBattery = /\b(bateria|bosch|s4|27\s*hp|31\s*shd|amper|ah|\d{1,2}\s*placas|n40|arranque)\b/.test(allUserNorm);
   const userAskedCaneca20L = /\b(caneca|20l|20\s*litros)\b/.test(allUserNorm);
   const userAskedDiesel7L = /\b(7l|7\s*litros|kit\s*4x4)\b/.test(allUserNorm);
   const userAskedGearboxOil = /\b(caja\s+de\s+cambio|75w-?90|80w-?90|gl-?[45])\b/.test(allUserNorm);

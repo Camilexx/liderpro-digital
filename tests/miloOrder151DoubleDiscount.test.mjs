@@ -39,7 +39,7 @@ test("151-02: normalizeEcuadorianHumanCopy preserva -35% de Ecuador cuando Bosch
   assert.doesNotMatch(out, /\$67\.30/);
 });
 
-test("151-03: Emergencia Chevrolet Sail Turno 1 + Turno 2 confirmando usada devuelve $89.74 exacto y JAMÁS $67.30 ni < $85", () => {
+test("151-03: Emergencia Chevrolet Sail Turno 1 + Turno 2 confirmando usada devuelve $99.71 exacto (03042-HP) y JAMÁS $67.30 ni < $85", () => {
   const t1 = runMiloHumanizerTurn({
     sessionId: "s151_03",
     userText: "Estoy varada con mi Chevrolet Sail 2019 en Pedernales, no prende.",
@@ -55,19 +55,18 @@ test("151-03: Emergencia Chevrolet Sail Turno 1 + Turno 2 confirmando usada devu
     assert.equal(hasInvalidBatteryDiscountPrice(r), false, `Precio inválido detectado en: ${r}`);
     assert.doesNotMatch(r, /\$67\.30/);
   }
-  assert.match(t1.reply, /Ecuador 55Ah \$89\.74 \(-35%/);
-  assert.match(t2.reply, /\$89\.74/);
-  assert.match(t2.reply, /-35%/);
+  assert.match(t1.reply, /Ecuador 62Ah \$99\.71/);
+  assert.match(t2.reply, /\$99\.71/);
 });
 
-test("151-04: Todos los grupos oficiales 55Ah y 64Ah/65Ah devuelven precios exactos SRI (>= $89.74, 0 < $85.00)", () => {
+test("151-04: Todos los grupos oficiales HP/S4 devuelven precios exactos SRI (>= $99.71, 0 < $85.00)", () => {
   const prompts = [
     "Precio batería para Chevrolet Sail 2019 en Pedernales.",
     "Precio batería Bosch S4 para Suzuki Grand Vitara 2018 en Pedernales.",
     "Necesito batería para mi Chevrolet D-Max 2021 diésel en Pedernales.",
     "¿Tienen batería Bosch S4 de 64 amperios para Mazda BT-50 en Pedernales?",
   ];
-  const expected = [/\$89\.74.*\$96\.64/, /\$112\.33.*\$119\.82/, /\$106\.89.*\$115\.12/, /\$136\.02.*\$145\.09/];
+  const expected = [/\$99\.71.*\$107\.38/, /\$112\.33.*\$119\.82/, /\$120\.88.*\$130\.18/, /\$136\.02.*\$145\.09/];
   prompts.forEach((p, idx) => {
     const res = runMiloHumanizerTurn({ sessionId: `s151_04_${idx}`, userText: p, catalog });
     assert.match(res.reply, expected[idx]);

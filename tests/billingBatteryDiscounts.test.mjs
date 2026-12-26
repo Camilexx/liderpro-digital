@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   ECUADOR_IVA_RATE,
   OFFICIAL_BATTERY_DISCOUNT_RATES,
+  isRetiredFeBatterySku,
   classifyBatteryBrand,
   computeBatteryBilling,
   computeExactSriPriceIva,
@@ -13,7 +14,7 @@ import {
   resolveUnifiedCatalogPricing,
   resolveRecommendedBatteryPair,
 } from "../src/lib/batteryBilling.ts";
-import { runMiloHumanizerTurn } from "../src/lib/miloHumanizerV2.ts";
+import { BATTERY_AMP_TTL_MS, runMiloHumanizerTurn } from "../src/lib/miloHumanizerV2.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const catalog = JSON.parse(
@@ -35,7 +36,7 @@ test("CANDADO BLOQUEANTE #125 — Tasas oficiales inamovibles: Bosch 25%/20% (PR
 
 test("CANDADO BLOQUEANTE #125 — 100% de SKUs Bosch y Ecuador del catálogo cumplen fórmula SRI exacta al centavo", () => {
   const activeBatteries = catalog.filter((r) => classifyBatteryBrand(r) !== null);
-  assert.ok(activeBatteries.length >= 35, `Esperadas >=35 baterías activas, encontradas ${activeBatteries.length}`);
+  assert.equal(activeBatteries.length, 30, `Esperadas 30 baterías activas 100% HP/SHD/S4 (0 FE), encontradas ${activeBatteries.length}`);
 
   let boschCount = 0;
   let ecuadorCount = 0;
@@ -78,27 +79,69 @@ test("CANDADO BLOQUEANTE #125 — 100% de SKUs Bosch y Ecuador del catálogo cum
   }
 
   assert.ok(boschCount >= 10, `Esperados >=10 SKUs Bosch, hallados ${boschCount}`);
-  assert.ok(ecuadorCount >= 20, `Esperados >=20 SKUs Ecuador, hallados ${ecuadorCount}`);
+  assert.ok(ecuadorCount >= 15, `Esperados >=15 SKUs Ecuador HP/SHD (tras retirar 10 -FE), hallados ${ecuadorCount}`);
 });
 
-test("CANDADO BLOQUEANTE #125 — Milo cotiza dinámicamente sin precios quemados y con grupo correcto por vehículo", () => {
-  // Compacto (Grupo 42 55Ah)
+test("CANDADO BLOQUEANTE #125 — Milo cotiza dinámicamente 100% HP/SHD (0 FE), 24V serie para camiones, sin precios quemados", () => {
+  // 0. Filtro duro: 10/10 SKUs -FE retirados ocultos en catálogo y bloqueados en classifyBatteryBrand
+  const feRows = catalog.filter((r) => isRetiredFeBatterySku(r.sku));
+  assert.equal(feRows.length, 10, `Deben existir exactamente 10 SKUs -FE históricos, hallados ${feRows.length}`);
+  for (const r of feRows) {
+    assert.equal(r.retail_hidden, true, `SKU retirado ${r.sku} DEBE tener retail_hidden: true`);
+    assert.equal(classifyBatteryBrand(r), null, `classifyBatteryBrand(${r.sku}) debe ser null`);
+    assert.equal(
+      classifyBatteryBrand({ ...r, retail_hidden: false }),
+      null,
+      `Filtro duro en batteryBilling.ts debe bloquear ${r.sku} incluso sin retail_hidden`
+    );
+  }
+  const activeBatteries = catalog.filter((r) => classifyBatteryBrand(r) !== null);
+  assert.ok(
+    activeBatteries.every((r) => !isRetiredFeBatterySku(r.sku)),
+    "Ninguna batería activa puede ser -FE (100% HP/SHD)"
+  );
+
+  // Compacto (Grupo 42 HP 62Ah / Bosch S4 55Ah — 100% HP)
   const pairCompact = resolveRecommendedBatteryPair(catalog, "Chevrolet Sail 2019");
-  assert.equal(pairCompact.ecuador.sku, "03042-FE");
-  assert.equal(pairCompact.ecuador.priceWithTradeIn, 89.74);
-  assert.equal(pairCompact.ecuador.priceWithoutTradeIn, 96.64);
+  assert.equal(pairCompact.ecuador.sku, "03042-HP");
+  assert.equal(pairCompact.ecuador.priceWithTradeIn, 99.71);
+  assert.equal(pairCompact.ecuador.priceWithoutTradeIn, 107.38);
   assert.equal(pairCompact.bosch.sku, "02742HPIS4");
   assert.equal(pairCompact.bosch.priceWithTradeIn, 112.33);
   assert.equal(pairCompact.bosch.priceWithoutTradeIn, 119.82);
+  assert.equal(pairCompact.recommendedQty, 1);
+  assert.equal(pairCompact.voltageSystem, "12V");
 
-  // Pickup Diésel (Grupo 24 64-65Ah) — antes Milo cotizaba mal 55Ah!
+  // Pickup Diésel (Grupo 24 HP 85Ah / Bosch S4 64Ah — 100% HP)
   const pairPickup = resolveRecommendedBatteryPair(catalog, "Chevrolet D-Max");
-  assert.equal(pairPickup.ecuador.sku, "03024-FE");
-  assert.equal(pairPickup.ecuador.priceWithTradeIn, 106.89);
-  assert.equal(pairPickup.ecuador.priceWithoutTradeIn, 115.12);
+  assert.equal(pairPickup.ecuador.sku, "03024-HP-I");
+  assert.equal(pairPickup.ecuador.priceWithTradeIn, 120.88);
+  assert.equal(pairPickup.ecuador.priceWithoutTradeIn, 130.18);
   assert.equal(pairPickup.bosch.sku, "02724HPS4");
   assert.equal(pairPickup.bosch.priceWithTradeIn, 136.02);
   assert.equal(pairPickup.bosch.priceWithoutTradeIn, 145.09);
+  assert.equal(pairPickup.recommendedQty, 1);
+  assert.equal(pairPickup.voltageSystem, "12V");
+
+  // Camiones pesados 24V (Howo / Hino / volqueta -> 2 x 03031-SHD 105Ah en serie)
+  for (const truck of ["Sinotruk Howo 2022", "Camión Hino GH", "Volqueta 24V"]) {
+    const pair24v = resolveRecommendedBatteryPair(catalog, truck);
+    assert.equal(pair24v.ecuador.sku, "03031-SHD", `${truck} debe recomendar 03031-SHD`);
+    assert.equal(pair24v.recommendedQty, 2, `${truck} requiere 2 baterías 12V en serie`);
+    assert.equal(pair24v.voltageSystem, "24V_SERIE");
+    assert.equal(pair24v.totalWithTradeInUsd, 312.46);
+    assert.equal(pair24v.totalWithoutTradeInUsd, 336.5);
+
+    const tTruck = runMiloHumanizerTurn({
+      sessionId: `wa:24v:${truck}`,
+      userText: `Precio de batería para ${truck} en Pedernales`,
+      catalog,
+    });
+    assert.ok(tTruck.skusUsed.includes("03031-SHD"), `${truck} debe usar 03031-SHD`);
+    assert.match(tTruck.reply, /2\s*x\s*03031-SHD/i, `${truck} debe cotizar 2 x 03031-SHD: ${tTruck.reply}`);
+    assert.match(tTruck.reply, /24V\s*serie/i, `${truck} debe especificar 24V serie: ${tTruck.reply}`);
+    assert.match(tTruck.reply, /\$312\.46/, `${truck} debe cotizar par exacto $312.46: ${tTruck.reply}`);
+  }
 
   // Verificar que miloHumanizerV2 NO tiene ningún precio viejo quemado ($112.50 / $90.50)
   const humSrc = fs.readFileSync(path.join(__dirname, "../src/lib/miloHumanizerV2.ts"), "utf8");
@@ -114,6 +157,62 @@ test("CANDADO BLOQUEANTE #125 — Milo cotiza dinámicamente sin precios quemado
   assert.match(tBosch.reply, /\$112\.33/, `Debe cotizar Bosch 42 S4 exacto $112.33 (-25%), obtuvo: ${tBosch.reply}`);
   assert.match(tBosch.reply, /\$119\.82/, `Debe cotizar Bosch 42 S4 sin usada $119.82 (-20%), obtuvo: ${tBosch.reply}`);
   assert.doesNotMatch(tBosch.reply, /30%.*bosch|bosch.*30%/i, "Jamás ofrecer 30% en Bosch");
+});
+
+test("CANDADO BLOQUEANTE V2.4 — Placas vehiculares jamás activan wants_battery y battery_amp_requested expira tras >12h", () => {
+  // 1. Placas vehiculares (colombianas / extranjeras / matrícula) -> wants_battery === false
+  const tForeignPlates = runMiloHumanizerTurn({
+    sessionId: "wa:plates:co",
+    userText: "Hola, estoy en Ecuador con un Chevrolet Spark de placas colombianas ABC-123 y busco aceite 10W-40",
+    catalog,
+  });
+  assert.equal(
+    tForeignPlates.state.wants_battery,
+    false,
+    `Placas vehiculares NO deben activar wants_battery, reply: ${tForeignPlates.reply}`
+  );
+  assert.doesNotMatch(tForeignPlates.intentTag, /bateria/i);
+
+  // Conteo técnico real de placas internas ("13 placas") SÍ activa wants_battery
+  const tTechPlates = runMiloHumanizerTurn({
+    sessionId: "wa:plates:bat",
+    userText: "Buenas, busco una de 13 placas para mi auto en Pedernales",
+    catalog,
+  });
+  assert.equal(tTechPlates.state.wants_battery, true);
+
+  // 2. Expiración de battery_amp_requested tras > 12h
+  const t0 = 1_700_000_000_000;
+  const turn1 = runMiloHumanizerTurn({
+    sessionId: "wa:ttl:12h",
+    userText: "Cotízame batería de 105 amperios en Pedernales",
+    catalog,
+    nowMs: t0,
+  });
+  assert.equal(turn1.state.battery_amp_requested, 105);
+  assert.equal(turn1.state.battery_amp_updated_at_ms, t0);
+
+  // Dentro de <12h (ej. +6h): conserva battery_amp_requested = 105
+  const turnWithin12h = runMiloHumanizerTurn({
+    sessionId: "wa:ttl:12h",
+    userText: "¿Tienen envío a Quito?",
+    catalog,
+    prevState: turn1.state,
+    nowMs: t0 + 6 * 60 * 60 * 1000,
+  });
+  assert.equal(turnWithin12h.state.battery_amp_requested, 105);
+
+  // Pasadas >12h (+12h + 1s): expira battery_amp_requested -> null y no arrastra 105Ah a un auto compacto
+  const turnAfter12h = runMiloHumanizerTurn({
+    sessionId: "wa:ttl:12h",
+    userText: "Hola, ¿y batería para mi Chevrolet Sail 2019 en Pedernales?",
+    catalog,
+    prevState: turn1.state,
+    nowMs: t0 + BATTERY_AMP_TTL_MS + 1000,
+  });
+  assert.equal(turnAfter12h.state.battery_amp_requested, null);
+  assert.equal(turnAfter12h.state.battery_group_code, null);
+  assert.ok(turnAfter12h.skusUsed.includes("03042-HP"), `Sail tras >12h debe cotizar 03042-HP, obtuvo ${turnAfter12h.skusUsed}`);
 });
 
 test("CANDADO BLOQUEANTE #127 — Paridad 4 Capas (Excel == Web == QuoteBasket == Milo == Caja SRI, $0.00 varianza)", () => {

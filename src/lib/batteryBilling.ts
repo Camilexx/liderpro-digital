@@ -70,8 +70,18 @@ function normalizeAsciiLower(raw: string): string {
     .trim();
 }
 
+export function isRetiredFeBatterySku(sku: string | null | undefined): boolean {
+  return /^030.*-FE(?:-I)?$/i.test(String(sku || "").trim());
+}
+
 export function classifyBatteryBrand(item: BatteryCatalogLikeRow): "ecuador" | "bosch" | null {
-  if (!item || !item.sku || item.sku.toUpperCase() === "ECOVLBAT" || item.retail_hidden) {
+  if (
+    !item ||
+    !item.sku ||
+    item.sku.toUpperCase() === "ECOVLBAT" ||
+    item.retail_hidden ||
+    isRetiredFeBatterySku(item.sku)
+  ) {
     return null;
   }
   const skuUpper = item.sku.toUpperCase();
@@ -231,28 +241,45 @@ export function computeBatteryBilling(item: BatteryCatalogLikeRow): BatteryBilli
   };
 }
 
+export interface RecommendedBatteryPairResult {
+  ecuador: BatteryBillingBreakdown | null;
+  bosch: BatteryBillingBreakdown | null;
+  groupLabel: string;
+  recommendedQty: number;
+  voltageSystem: "12V" | "24V_SERIE";
+  totalWithTradeInUsd: number | null;
+  totalWithoutTradeInUsd: number | null;
+}
+
 /**
  * Selecciona los SKUs recomendados (Ecuador + Bosch) según el vehículo detectado
  * para que Milo cotice siempre con el amperaje/grupo correcto y cálculo dinámico exacto.
+ * Camiones pesados diésel 24V (Howo, Sinotruk, Hino, volqueta, cabezal) requieren 2 x 03031-SHD (105Ah) en serie.
  */
 export function resolveRecommendedBatteryPair(
   catalog: BatteryCatalogLikeRow[],
   vehicleLabel?: string | null
-): { ecuador: BatteryBillingBreakdown | null; bosch: BatteryBillingBreakdown | null; groupLabel: string } {
+): RecommendedBatteryPairResult {
   const vNorm = normalizeAsciiLower(vehicleLabel || "");
   const isHeavyDieselPickup = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero|patrol|land\s*cruiser|f-?150)\b/.test(
     vNorm
   );
-  const isTruckHeavy = /\b(hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo)\b/.test(vNorm);
+  const isTruckHeavy24v = /\b(24\s*v(?:oltios?)?|hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo|tracto(?:camion|mula)?|cabezal)\b/.test(
+    vNorm
+  );
 
   let ecSku = "03042-HP";
-  let boSku = "02742HPIS4";
+  let boSku: string | null = "02742HPIS4";
   let groupLabel = "62Ah HP / 55Ah S4 (Grupo 42)";
+  let recommendedQty = 1;
+  let voltageSystem: "12V" | "24V_SERIE" = "12V";
 
-  if (isTruckHeavy) {
-    ecSku = "03027-HP";
-    boSku = "02727HPS4";
-    groupLabel = "85-95Ah HP (Grupo 27)";
+  if (isTruckHeavy24v) {
+    ecSku = "03031-SHD";
+    boSku = null;
+    groupLabel = "2 x 03031-SHD (105Ah SHD · 24V serie)";
+    recommendedQty = 2;
+    voltageSystem = "24V_SERIE";
   } else if (isHeavyDieselPickup) {
     ecSku = "03024-HP-I";
     boSku = "02724HPS4";
@@ -261,15 +288,26 @@ export function resolveRecommendedBatteryPair(
 
   const bySku = new Map<string, BatteryCatalogLikeRow>();
   for (const row of catalog) {
-    if (row?.sku) bySku.set(row.sku.toUpperCase(), row);
+    if (row?.sku && !row.retail_hidden && !isRetiredFeBatterySku(row.sku)) {
+      bySku.set(row.sku.toUpperCase(), row);
+    }
   }
 
   const ecRow = bySku.get(ecSku) || catalog.find((r) => classifyBatteryBrand(r) === "ecuador") || null;
-  const boRow = bySku.get(boSku) || catalog.find((r) => classifyBatteryBrand(r) === "bosch") || null;
+  const boRow = boSku
+    ? bySku.get(boSku) || catalog.find((r) => classifyBatteryBrand(r) === "bosch") || null
+    : null;
+
+  const ecBilled = ecRow ? computeBatteryBilling(ecRow) : null;
+  const boBilled = boRow ? computeBatteryBilling(boRow) : null;
 
   return {
-    ecuador: ecRow ? computeBatteryBilling(ecRow) : null,
-    bosch: boRow ? computeBatteryBilling(boRow) : null,
+    ecuador: ecBilled,
+    bosch: boBilled,
     groupLabel,
+    recommendedQty,
+    voltageSystem,
+    totalWithTradeInUsd: ecBilled ? round2(ecBilled.priceWithTradeIn * recommendedQty) : null,
+    totalWithoutTradeInUsd: ecBilled ? round2(ecBilled.priceWithoutTradeIn * recommendedQty) : null,
   };
 }

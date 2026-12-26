@@ -77,6 +77,8 @@ export interface OrderLineSpec {
 
 export type BatteryGroupCode = "N40" | "NS40" | "NS60" | "G65" | "G66" | "G31_SHD" | "N100" | "G27" | "G24" | "G42";
 
+export const BATTERY_AMP_TTL_MS = 12 * 60 * 60 * 1000; // 12h expiration for battery_amp_requested
+
 export interface MiloHumanizerState {
   ciudad_entrega: string | null;
   tipo_motor_combustible: MotorFuelType | null;
@@ -101,6 +103,7 @@ export interface MiloHumanizerState {
   battery_brand: "ecuador" | "bosch" | null;
   battery_qty?: number;
   battery_amp_requested?: number | null;
+  battery_amp_updated_at_ms?: number | null;
   battery_group_code?: BatteryGroupCode | null;
   battery_trade_in?: boolean | null;
   qty_15w40: number;
@@ -222,6 +225,9 @@ const VEHICLE_PATTERNS: Array<{
   { rx: /\bpoer\b/i, label: "Great Wall Poer", defaultFuel: "diesel", defaultLiters: 5 },
   { rx: /\brich\s*6\b/i, label: "Dongfeng Rich 6", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bhino\s*fg\b|\bhino\s*j08c\b|\bbus\b/i, label: "Hino FG (J08C)", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:sinotruk\s*howo|howo)\b/i, label: "Sinotruk Howo 24V", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\bhino(?:\s*(?:gh|fvr|fm|fs|500|700|dutro))?\b/i, label: "Camión Hino 24V", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\bvolqueta\b/i, label: "Volqueta 24V", defaultFuel: "diesel", defaultLiters: 20 },
   { rx: /\bi[sz]u[sz]u\b/i, label: "Isuzu", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bfrontier\b|\bnp\s*300\b/i, label: "Nissan Frontier", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bl\s*200\b/i, label: "Mitsubishi L200", defaultFuel: "diesel", defaultLiters: 7 },
@@ -296,6 +302,10 @@ export function createEmptyHumanizerState(
     battery_brand: initial?.battery_brand ?? null,
     battery_qty: typeof initial?.battery_qty === "number" && initial.battery_qty >= 1 ? initial.battery_qty : 1,
     battery_amp_requested: typeof initial?.battery_amp_requested === "number" ? initial.battery_amp_requested : null,
+    battery_amp_updated_at_ms:
+      typeof initial?.battery_amp_updated_at_ms === "number" && Number.isFinite(initial.battery_amp_updated_at_ms)
+        ? initial.battery_amp_updated_at_ms
+        : null,
     battery_group_code: initial?.battery_group_code ?? null,
     battery_trade_in: typeof initial?.battery_trade_in === "boolean" ? initial.battery_trade_in : null,
     qty_15w40: Number(initial?.qty_15w40 || 0),
@@ -870,6 +880,7 @@ export function enforceMicroBubbles(rawText: string, maxBubbles = MAX_BUBBLES_PE
 function buildSkuMap(catalog: CatalogPricingRow[]): Map<string, CatalogPricingRow> {
   const map = new Map<string, CatalogPricingRow>();
   for (const item of catalog) {
+    if (!item || !item.sku || item.retail_hidden || /^030.*-FE(?:-I)?$/i.test(item.sku.trim())) continue;
     map.set(item.sku.toUpperCase(), item);
   }
   return map;
@@ -1203,7 +1214,8 @@ function parseMixedOrderLines(
 function extractEntitiesIntoState(
   rawTextInput: string,
   state: MiloHumanizerState,
-  catalog: CatalogPricingRow[]
+  catalog: CatalogPricingRow[],
+  nowMs: number = Date.now()
 ): void {
   const text = normalizeVoiceAsrArtifacts(rawTextInput);
   const low = text.toLowerCase();
@@ -1249,7 +1261,12 @@ function extractEntitiesIntoState(
       low
     );
 
-  if (/(bater[ií]a|bosch\s*s4|bater[ií]as\s+ecuador|alternador)/i.test(low) || isElectricalEmergency) {
+  const hasBatteryPlatesCount = /\b\d{1,2}\s*placas\b/i.test(low);
+  if (
+    /(bater[ií]a|bosch\s*s4|bater[ií]as\s+ecuador|alternador)/i.test(low) ||
+    hasBatteryPlatesCount ||
+    isElectricalEmergency
+  ) {
     state.wants_battery = true;
     if (low.includes("ecuador")) state.battery_brand = "ecuador";
     else if (low.includes("bosch")) state.battery_brand = "bosch";
@@ -1265,7 +1282,9 @@ function extractEntitiesIntoState(
   }
 
   const hasBatteryCueNow =
-    state.wants_battery || /\b(bater[ií]a|ecuador|bosch|amper(?:i?[ao]s?|aje)|placas?)\b/i.test(low);
+    state.wants_battery ||
+    hasBatteryPlatesCount ||
+    /\b(bater[ií]as?\s+ecuador|bater[ií]a|bosch|amper(?:i?[ao]s?|aje))\b/i.test(low);
   const batAmpMatch =
     low.match(
       /\b(42|45|50|55|62|64|65|66|70|75|80|84|85|88|95|100|104|105|110|120|160)\s*(?:ah|ap|amperios?|amp)\b/i
@@ -1278,6 +1297,7 @@ function extractEntitiesIntoState(
   const explicitAmpInTurn = batAmpMatch ? Number(batAmpMatch[1]) : null;
   if (explicitAmpInTurn !== null) {
     state.battery_amp_requested = explicitAmpInTurn;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   }
 
@@ -1285,42 +1305,52 @@ function extractEntitiesIntoState(
   if (/\b(?:31\s*shd|grupo\s*31|g\s*31)\b/i.test(low)) {
     explicitGroupInTurn = "G31_SHD";
     state.battery_amp_requested = explicitAmpInTurn ?? 105;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bn\s*100\b/i.test(low)) {
     explicitGroupInTurn = "N100";
     state.battery_amp_requested = explicitAmpInTurn ?? 104;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bns\s*60\b/i.test(low)) {
     explicitGroupInTurn = "NS60";
     state.battery_amp_requested = explicitAmpInTurn;
+    state.battery_amp_updated_at_ms = explicitAmpInTurn !== null ? nowMs : state.battery_amp_updated_at_ms ?? null;
     state.wants_battery = true;
   } else if (/\bns\s*40\b/i.test(low)) {
     explicitGroupInTurn = "NS40";
     state.battery_amp_requested = explicitAmpInTurn ?? 45;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bn\s*40\b/i.test(low)) {
     explicitGroupInTurn = "N40";
     state.battery_amp_requested = explicitAmpInTurn ?? 50;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\b(?:66\s*(?:ap|ah|amp|h)(?:\s*c4)?|grupo\s*66)\b/i.test(low)) {
     explicitGroupInTurn = "G66";
     state.battery_amp_requested = explicitAmpInTurn ?? 66;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bgrupo\s*65\b/i.test(low)) {
     explicitGroupInTurn = "G65";
     state.battery_amp_requested = explicitAmpInTurn ?? 65;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bgrupo\s*27\b/i.test(low)) {
     explicitGroupInTurn = "G27";
     state.battery_amp_requested = explicitAmpInTurn;
+    state.battery_amp_updated_at_ms = explicitAmpInTurn !== null ? nowMs : state.battery_amp_updated_at_ms ?? null;
     state.wants_battery = true;
   } else if (/\bgrupo\s*24\b/i.test(low)) {
     explicitGroupInTurn = "G24";
     state.battery_amp_requested = explicitAmpInTurn ?? 65;
+    state.battery_amp_updated_at_ms = nowMs;
     state.wants_battery = true;
   } else if (/\bgrupo\s*42\b/i.test(low)) {
     explicitGroupInTurn = "G42";
     state.battery_amp_requested = explicitAmpInTurn;
+    state.battery_amp_updated_at_ms = explicitAmpInTurn !== null ? nowMs : state.battery_amp_updated_at_ms ?? null;
     state.wants_battery = true;
   }
 
@@ -1522,8 +1552,20 @@ export function runMiloHumanizerTurn(params: {
   imageCaption?: string | null;
   imageFilename?: string | null;
   visionAnalysis?: AutomotiveVisionAnalysis | null;
+  nowMs?: number;
 }): HumanizerTurnResult {
+  const nowMs = typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
   const state = createEmptyHumanizerState(params.prevState);
+  if (
+    state.battery_amp_requested !== null &&
+    state.battery_amp_requested !== undefined &&
+    typeof state.battery_amp_updated_at_ms === "number" &&
+    nowMs - state.battery_amp_updated_at_ms > BATTERY_AMP_TTL_MS
+  ) {
+    state.battery_amp_requested = null;
+    state.battery_group_code = null;
+    state.battery_amp_updated_at_ms = null;
+  }
   const skuMap = buildSkuMap(params.catalog);
   state.turn_count += 1;
 
@@ -1559,9 +1601,12 @@ export function runMiloHumanizerTurn(params: {
   if (state.ad_tag && ["AD-A10", "AD-V13-BAT", "AD-V13-4X4"].includes(state.ad_tag)) {
     state.wants_battery = true;
   }
-  extractEntitiesIntoState(normalizedUserText, state, params.catalog);
+  extractEntitiesIntoState(normalizedUserText, state, params.catalog, nowMs);
   if (params.imageCaption) {
-    extractEntitiesIntoState(params.imageCaption, state, params.catalog);
+    extractEntitiesIntoState(params.imageCaption, state, params.catalog, nowMs);
+  }
+  if (state.battery_amp_requested !== null && state.battery_amp_requested !== undefined && state.battery_amp_updated_at_ms === null) {
+    state.battery_amp_updated_at_ms = nowMs;
   }
 
   const low = normalizedUserText.toLowerCase().trim();
@@ -1575,7 +1620,7 @@ export function runMiloHumanizerTurn(params: {
 
   const shipNote = isPedernales
     ? "con retiro express en Vía al Carmen o envío local gratis en compras desde $35"
-    : "con envío gratis en compras desde $35 a todo Ecuador (<48h)";
+    : "con envío gratis a todo Ecuador (<48h)";
 
   const cityShipPhrase = (freeShipping: boolean): string => {
     if (isPedernales) {
@@ -2114,7 +2159,10 @@ export function runMiloHumanizerTurn(params: {
     const isPickupBat = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
       vNormBat
     );
-    const isTruckBat = /\b(hino|dutro|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo)\b/.test(vNormBat);
+    const isTruck24vSeries = /\b(24\s*v(?:oltios?)?|hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo|tracto(?:camion|mula)?|cabezal)\b/.test(
+      `${vNormBat} ${low}`
+    );
+    const isTruckBat = isTruck24vSeries;
     const isCode65Ah =
       state.battery_group_code === "G65" ||
       (state.battery_amp_requested === 65 && state.battery_group_code !== "G24" && state.battery_group_code !== "G66");
@@ -2229,8 +2277,37 @@ export function runMiloHumanizerTurn(params: {
     const asksBatteryFor35 =
       /\bbater[ií]as?\s+(?:de\s+|a\s+)?\$?\s*35\b|\b(?:una|1)\s+de\s+\$?\s*35\b/i.test(low);
 
-    // Equivalencias directas para códigos técnicos (`>=100Ah` / `31 SHD 105Ah`, `N40/NS40`, `NS60`, `66Ah/66Ap C4`)
-    if (isHighAmp100Plus && ecCalc) {
+    // Equivalencias directas para camiones 24V (`2 x 03031-SHD` en serie) y códigos técnicos (`>=100Ah`, `N40/NS40`, `NS60`, `66Ah/66Ap C4`)
+    if (isTruck24vSeries) {
+      const shd31 = calcExactBattery(skuMap.get("03031-SHD"), false) || ecCalc;
+      if (shd31) {
+        const qty24v = (state.battery_qty ?? 1) >= 2 ? (state.battery_qty ?? 2) : 2;
+        state.battery_qty = qty24v;
+        state.battery_group_code = "G31_SHD";
+        skusUsed = ["03031-SHD"];
+        const useNoTrade24v = state.battery_trade_in === false || (isNational && !isPedernales);
+        const unitBase24v = useNoTrade24v ? shd31.sinUsadaBase : shd31.conUsadaBase;
+        const pairBaseConUsd = Number(((Math.round(shd31.conUsadaBase * 100) * qty24v) / 100).toFixed(2));
+        const pairBaseSinUsd = Number(((Math.round(shd31.sinUsadaBase * 100) * qty24v) / 100).toFixed(2));
+        const totalCon24v = priceWithPolicy(pairBaseConUsd, isNational, isPedernales).finalUsd;
+        const totalSin24v = priceWithPolicy(pairBaseSinUsd, isNational, isPedernales).finalUsd;
+        const totalChosen24v = priceWithPolicy(
+          Number(((Math.round(unitBase24v * 100) * qty24v) / 100).toFixed(2)),
+          isNational,
+          isPedernales
+        ).finalUsd;
+        state.quoted_total_usd = totalChosen24v;
+        const veh24Lbl = rawVeh ? `Para ${veh} (sistema 24V serie)` : "Para camión pesado 24V en serie";
+        const price24Txt =
+          isNational && !isPedernales
+            ? `$${totalSin24v.toFixed(2)} el par c/IVA ($${(totalSin24v / qty24v).toFixed(2)} c/u) con envío gratis nacional`
+            : `$${totalCon24v.toFixed(2)} el par entregando las ${qty24v} usadas ($${shd31.conUsada.toFixed(2)} c/u) o $${totalSin24v.toFixed(2)} sin usadas c/IVA`;
+        const ask24 = state.ciudad_entrega
+          ? `¿Te separamos el par pareado para ${state.ciudad_entrega}?`
+          : "¿Para qué ciudad las necesitas o retiras en Pedernales?";
+        rawBubble = `${veh24Lbl} cotizamos ${qty24v} x 03031-SHD (Batería Ecuador 31 SHD 105Ah, 24V serie lotes pareados): ${price24Txt}, factura SRI. ${ask24}`;
+      }
+    } else if (isHighAmp100Plus && ecCalc) {
       const shd31 = calcExactBattery(skuMap.get("03031-SHD"), false) || ecCalc;
       const n100 = calcExactBattery(skuMap.get("030N100-SHD-I"), false);
       skusUsed = n100 ? ["03031-SHD", "030N100-SHD-I"] : ["03031-SHD"];
@@ -2335,7 +2412,7 @@ export function runMiloHumanizerTurn(params: {
       const p24Ec = priceWithPolicy(120.88, isNational, isPedernales).finalUsd;
       const p24Bo = priceWithPolicy(136.03, isNational, isPedernales).finalUsd;
       rawBubble =
-        `En stock c/IVA (${isNational && !isPedernales ? batServiceNote : "con usada en Pedernales"}): auto Ecuador HP $${p42Ec.toFixed(2)} / Bosch S4 $${p42Bo.toFixed(2)}, 4x4 Ecuador HP $${p24Ec.toFixed(2)} / Bosch S4 $${p24Bo.toFixed(2)}. ¿Para qué modelo y año la buscas?`;
+        `En stock c/IVA (${isNational && !isPedernales ? batServiceNote : "con usada en Pedernales"}): auto Ecuador 62Ah HP $${p42Ec.toFixed(2)} / Bosch S4 55Ah $${p42Bo.toFixed(2)}, 4x4 Ecuador 85Ah HP $${p24Ec.toFixed(2)} / Bosch S4 64Ah $${p24Bo.toFixed(2)}. ¿Para qué modelo y año la buscas?`;
     } else if (ecCalc && boCalc) {
       const leadVeh = rawVeh ? `Para ${veh}: ` : "";
       const trailQ = rawVeh ? "¿Cuál prefieres?" : "¿Para qué modelo y año la buscas?";

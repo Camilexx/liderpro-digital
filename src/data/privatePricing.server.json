@@ -5051,7 +5051,8 @@
     "base_price_no_iva": 143,
     "price_with_iva_raw": 164.45,
     "quoted_pvp_iva": 164.45,
-    "excel_code": "03024-FE"
+    "excel_code": "03024-FE",
+    "retail_hidden": true
   },
   {
     "sku": "03024-FE-I",
@@ -5064,7 +5065,8 @@
     "base_price_no_iva": 143,
     "price_with_iva_raw": 164.45,
     "quoted_pvp_iva": 164.45,
-    "excel_code": "03024-FE-I"
+    "excel_code": "03024-FE-I",
+    "retail_hidden": true
   },
   {
     "sku": "03024-HP-I",
@@ -5090,7 +5092,8 @@
     "base_price_no_iva": 167.79,
     "price_with_iva_raw": 192.96,
     "quoted_pvp_iva": 192.96,
-    "excel_code": "03027-FE"
+    "excel_code": "03027-FE",
+    "retail_hidden": true
   },
   {
     "sku": "03027-FE-I",
@@ -5103,7 +5106,8 @@
     "base_price_no_iva": 167.79,
     "price_with_iva_raw": 192.96,
     "quoted_pvp_iva": 192.96,
-    "excel_code": "03027-FE-I"
+    "excel_code": "03027-FE-I",
+    "retail_hidden": true
   },
   {
     "sku": "03027-HP",
@@ -5155,7 +5159,8 @@
     "base_price_no_iva": 140,
     "price_with_iva_raw": 161,
     "quoted_pvp_iva": 161,
-    "excel_code": "03034-FE"
+    "excel_code": "03034-FE",
+    "retail_hidden": true
   },
   {
     "sku": "03034-FE-I",
@@ -5168,7 +5173,8 @@
     "base_price_no_iva": 140,
     "price_with_iva_raw": 161,
     "quoted_pvp_iva": 161,
-    "excel_code": "03034-FE-I"
+    "excel_code": "03034-FE-I",
+    "retail_hidden": true
   },
   {
     "sku": "03034-HP",
@@ -5221,7 +5227,8 @@
     "price_with_iva_raw": 138.06,
     "quoted_pvp_iva": 138.06,
     "excel_code": "03042-HP (HEREDADO)",
-    "pricing_note": "Heredado Batería Ecuador Grupo 42 Full Equipo Excel"
+    "pricing_note": "Heredado Batería Ecuador Grupo 42 Full Equipo Excel",
+    "retail_hidden": true
   },
   {
     "sku": "03042-HP",
@@ -5338,7 +5345,8 @@
     "base_price_no_iva": 109.14,
     "price_with_iva_raw": 125.51,
     "quoted_pvp_iva": 125.51,
-    "excel_code": "030N40-FE-I"
+    "excel_code": "030N40-FE-I",
+    "retail_hidden": true
   },
   {
     "sku": "030N40-HP",
@@ -5377,7 +5385,8 @@
     "base_price_no_iva": 93.35,
     "price_with_iva_raw": 107.35,
     "quoted_pvp_iva": 107.35,
-    "excel_code": "030NS40-FE"
+    "excel_code": "030NS40-FE",
+    "retail_hidden": true
   },
   {
     "sku": "030NS40-FE-I",
@@ -5390,7 +5399,8 @@
     "base_price_no_iva": 93.35,
     "price_with_iva_raw": 107.35,
     "quoted_pvp_iva": 107.35,
-    "excel_code": "030NS40-FE"
+    "excel_code": "030NS40-FE",
+    "retail_hidden": true
   },
   {
     "sku": "030NS40-HP",

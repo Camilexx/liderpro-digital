@@ -380,7 +380,7 @@ export async function handleIncomingPaymentReceipt(
     destinationAcctLast4: ocr.destinationAcctLast4,
     dualJudgeSummary: dualJudge?.triggered
       ? dualJudge.agreed
-        ? `✅ Consenso (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
+        ? `✅ Consenso${dualJudge.executionMode === "parallel_promise_all" ? " ⚡Paralelo" : ""} (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
         : `⚠️ Discrepancia (${dualJudge.discrepancies.join(", ")})`
       : null,
     antifraud,

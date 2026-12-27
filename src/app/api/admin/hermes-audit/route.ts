@@ -111,12 +111,12 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_1",
+          version: "MILO_V3_2",
           visionEngine,
           audioEngine,
           telegramCashier: {
             webhookSecretConfigured: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || "").trim()),
-            mode: "signed_vps_forwarder_case_b",
+            mode: "signed_pm2_forwarder_case_b",
           },
           inventoryStock: {
             totalRows: rows.length,

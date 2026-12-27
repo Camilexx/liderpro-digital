@@ -98,7 +98,9 @@ export interface VisionCatalogRow {
 }
 
 export const MILO_VISION_V31_CONFIG = {
-  version: "MILO_VISION_V3_1",
+  version: "MILO_VISION_V3_2",
+  tier0AutoProModel: "gemini-3.1-pro-preview",
+  autoProCircuitBreakerTtlMs: 15 * 60 * 1000, // 15 min TTL
   defaultPrimaryModel: "gemini-3-flash-preview",
   defaultFallbackModel: "gemini-2.5-flash",
   defaultAnthropicModel: "claude-sonnet-4-5",
@@ -108,6 +110,7 @@ export const MILO_VISION_V31_CONFIG = {
   thinkingBudgetComplex: 2048,
   dualJudgeAmountThresholdUsd: 80,
   dualJudgeConfidenceFloor: 0.88,
+  dualJudgeExecutionMode: "parallel_promise_all" as const,
   retiredModelsRemoved: [
     "thinkingBudget:0",
     "gpt-4o-mini",
@@ -116,9 +119,22 @@ export const MILO_VISION_V31_CONFIG = {
   ] as const,
 };
 
+export interface AutoProCircuitBreakerState {
+  model: string;
+  state: "CLOSED" | "OPEN";
+  openedAtMs: number | null;
+  nextProbeAtMs: number | null;
+  lastStatus: number | null;
+  lastReason: string | null;
+  consecutiveFailures: number;
+  lastSuccessAtMs: number | null;
+  ttlMs: number;
+}
+
 export interface VisionDualJudgeVerdict {
   triggered: boolean;
   triggerReason: string | null;
+  executionMode?: "parallel_promise_all" | "sequential_fallback";
   primaryProvider: string;
   secondaryProvider: string | null;
   agreed: boolean;
@@ -468,7 +484,7 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido sin markdown:
     "tamperWarning": boolean
   }
 }
-REGLAS: Lee cada dígito del monto, número de comprobante y los últimos 4 dígitos de la cuenta destino directamente de la imagen/PDF. Si ves edición de fuente, borrones en el monto/fecha o discrepancia de alineación, marca tamperWarning: true. JAMÁS adivines dígitos ilegibles.`;
+REGLAS: Lee cada dígito del monto, número de comprobante y los últimos 4 dígitos de la cuenta destino directamente de la imagen/PDF. Marca tamperWarning: true SOLO si observas evidencia concreta de alteración digital (fuentes o tamaños mezclados en el monto/fecha, borrones, parches de fondo o alineación rota); un PDF digital o captura bancaria limpia con tipografía uniforme NO es manipulación (tamperWarning: false). JAMÁS adivines dígitos ilegibles.`;
 
 function parseStructuredVisionJson(rawText: string, provider: string): RawVisionModelPayload | null {
   const trimmed = (rawText || "").trim();
@@ -581,11 +597,128 @@ function isUsableVisionApiKey(val: string | undefined, requiredPrefix?: string):
   return true;
 }
 
-export function getMiloVisionRuntimeConfig() {
+const gVision = globalThis as unknown as {
+  __miloAutoProBreaker?: AutoProCircuitBreakerState;
+};
+
+function getOrInitAutoProBreaker(): AutoProCircuitBreakerState {
+  if (!gVision.__miloAutoProBreaker) {
+    gVision.__miloAutoProBreaker = {
+      model: (process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel).trim(),
+      state: "CLOSED",
+      openedAtMs: null,
+      nextProbeAtMs: null,
+      lastStatus: null,
+      lastReason: null,
+      consecutiveFailures: 0,
+      lastSuccessAtMs: null,
+      ttlMs: MILO_VISION_V31_CONFIG.autoProCircuitBreakerTtlMs,
+    };
+  }
+  return gVision.__miloAutoProBreaker;
+}
+
+export function resetAutoProCircuitBreakerForTests(): AutoProCircuitBreakerState {
+  gVision.__miloAutoProBreaker = undefined;
+  return getOrInitAutoProBreaker();
+}
+
+export function isAutoProCircuitOpen(nowMs: number = Date.now()): boolean {
+  const b = getOrInitAutoProBreaker();
+  if (b.state !== "OPEN" || b.nextProbeAtMs === null) return false;
+  if (nowMs >= b.nextProbeAtMs) {
+    // TTL de 15 min vencido -> permite re-sondeo automático a gemini-3.1-pro-preview
+    return false;
+  }
+  return true;
+}
+
+export function recordAutoProCircuitOutcome(params: {
+  ok: boolean;
+  httpStatus?: number | null;
+  reason?: string | null;
+  nowMs?: number;
+}): AutoProCircuitBreakerState {
+  const nowMs = params.nowMs ?? Date.now();
+  const b = getOrInitAutoProBreaker();
+  if (params.ok) {
+    b.state = "CLOSED";
+    b.openedAtMs = null;
+    b.nextProbeAtMs = null;
+    b.lastStatus = params.httpStatus ?? 200;
+    b.lastReason = null;
+    b.consecutiveFailures = 0;
+    b.lastSuccessAtMs = nowMs;
+    return { ...b };
+  }
+  if (params.httpStatus === 429 || params.httpStatus === 403) {
+    b.state = "OPEN";
+    b.openedAtMs = nowMs;
+    b.nextProbeAtMs = nowMs + b.ttlMs;
+    b.lastStatus = params.httpStatus;
+    b.lastReason = params.reason || `http_${params.httpStatus}`;
+    b.consecutiveFailures += 1;
+  }
+  return { ...b };
+}
+
+export function getAutoProCircuitBreakerSnapshot(nowMs: number = Date.now()) {
+  const b = getOrInitAutoProBreaker();
+  const openNow = isAutoProCircuitOpen(nowMs);
+  const remainingCooldownSec =
+    openNow && b.nextProbeAtMs !== null ? Math.max(0, Math.ceil((b.nextProbeAtMs - nowMs) / 1000)) : 0;
+  return {
+    model: b.model,
+    state: openNow ? ("OPEN" as const) : b.state === "OPEN" ? ("HALF_OPEN_PROBE_READY" as const) : ("CLOSED" as const),
+    ttlMs: b.ttlMs,
+    remainingCooldownSec,
+    lastStatus: b.lastStatus,
+    lastReason: b.lastReason,
+    consecutiveFailures: b.consecutiveFailures,
+    lastSuccessAtIso: b.lastSuccessAtMs ? new Date(b.lastSuccessAtMs).toISOString() : null,
+    nextProbeAtIso: b.nextProbeAtMs ? new Date(b.nextProbeAtMs).toISOString() : null,
+  };
+}
+
+export function resolveOrderedGeminiVisionModels(nowMs: number = Date.now()): string[] {
+  const explicitOverride = (process.env.MILO_VISION_PRIMARY_MODEL || "").trim();
+  const tier0Model = (process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel).trim();
+  const flashPrimary = explicitOverride || MILO_VISION_V31_CONFIG.defaultPrimaryModel;
+  const fallbackModel = (
+    process.env.MILO_VISION_FALLBACK_MODEL || MILO_VISION_V31_CONFIG.defaultFallbackModel
+  ).trim();
+
+  if (explicitOverride && explicitOverride !== tier0Model) {
+    return Array.from(new Set([explicitOverride, fallbackModel]));
+  }
+  const list = isAutoProCircuitOpen(nowMs)
+    ? [flashPrimary, fallbackModel]
+    : [tier0Model, flashPrimary, fallbackModel];
+  return Array.from(new Set(list.filter(Boolean)));
+}
+
+export function isLikelyPaymentReceiptInput(params: {
+  mimeType?: string;
+  caption?: string;
+  filename?: string;
+  hasPendingPaymentOrder?: boolean;
+}): boolean {
+  if (params.hasPendingPaymentOrder) return true;
+  if ((params.mimeType || "").toLowerCase().includes("pdf")) return true;
+  const cue = normalizeAscii(`${params.caption || ""} ${params.filename || ""}`);
+  return /\b(comprobante|transferencia|deposito|pichincha|pacifico|guayaquil|produbanco|deuna|baucher|voucher|ya\s+pague|ya\s+transferi|recibo\s+de\s+pago)\b/i.test(
+    cue
+  );
+}
+
+export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
   const geminiConfigured = isUsableVisionApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
   const anthropicConfigured = isUsableVisionApiKey(process.env.ANTHROPIC_API_KEY, "sk-ant-");
   const openaiConfigured = isUsableVisionApiKey(process.env.OPENAI_API_KEY, "sk-");
 
+  const tier0AutoProModel = (
+    process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel
+  ).trim();
   const primaryModel = (
     process.env.MILO_VISION_PRIMARY_MODEL || MILO_VISION_V31_CONFIG.defaultPrimaryModel
   ).trim();
@@ -600,16 +733,22 @@ export function getMiloVisionRuntimeConfig() {
   ).trim();
   const openaiModel = /mini/i.test(openaiModelRaw) ? MILO_VISION_V31_CONFIG.defaultOpenAiModel : openaiModelRaw;
 
+  const autoProCircuitBreaker = getAutoProCircuitBreakerSnapshot(nowMs);
+  const effectiveActivePrimaryModel =
+    autoProCircuitBreaker.state === "OPEN" ? primaryModel : tier0AutoProModel;
+
   const secondaryJudgeProvider = anthropicConfigured
     ? `anthropic:${anthropicModel}`
     : openaiConfigured
     ? `openai:${openaiModel}`
     : geminiConfigured
-    ? `gemini:${primaryModel === fallbackModel ? MILO_VISION_V31_CONFIG.defaultFallbackModel : fallbackModel}`
+    ? `gemini:${fallbackModel}`
     : "none";
 
   return {
     version: MILO_VISION_V31_CONFIG.version,
+    tier0AutoProModel,
+    effectiveActivePrimaryModel,
     primaryModel,
     fallbackModel,
     anthropicModel,
@@ -619,7 +758,9 @@ export function getMiloVisionRuntimeConfig() {
     thinkingBudgetComplex: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
     dualJudgeAmountThresholdUsd: MILO_VISION_V31_CONFIG.dualJudgeAmountThresholdUsd,
     dualJudgeConfidenceFloor: MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor,
+    dualJudgeExecutionMode: MILO_VISION_V31_CONFIG.dualJudgeExecutionMode,
     secondaryJudgeProvider,
+    autoProCircuitBreaker,
     retiredModelsRemoved: [...MILO_VISION_V31_CONFIG.retiredModelsRemoved],
     providersConfigured: {
       gemini: geminiConfigured,
@@ -676,8 +817,10 @@ export function reconcilePaymentDualJudge(params: {
   primary: RawVisionModelPayload;
   secondary: RawVisionModelPayload | null;
   triggerReason: string;
+  executionMode?: "parallel_promise_all" | "sequential_fallback";
 }): RawVisionModelPayload {
   const { primary, secondary, triggerReason } = params;
+  const executionMode = params.executionMode || "parallel_promise_all";
   const primaryProvider = primary.provider || "gemini:primary";
   if (!secondary) {
     return {
@@ -687,6 +830,7 @@ export function reconcilePaymentDualJudge(params: {
         dualJudge: {
           triggered: true,
           triggerReason,
+          executionMode,
           primaryProvider,
           secondaryProvider: null,
           agreed: false,
@@ -739,6 +883,7 @@ export function reconcilePaymentDualJudge(params: {
     dualJudge: {
       triggered: true,
       triggerReason,
+      executionMode,
       primaryProvider,
       secondaryProvider: secondary.provider || "secondary_judge",
       agreed,
@@ -759,7 +904,7 @@ export function reconcilePaymentDualJudge(params: {
   };
 }
 
-async function callGeminiVisionExtractor(params: {
+async function callGeminiVisionExtractorDetailed(params: {
   apiKey: string;
   model: string;
   base64: string;
@@ -768,7 +913,7 @@ async function callGeminiVisionExtractor(params: {
   thinkingBudget: number;
   systemPrompt?: string;
   timeoutMs?: number;
-}): Promise<RawVisionModelPayload | null> {
+}): Promise<{ payload: RawVisionModelPayload | null; httpStatus: number | null; errorReason: string | null }> {
   const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
   const promptText = params.caption?.trim()
     ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
@@ -779,48 +924,73 @@ async function callGeminiVisionExtractor(params: {
     Math.min(MILO_VISION_V31_CONFIG.thinkingBudgetComplex, Math.floor(params.thinkingBudget))
   );
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: promptText },
-              { inline_data: { mime_type: params.mimeType, data: params.base64 } },
-            ],
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: promptText },
+                { inline_data: { mime_type: params.mimeType, data: params.base64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: Math.max(2048, safeBudget + 1024),
+            responseMimeType: "application/json",
+            mediaResolution: MILO_VISION_V31_CONFIG.mediaResolution,
+            thinkingConfig: { thinkingBudget: safeBudget },
           },
-        ],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: Math.max(2048, safeBudget + 1024),
-          responseMimeType: "application/json",
-          mediaResolution: MILO_VISION_V31_CONFIG.mediaResolution,
-          thinkingConfig: { thinkingBudget: safeBudget },
-        },
-      }),
-      signal: AbortSignal.timeout(params.timeoutMs ?? 16000),
+        }),
+        signal: AbortSignal.timeout(params.timeoutMs ?? 16000),
+      }
+    );
+    if (!res.ok) {
+      console.warn("[MiloVision] gemini_http_error", {
+        model: params.model,
+        status: res.status,
+        thinkingBudget: safeBudget,
+      });
+      return { payload: null, httpStatus: res.status, errorReason: `http_${res.status}` };
     }
-  );
-  if (!res.ok) {
-    console.warn("[MiloVision] gemini_http_error", {
-      model: params.model,
-      status: res.status,
-      thinkingBudget: safeBudget,
-    });
-    return null;
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+    };
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const text = parts
+      .filter((p) => !p.thought && typeof p.text === "string")
+      .map((p) => p.text || "")
+      .join("");
+    const parsed = parseStructuredVisionJson(text, `gemini:${params.model}`);
+    return {
+      payload: parsed,
+      httpStatus: res.status,
+      errorReason: parsed ? null : "invalid_json_output",
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[MiloVision] gemini_call_exception", { model: params.model, error: msg });
+    return { payload: null, httpStatus: null, errorReason: msg };
   }
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
-  };
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  const text = parts
-    .filter((p) => !p.thought && typeof p.text === "string")
-    .map((p) => p.text || "")
-    .join("");
-  return parseStructuredVisionJson(text, `gemini:${params.model}`);
+}
+
+async function callGeminiVisionExtractor(params: {
+  apiKey: string;
+  model: string;
+  base64: string;
+  mimeType: string;
+  caption?: string;
+  thinkingBudget: number;
+  systemPrompt?: string;
+  timeoutMs?: number;
+}): Promise<RawVisionModelPayload | null> {
+  const out = await callGeminiVisionExtractorDetailed(params);
+  return out.payload;
 }
 
 async function callAnthropicVisionExtractor(params: {
@@ -984,11 +1154,13 @@ async function runPaymentDualJudgeExtractor(params: {
     }
   }
 
-  // Respaldo cruzado de segunda generación distinto al primario (p. ej. gemini-3-flash-preview vs gemini-2.5-flash)
+  // Respaldo cruzado de segunda generación distinto al primario:
+  // Siempre usa `fallbackModel` (`gemini-2.5-flash`) frente a Gemini 3 (`3.1-pro` o `3-flash`),
+  // y solo pivota a `primaryModel` si el primario ya corrió en `fallbackModel`.
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
   if (isUsableVisionApiKey(geminiKey)) {
     const secondaryGeminiModel =
-      params.primaryProvider === `gemini:${cfg.primaryModel}` ? cfg.fallbackModel : cfg.primaryModel;
+      params.primaryProvider === `gemini:${cfg.fallbackModel}` ? cfg.primaryModel : cfg.fallbackModel;
     try {
       return await callGeminiVisionExtractor({
         apiKey: geminiKey,
@@ -1011,6 +1183,113 @@ async function runPaymentDualJudgeExtractor(params: {
   return null;
 }
 
+async function runPrimaryVisionExtractionPass(params: {
+  base64: string;
+  safeMime: string;
+  caption?: string;
+  initialBudget: number;
+}): Promise<RawVisionModelPayload | null> {
+  const cfg = getMiloVisionRuntimeConfig();
+  const tier0Model = cfg.tier0AutoProModel;
+  let primaryResult: RawVisionModelPayload | null = null;
+
+  // 1. Cerebro Primario Frontier Vision Google AI con Circuit-Breaker Auto-Pro (15 min TTL)
+  //    Si `gemini-3.1-pro-preview` responde 200 OK opera como Tier-0; si responde 429/403 abre circuito 15 min
+  //    y despacha con 0 ms desperdiciados a `gemini-3-flash-preview` -> `gemini-2.5-flash`.
+  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
+  if (isUsableVisionApiKey(geminiKey)) {
+    const geminiModels = resolveOrderedGeminiVisionModels();
+    for (const model of geminiModels) {
+      const detailed = await callGeminiVisionExtractorDetailed({
+        apiKey: geminiKey,
+        model,
+        base64: params.base64,
+        mimeType: params.safeMime,
+        caption: params.caption,
+        thinkingBudget: params.initialBudget,
+      });
+      if (model === tier0Model) {
+        if (detailed.payload) {
+          recordAutoProCircuitOutcome({ ok: true, httpStatus: detailed.httpStatus ?? 200 });
+        } else if (detailed.httpStatus === 429 || detailed.httpStatus === 403) {
+          recordAutoProCircuitOutcome({
+            ok: false,
+            httpStatus: detailed.httpStatus,
+            reason: detailed.errorReason,
+          });
+        }
+      }
+      if (detailed.payload) {
+        primaryResult = detailed.payload;
+        break;
+      }
+    }
+
+    // Re-análisis automático en thinkingBudget=2048 si el primer pase con 1024 resultó difícil o de baja confianza
+    if (
+      primaryResult &&
+      params.initialBudget < MILO_VISION_V31_CONFIG.thinkingBudgetComplex &&
+      (primaryResult.category === "LOW_CLARITY_NEEDS_GUIDED_RETRY" ||
+        primaryResult.confidence < 0.8 ||
+        (primaryResult.category === "BATTERY_UNDER_HOOD" && !primaryResult.extracted?.batteryPolarity))
+    ) {
+      const retryModel = primaryResult.provider?.replace(/^gemini:/, "") || cfg.primaryModel;
+      const deepRes = await callGeminiVisionExtractor({
+        apiKey: geminiKey,
+        model: retryModel,
+        base64: params.base64,
+        mimeType: params.safeMime,
+        caption: params.caption,
+        thinkingBudget: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
+      });
+      if (deepRes && deepRes.confidence >= primaryResult.confidence) {
+        primaryResult = deepRes;
+      }
+    }
+  }
+
+  // 2. Respaldo Flagship Proveedor Secundario (Anthropic Claude Sonnet/Opus 4.5 -> OpenAI GPT-4.1/4o)
+  if (!primaryResult) {
+    const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
+    if (isUsableVisionApiKey(anthropicKey, "sk-ant-")) {
+      try {
+        primaryResult = await callAnthropicVisionExtractor({
+          apiKey: anthropicKey,
+          model: cfg.anthropicModel,
+          base64: params.base64,
+          mimeType: params.safeMime,
+          caption: params.caption,
+        });
+      } catch (err) {
+        console.warn("[MiloVision] anthropic_call_exception", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (!primaryResult && params.safeMime !== "application/pdf") {
+    const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+    if (isUsableVisionApiKey(openaiKey, "sk-")) {
+      try {
+        primaryResult = await callOpenAiFlagshipVisionExtractor({
+          apiKey: openaiKey,
+          model: cfg.openaiModel,
+          base64: params.base64,
+          mimeType: params.safeMime,
+          caption: params.caption,
+        });
+      } catch (err) {
+        console.warn("[MiloVision] openai_flagship_call_exception", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  return primaryResult;
+}
+
 async function runLiveMultimodalVisionCascade(params: {
   buffer: Buffer;
   mimeType: string;
@@ -1028,110 +1307,60 @@ async function runLiveMultimodalVisionCascade(params: {
     hasPendingPaymentOrder: params.hasPendingPaymentOrder,
   });
 
+  // 1. Si el adjunto perfila como comprobante de pago (PDF, orden pendiente o keywords de pago),
+  //    ejecutamos Juez Primario y Segundo Juez Forense EN PARALELO con `Promise.all` (<5.0s total).
+  const runParallelReceiptDualJudge = isLikelyPaymentReceiptInput({
+    mimeType: safeMime,
+    caption: params.caption,
+    filename: params.filename,
+    hasPendingPaymentOrder: params.hasPendingPaymentOrder,
+  });
+
   let primaryResult: RawVisionModelPayload | null = null;
+  let precomputedSecondary: RawVisionModelPayload | null = null;
 
-  // 1. Cerebro Primario Frontier Vision Google AI (MEDIA_RESOLUTION_HIGH + thinkingBudget 1024/2048)
-  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
-  if (isUsableVisionApiKey(geminiKey)) {
-    const geminiModels = Array.from(new Set([cfg.primaryModel, cfg.fallbackModel]));
-    for (const model of geminiModels) {
-      try {
-        const res = await callGeminiVisionExtractor({
-          apiKey: geminiKey,
-          model,
-          base64,
-          mimeType: safeMime,
-          caption: params.caption,
-          thinkingBudget: initialBudget,
-        });
-        if (res) {
-          primaryResult = res;
-          break;
-        }
-      } catch (err) {
-        console.warn("[MiloVision] gemini_call_exception", {
-          model,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
-    // Re-análisis automático en thinkingBudget=2048 si el primer pase con 1024 resultó difícil o de baja confianza
-    if (
-      primaryResult &&
-      initialBudget < MILO_VISION_V31_CONFIG.thinkingBudgetComplex &&
-      (primaryResult.category === "LOW_CLARITY_NEEDS_GUIDED_RETRY" ||
-        primaryResult.confidence < 0.8 ||
-        (primaryResult.category === "BATTERY_UNDER_HOOD" && !primaryResult.extracted?.batteryPolarity))
-    ) {
-      const retryModel = primaryResult.provider?.replace(/^gemini:/, "") || cfg.primaryModel;
-      try {
-        const deepRes = await callGeminiVisionExtractor({
-          apiKey: geminiKey,
-          model: retryModel,
-          base64,
-          mimeType: safeMime,
-          caption: params.caption,
-          thinkingBudget: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
-        });
-        if (deepRes && deepRes.confidence >= primaryResult.confidence) {
-          primaryResult = deepRes;
-        }
-      } catch (err) {
-        console.warn("[MiloVision] gemini_deep_retry_exception", {
-          model: retryModel,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-  }
-
-  // 2. Respaldo Flagship Proveedor Secundario (Anthropic Claude Sonnet/Opus 4.5 -> OpenAI GPT-4.1/4o)
-  if (!primaryResult) {
-    const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
-    if (isUsableVisionApiKey(anthropicKey, "sk-ant-")) {
-      try {
-        primaryResult = await callAnthropicVisionExtractor({
-          apiKey: anthropicKey,
-          model: cfg.anthropicModel,
-          base64,
-          mimeType: safeMime,
-          caption: params.caption,
-        });
-      } catch (err) {
-        console.warn("[MiloVision] anthropic_call_exception", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-  }
-
-  if (!primaryResult && safeMime !== "application/pdf") {
-    const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-    if (isUsableVisionApiKey(openaiKey, "sk-")) {
-      try {
-        primaryResult = await callOpenAiFlagshipVisionExtractor({
-          apiKey: openaiKey,
-          model: cfg.openaiModel,
-          base64,
-          mimeType: safeMime,
-          caption: params.caption,
-        });
-      } catch (err) {
-        console.warn("[MiloVision] openai_flagship_call_exception", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+  if (runParallelReceiptDualJudge) {
+    const expectedPrimaryProvider = `gemini:${cfg.effectiveActivePrimaryModel}`;
+    const [prim, sec] = await Promise.all([
+      runPrimaryVisionExtractionPass({
+        base64,
+        safeMime,
+        caption: params.caption,
+        initialBudget,
+      }),
+      runPaymentDualJudgeExtractor({
+        primaryProvider: expectedPrimaryProvider,
+        base64,
+        mimeType: safeMime,
+        caption: params.caption,
+      }),
+    ]);
+    primaryResult = prim || sec;
+    precomputedSecondary = prim ? sec : null;
+  } else {
+    primaryResult = await runPrimaryVisionExtractionPass({
+      base64,
+      safeMime,
+      caption: params.caption,
+      initialBudget,
+    });
   }
 
   if (!primaryResult) {
     return null;
   }
 
-  // 3. Doble Juez Forense en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
+  // 2. Doble Juez Forense en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
   const judgeDecision = shouldTriggerPaymentDualJudge(primaryResult);
   if (judgeDecision.trigger && judgeDecision.reason) {
+    if (precomputedSecondary) {
+      return reconcilePaymentDualJudge({
+        primary: primaryResult,
+        secondary: precomputedSecondary,
+        triggerReason: judgeDecision.reason,
+        executionMode: "parallel_promise_all",
+      });
+    }
     const secondary = await runPaymentDualJudgeExtractor({
       primaryProvider: primaryResult.provider || `gemini:${cfg.primaryModel}`,
       base64,
@@ -1142,6 +1371,7 @@ async function runLiveMultimodalVisionCascade(params: {
       primary: primaryResult,
       secondary,
       triggerReason: judgeDecision.reason,
+      executionMode: "sequential_fallback",
     });
   }
 

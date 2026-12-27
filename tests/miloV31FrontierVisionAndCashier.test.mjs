@@ -9,8 +9,14 @@ import {
   MILO_VISION_V31_CONFIG,
   STRUCTURED_VISION_PROMPT,
   analyzeAutomotiveImageWithVision,
+  getAutoProCircuitBreakerSnapshot,
   getMiloVisionRuntimeConfig,
+  isAutoProCircuitOpen,
+  isLikelyPaymentReceiptInput,
   reconcilePaymentDualJudge,
+  recordAutoProCircuitOutcome,
+  resetAutoProCircuitBreakerForTests,
+  resolveOrderedGeminiVisionModels,
   resolveVisionThinkingBudget,
   shouldTriggerPaymentDualJudge,
 } from "../src/lib/miloVisionEngine.ts";
@@ -379,6 +385,62 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
   assert.match(hermesEngineSrc, /getLiveInventoryStockDirectForCheckout\(/);
   assert.match(hermesEngineSrc, /verifyCheckoutItemsAgainstFreshStock\(/);
   assert.match(tgWebhookSrc, /timingSafeEqual/);
-  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_1"/);
+  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_2"/);
   assert.match(hermesAuditSrc, /getMiloVisionRuntimeConfig\(/);
+});
+
+// ============================================================================
+// BLOQUE 3 (V3.2): CIRCUIT-BREAKER AUTO-PRO 15m + DOBLE JUEZ PARALELO Promise.all
+// ============================================================================
+
+test("V3.2-01: Circuit-Breaker Auto-Pro (15 min TTL) promueve gemini-3.1-pro-preview en 200 OK y salta con 0ms tras 429/403", () => {
+  resetAutoProCircuitBreakerForTests();
+  const t0 = 1_766_850_000_000;
+
+  // Estado inicial CLOSED -> Tier-0 es gemini-3.1-pro-preview
+  assert.equal(isAutoProCircuitOpen(t0), false);
+  const initialModels = resolveOrderedGeminiVisionModels(t0);
+  assert.equal(initialModels[0], "gemini-3.1-pro-preview");
+  assert.equal(initialModels[1], "gemini-3-flash-preview");
+
+  // 503 transitorio NO abre el breaker de facturación de 15 min
+  recordAutoProCircuitOutcome({ ok: false, httpStatus: 503, reason: "http_503", nowMs: t0 });
+  assert.equal(isAutoProCircuitOpen(t0 + 1000), false);
+
+  // 429 (cuota Free Tier) abre circuito exactamente 15 min (900,000 ms)
+  recordAutoProCircuitOutcome({ ok: false, httpStatus: 429, reason: "http_429", nowMs: t0 });
+  assert.equal(isAutoProCircuitOpen(t0 + 1000), true);
+  assert.equal(isAutoProCircuitOpen(t0 + 14 * 60_000), true);
+  const openModels = resolveOrderedGeminiVisionModels(t0 + 5 * 60_000);
+  assert.equal(openModels[0], "gemini-3-flash-preview", "Con circuito abierto debe saltar 3.1-pro con 0ms");
+  assert.ok(!openModels.includes("gemini-3.1-pro-preview"));
+
+  const snapOpen = getAutoProCircuitBreakerSnapshot(t0 + 5 * 60_000);
+  assert.equal(snapOpen.state, "OPEN");
+  assert.equal(snapOpen.remainingCooldownSec, 600);
+
+  // Al vencer los 15 min -> re-sondea gemini-3.1-pro-preview automáticamente sin redeploy
+  const tAfter15m = t0 + 15 * 60_000 + 1;
+  assert.equal(isAutoProCircuitOpen(tAfter15m), false);
+  assert.equal(getAutoProCircuitBreakerSnapshot(tAfter15m).state, "HALF_OPEN_PROBE_READY");
+  assert.equal(resolveOrderedGeminiVisionModels(tAfter15m)[0], "gemini-3.1-pro-preview");
+
+  // Al responder 200 OK -> cierra circuito y queda operando como Tier-0
+  recordAutoProCircuitOutcome({ ok: true, httpStatus: 200, nowMs: tAfter15m + 500 });
+  const snapClosed = getAutoProCircuitBreakerSnapshot(tAfter15m + 1000);
+  assert.equal(snapClosed.state, "CLOSED");
+  assert.equal(snapClosed.consecutiveFailures, 0);
+  assert.equal(getMiloVisionRuntimeConfig(tAfter15m + 1000).effectiveActivePrimaryModel, "gemini-3.1-pro-preview");
+
+  resetAutoProCircuitBreakerForTests();
+});
+
+test("V3.2-02: Doble Juez Paralelo en Comprobantes usa Promise.all y clasifica adjuntos de pago correctamente", () => {
+  assert.equal(isLikelyPaymentReceiptInput({ mimeType: "application/pdf" }), true);
+  assert.equal(isLikelyPaymentReceiptInput({ mimeType: "image/jpeg", hasPendingPaymentOrder: true }), true);
+  assert.equal(isLikelyPaymentReceiptInput({ mimeType: "image/jpeg", caption: "Comprobante Pichincha $118.50" }), true);
+  assert.equal(isLikelyPaymentReceiptInput({ mimeType: "image/jpeg", caption: "Foto bateria 65 HP" }), false);
+  assert.match(visionSrc, /const \[prim, sec\] = await Promise\.all\(\[/);
+  assert.match(visionSrc, /executionMode:\s*"parallel_promise_all"/);
+  assert.match(hermesAuditSrc, /mode:\s*"signed_pm2_forwarder_case_b"/);
 });

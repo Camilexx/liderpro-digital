@@ -35,7 +35,9 @@ import {
   resolveMulticategoryCatalogQuery,
   type IndexedCatalogEntry,
 } from "@/lib/miloCatalogIndex";
-import { getDispatchTimingPhraseEC } from "@/lib/miloLogisticsPolicy";
+import { getDispatchTimingPhraseEC, isPedernalesLocalCity } from "@/lib/miloLogisticsPolicy";
+import { evaluateEscalationPolicy } from "@/lib/escalationGuard";
+import type { InventoryStockRow } from "@/lib/inventoryStockCache";
 import {
   applyNationalFreeShippingPricing,
   buildVerifiedEscalationPayload,
@@ -66,6 +68,9 @@ export interface MiloToolExecutionContext {
   escalatedToHuman: boolean;
   escalationAlertPreview?: string | null;
   sendLiveAlerts?: boolean;
+  turnCount?: number;
+  lastUserMessage?: string;
+  stockMap?: Map<string, InventoryStockRow> | null;
   intentTag: HermesIntentTag;
   toolsUsed: string[];
 }
@@ -1424,13 +1429,40 @@ export async function executeMiloToolCall(
     };
   }
 
-  // 5. escalar_a_asesor_humano
+  // 5. escalar_a_asesor_humano (V3.0: enrutado obligatoriamente por escalationGuard.ts — 0 bypass en Turno 1-2)
   if (toolName === "escalar_a_asesor_humano") {
     const motivo = String(rawArgs.motivo || "Atención de asesor humano solicitada").trim();
     const resumen = String(rawArgs.resumen_corto || motivo).trim();
     const rawUrg = String(rawArgs.urgencia || "alta").toLowerCase();
     const urgency: EscalationUrgency = rawUrg === "media" || rawUrg === "baja" ? rawUrg : "alta";
     const safeName = sanitizeCustomerName(ctx.customerName);
+
+    const isPedLocal = isPedernalesLocalCity(ctx.city);
+    const guardVerdict = evaluateEscalationPolicy({
+      turnCount: Math.max(1, Number(ctx.turnCount || 1)),
+      userText: ctx.lastUserMessage || resumen || motivo,
+      isPedernalesLocal: isPedLocal,
+      isNationalLead: !isPedLocal && Boolean(ctx.city || ctx.shippingMode?.mode === "national_outside_pedernales"),
+      hasQualifiedVehicle: Boolean(ctx.activeVehicle?.make || ctx.activeVehicle?.model),
+      quotedTotalUsd: ctx.bulkQuote?.subtotalUsd ?? ctx.primaryRecommendedPriceUsd ?? null,
+      matchedSkusCount: ctx.matchedSkus.size,
+      paymentReceiptReceived: Boolean(ctx.commercialState.escalationContext?.comprobanteRecibido),
+      visionCategory: ctx.commercialState.lastMediaAnalysis?.category ?? null,
+      unmappedVehicleDetected: Boolean(ctx.activeVehicle?.unmappedLabel && !ctx.activeVehicle?.make),
+      unmappedDiagnosticAttempts: Number(ctx.commercialState.unmappedDiagnosticAttempts || 0),
+      hasConfirmedOrder: Boolean(ctx.createdOrder),
+    });
+
+    if (!guardVerdict.allowEscalation) {
+      return {
+        ok: false,
+        escalated: false,
+        blockedByGuard: true,
+        blockedReason: guardVerdict.blockedReason,
+        instrucciones:
+          "Escalación bloqueada por escalationGuard (turno temprano o falta de compromiso de cierre). NO actives needs_human ni derives a humano: responde directamente cotizando el producto exacto o haciendo 1 pregunta breve de calificación.",
+      };
+    }
 
     ctx.customerType = extractCustomerType(`${motivo} ${resumen}`, ctx.customerType);
     const quotedItemsSummary =

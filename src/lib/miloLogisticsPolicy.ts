@@ -1,5 +1,5 @@
 /**
- * Reglas inquebrantables de logística y reloj real America/Guayaquil para MILO / Hermes:
+ * Reglas inquebrantables de logística y reloj real America/Guayaquil para MILO / Hermes (V3.0):
  *   1. Neutralidad de Transporte: prohibido nombrar cooperativas, Servientrega, Tramaco ni flotas específicas.
  *      Usar únicamente "envío a tu ciudad / dirección acordada" o "despacho nacional coordinado".
  *   2. Reloj Real America/Guayaquil (UTC-5, sin DST):
@@ -7,6 +7,10 @@
  *      - Sáb hasta 12:00 EC     → despacho el mismo día permitido.
  *      - Después de corte o Dom → prohibido decir "hoy mismo"; usar:
  *        "dejarlo separado hoy en bodega y despacharlo en el primer turno hábil con guía".
+ *   3. Erradicación del Zombie Mute Lock (V3.0):
+ *      - `human_takeover_until` (TTL duro de 90 min) desacoplado de `needs_human`.
+ *      - Cuando `human_takeover_until < NOW()`, Milo retoma automáticamente la atención.
+ *      - `needs_human` con `escalated_at` vencido (> 12h) también auto-libera sin bloquear indefinidamente.
  *
  * Sin dependencias de Next.js: testeable directamente con `node --test`.
  */
@@ -17,7 +21,8 @@ export const AFTER_HOURS_DISPATCH_PHRASE =
 export const SAME_DAY_DISPATCH_PHRASE = "despacharlo hoy mismo con foto de tu guía apenas salga a ruta";
 
 export const HUMAN_ESCALATION_MUTE_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const HUMAN_TAKEOVER_DEFAULT_MS = 2 * 60 * 60 * 1000;
+export const HUMAN_NEEDS_HUMAN_TTL_MS = 12 * 60 * 60 * 1000; // TTL duro 12h para escalaciones sin cierre
+export const HUMAN_TAKEOVER_DEFAULT_MS = 90 * 60 * 1000; // TTL duro 90 min (desacoplado de needs_human)
 
 const PEDERNALES_LOCAL_ZONES_RX =
   /\b(pedernales|cojim[ií]es|atahualpa|10\s+de\s+agosto|diez\s+de\s+agosto|v[ií]a\s+al\s+carmen|malec[oó]n|la\s+chorrera|pedernales\s+centro)\b/i;
@@ -47,12 +52,23 @@ export interface HumanMuteVerdict {
   muted: boolean;
   reason: string | null;
   humanTakeoverActive?: boolean;
+  expiredTakeoverAutoResumed?: boolean;
+  expiredEscalationAutoResumed?: boolean;
+}
+
+function parseTimestampMs(raw?: string | Date | null): number {
+  if (!raw) return Number.NaN;
+  return raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
 }
 
 /**
- * HUMAN_ESCALATION_MUTE_LOCK:
- * Bloquea 100% cualquier respuesta automática o seguimiento si la sesión tiene escalamiento activo,
- * intervención humana reciente (24h) o `human_takeover` activo desde Telegram (2h).
+ * HUMAN_ESCALATION_MUTE_LOCK (V3.0 Anti-Zombie):
+ * - Desacopla `human_takeover_until` (TTL duro 90 min) de `needs_human`.
+ * - Si `human_takeover_until` está vigente (`> now`), pausa a Milo (`humanTakeoverActive: true`).
+ * - Si `human_takeover_until` ya expiró (`<= now`) y no existe una escalación fresca `< 12h`,
+ *   Milo retoma automáticamente la conversación (`muted: false`, `expiredTakeoverAutoResumed: true`),
+ *   incluso si un registro legado tenía `needs_human = TRUE` atascado sin `escalated_at`.
+ * - Si `needs_human = TRUE` tiene `escalated_at` con antigüedad `>= 12h`, auto-libera (`expiredEscalationAutoResumed: true`).
  */
 export function evaluateHumanEscalationMuteLock(
   state: HumanMuteState | null | undefined,
@@ -60,36 +76,75 @@ export function evaluateHumanEscalationMuteLock(
 ): HumanMuteVerdict {
   if (!state) return { muted: false, reason: null, humanTakeoverActive: false };
   const nowMs = now.getTime();
-  if (state.humanTakeoverUntil) {
-    const untilMs =
-      state.humanTakeoverUntil instanceof Date
-        ? state.humanTakeoverUntil.getTime()
-        : Date.parse(String(state.humanTakeoverUntil));
-    if (Number.isFinite(untilMs) && untilMs > nowMs) {
+  const takeoverUntilMs = parseTimestampMs(state.humanTakeoverUntil);
+  const escalatedAtMs = parseTimestampMs(state.escalatedAt);
+  const lastIntervMs = parseTimestampMs(state.lastHumanInterventionAt);
+
+  // 1. Pausa manual desde Telegram (`human_takeover_until` con TTL duro 90 min)
+  if (Number.isFinite(takeoverUntilMs)) {
+    if (takeoverUntilMs > nowMs) {
       return {
         muted: true,
         reason: "HUMAN_ESCALATION_MUTE_LOCK:human_takeover_active",
         humanTakeoverActive: true,
       };
     }
-  }
-  if (state.needsHuman === true) {
-    return { muted: true, reason: "HUMAN_ESCALATION_MUTE_LOCK:needs_human_active", humanTakeoverActive: false };
-  }
-  for (const [label, raw] of [
-    ["escalated_within_24h", state.escalatedAt],
-    ["manual_intervention_within_24h", state.lastHumanInterventionAt],
-  ] as const) {
-    if (!raw) continue;
-    const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
-    if (Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < HUMAN_ESCALATION_MUTE_WINDOW_MS) {
+    // `human_takeover_until` expiró: solo mantener mute si hubo una escalación explícita posterior y vigente (<12h)
+    const hasFreshEscalationAfterTakeover =
+      state.needsHuman === true &&
+      Number.isFinite(escalatedAtMs) &&
+      escalatedAtMs > takeoverUntilMs &&
+      nowMs - escalatedAtMs < HUMAN_NEEDS_HUMAN_TTL_MS;
+    if (!hasFreshEscalationAfterTakeover) {
       return {
-        muted: true,
-        reason: `HUMAN_ESCALATION_MUTE_LOCK:${label}`,
-        humanTakeoverActive: label === "manual_intervention_within_24h",
+        muted: false,
+        reason: null,
+        humanTakeoverActive: false,
+        expiredTakeoverAutoResumed: true,
       };
     }
   }
+
+  // 2. `needs_human = TRUE` con TTL máximo de 12h sobre `escalated_at` (erradica Zombie Lock perpetuo)
+  if (state.needsHuman === true) {
+    if (Number.isFinite(escalatedAtMs)) {
+      if (nowMs - escalatedAtMs >= HUMAN_NEEDS_HUMAN_TTL_MS) {
+        return {
+          muted: false,
+          reason: null,
+          humanTakeoverActive: false,
+          expiredEscalationAutoResumed: true,
+        };
+      }
+      return {
+        muted: true,
+        reason: "HUMAN_ESCALATION_MUTE_LOCK:needs_human_active",
+        humanTakeoverActive: false,
+      };
+    }
+    return {
+      muted: true,
+      reason: "HUMAN_ESCALATION_MUTE_LOCK:needs_human_active",
+      humanTakeoverActive: false,
+    };
+  }
+
+  // 3. Ventana reciente de escalación / intervención manual (sin takeover expirado)
+  if (Number.isFinite(escalatedAtMs) && nowMs - escalatedAtMs >= 0 && nowMs - escalatedAtMs < HUMAN_ESCALATION_MUTE_WINDOW_MS) {
+    return {
+      muted: true,
+      reason: "HUMAN_ESCALATION_MUTE_LOCK:escalated_within_24h",
+      humanTakeoverActive: false,
+    };
+  }
+  if (Number.isFinite(lastIntervMs) && nowMs - lastIntervMs >= 0 && nowMs - lastIntervMs < HUMAN_ESCALATION_MUTE_WINDOW_MS) {
+    return {
+      muted: true,
+      reason: "HUMAN_ESCALATION_MUTE_LOCK:manual_intervention_within_24h",
+      humanTakeoverActive: true,
+    };
+  }
+
   return { muted: false, reason: null, humanTakeoverActive: false };
 }
 

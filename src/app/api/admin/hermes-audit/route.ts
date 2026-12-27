@@ -4,16 +4,19 @@ import {
   approveOrderPayment,
   buildApprovedDispatchMessage,
   buildRejectedPaymentMessage,
+  cleanupExpiredZombieLocks,
   confirmCustomerClosePaid,
   generateAndSaveWeeklyAudit,
   getAdminDashboardSnapshot,
   getCustomer,
+  getLiveInventoryStockMap60s,
   getRecentMessages,
   insertMessage,
   recordConversionEvent,
   rejectOrderPayment,
   resolveCustomerHumanEscalation,
   resolveStaffWhatsAppPhone,
+  seedInventoryStockFromCatalog,
   sendWhatsAppTextDirect,
   setCustomerHumanTakeover,
   updateOrderStatus,
@@ -21,9 +24,14 @@ import {
   type ChannelType,
   type OrderStatus,
 } from "@/lib/hermesDb";
+import { generateHermesReply } from "@/lib/hermesEngine";
 import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
 import { buildStaffDispatchOrderText } from "@/lib/miloB2bCloser";
-import { isPedernalesLocalCity, sanitizeMiloLogisticsText } from "@/lib/miloLogisticsPolicy";
+import {
+  HUMAN_TAKEOVER_DEFAULT_MS,
+  isPedernalesLocalCity,
+  sanitizeMiloLogisticsText,
+} from "@/lib/miloLogisticsPolicy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -85,6 +93,31 @@ export async function GET(req: NextRequest) {
     const daysRaw = Number(searchParams.get("days") || "7");
     const days = Number.isFinite(daysRaw) ? daysRaw : 7;
     const view = (searchParams.get("view") || "").toLowerCase();
+
+    if (view === "health_v3") {
+      const stockMap = await getLiveInventoryStockMap60s(true);
+      const rows = Array.from(stockMap.values());
+      const activeInStock = rows.filter((r) => r.status === "IN_STOCK").length;
+      const lowStock = rows.filter((r) => r.status === "LOW_STOCK").length;
+      const outOfStock = rows.filter((r) => r.status === "OUT_OF_STOCK").length;
+      const retired = rows.filter((r) => r.status === "RETIRED").length;
+      const feActive = rows.filter((r) => /-FE(?:$|[-A-Z0-9])/i.test(r.sku) && r.status !== "RETIRED").length;
+      return NextResponse.json(
+        {
+          ok: true,
+          version: "MILO_V3_0",
+          inventoryStock: {
+            totalRows: rows.length,
+            activeInStock,
+            lowStock,
+            outOfStock,
+            retired,
+            feActive,
+          },
+        },
+        { status: 200 }
+      );
+    }
 
     if (view === "latest_escalated") {
       const dashboard = await getAdminDashboardSnapshot({ channel: "whatsapp", onlyFix: false, days: 14 });
@@ -296,7 +329,7 @@ export async function PATCH(req: NextRequest) {
         : "";
 
       if (!dryRun && waSent) {
-        await setCustomerHumanTakeover(targetSession, 2 * 60 * 60 * 1000);
+        await setCustomerHumanTakeover(targetSession, HUMAN_TAKEOVER_DEFAULT_MS);
       }
 
       return NextResponse.json(
@@ -339,8 +372,8 @@ export async function PATCH(req: NextRequest) {
         replyText = sanitizeMiloLogisticsText(replyText, new Date(), { isPedernalesLocal: isPedernales });
       }
 
-      const pauseHoursRaw = Number(body.pauseHours ?? 2);
-      const pauseHours = Number.isFinite(pauseHoursRaw) ? Math.max(0.25, Math.min(24, pauseHoursRaw)) : 2;
+      const pauseHoursRaw = Number(body.pauseHours ?? 1.5);
+      const pauseHours = Number.isFinite(pauseHoursRaw) ? Math.max(0.25, Math.min(24, pauseHoursRaw)) : 1.5;
       const dryRun = Boolean(body.dryRun);
       const waTarget = targetSession.startsWith("wa:") ? targetSession.slice(3).replace(/[^\d]/g, "") : "";
       const whatsappSent = dryRun
@@ -386,14 +419,68 @@ export async function PATCH(req: NextRequest) {
       if (!targetSession) {
         return NextResponse.json({ ok: false, error: "Se requiere 'sessionId'." }, { status: 400 });
       }
-      const existing = await getCustomer(targetSession);
+      const [existing, recentMsgs] = await Promise.all([
+        getCustomer(targetSession),
+        getRecentMessages(targetSession, 8),
+      ]);
       const res = await resolveCustomerHumanEscalation(targetSession);
+
+      // Re-enganche automático V3 (`wa:****9641` Foto #2 fix):
+      // Si el último mensaje guardado es `role = 'user'` sin respuesta posterior (<= 60 min),
+      // Milo procesa automáticamente el mensaje/foto pendiente y envía 1 respuesta coherente por WhatsApp.
+      let reengaged = false;
+      let reengagedReply: string | null = null;
+      const lastMsg = recentMsgs.length > 0 ? recentMsgs[recentMsgs.length - 1] : null;
+      const isRecentUnansweredUser =
+        Boolean(lastMsg && lastMsg.role === "user") &&
+        Date.now() - Date.parse(lastMsg!.createdAt) <= 60 * 60 * 1000;
+
+      if (isRecentUnansweredUser && !body.dryRun) {
+        const trailingUsers: string[] = [];
+        for (let i = recentMsgs.length - 1; i >= 0; i--) {
+          if (recentMsgs[i].role === "user") trailingUsers.unshift(recentMsgs[i].content);
+          else break;
+        }
+        const pendingPrompt = trailingUsers.join(" | ").trim();
+        const waDigits = targetSession.startsWith("wa:") ? targetSession.slice(3).replace(/\D/g, "") : "";
+        if (pendingPrompt && waDigits) {
+          const hermes = await generateHermesReply(pendingPrompt, [], {
+            sessionId: targetSession,
+            channel: "whatsapp",
+            customerName: existing?.name ?? null,
+            customerPhone: waDigits,
+            skipPersistUserMessage: true,
+            timeoutMs: 9000,
+          });
+          const sent = await sendWhatsAppTextDirect(waDigits, hermes.reply);
+          reengaged = sent;
+          reengagedReply = hermes.reply;
+        }
+      }
+
       return NextResponse.json(
         {
           ok: true,
           sessionId: targetSession,
           customerName: existing?.name || null,
           returnedToMilo: res.ok,
+          resumedTouches: res.resumedTouches ?? 0,
+          reengaged,
+          reengagedReply,
+        },
+        { status: 200 }
+      );
+    }
+
+    if (body.action === "cleanup_zombie_locks") {
+      const cleanup = await cleanupExpiredZombieLocks();
+      const seed = await seedInventoryStockFromCatalog("milo_v3_bootstrap");
+      return NextResponse.json(
+        {
+          ok: true,
+          action: "cleanup_zombie_locks",
+          cleanup,
+          inventorySeed: seed,
         },
         { status: 200 }
       );

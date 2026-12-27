@@ -78,7 +78,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-refrigerante-azul-vida-util-3-años-lp-lur-002",
     "sku": "LP-LUR-002",
-    "slug": "mannol-mannol-refrigerante-azul-vida-util-3-años-lp-lur-002",
+    "slug": "mannol-mannol-refrigerante-azul-vida-util-3-anos-lp-lur-002",
     "name": "MANNOL Refrigerante Azul Vida Útil 3 Años",
     "brand": "MANNOL",
     "category": "refrigerantes",
@@ -187,7 +187,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-refrigerante-rojo-vida-util-5-años-lp-lur-003",
     "sku": "LP-LUR-003",
-    "slug": "mannol-mannol-refrigerante-rojo-vida-util-5-años-lp-lur-003",
+    "slug": "mannol-mannol-refrigerante-rojo-vida-util-5-anos-lp-lur-003",
     "name": "MANNOL Refrigerante Rojo Vida Útil 5 Años",
     "brand": "MANNOL",
     "category": "refrigerantes",
@@ -296,7 +296,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-refrigerante-verde-vida-util-3-años-lp-lur-004",
     "sku": "LP-LUR-004",
-    "slug": "mannol-mannol-refrigerante-verde-vida-util-3-años-lp-lur-004",
+    "slug": "mannol-mannol-refrigerante-verde-vida-util-3-anos-lp-lur-004",
     "name": "MANNOL Refrigerante Verde Vida Útil 3 Años",
     "brand": "MANNOL",
     "category": "refrigerantes",
@@ -405,7 +405,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-refrigerante-naranja-vida-util-5-años-lp-lur-005",
     "sku": "LP-LUR-005",
-    "slug": "mannol-mannol-refrigerante-naranja-vida-util-5-años-lp-lur-005",
+    "slug": "mannol-mannol-refrigerante-naranja-vida-util-5-anos-lp-lur-005",
     "name": "MANNOL Refrigerante Naranja Vida Útil 5 Años",
     "brand": "MANNOL",
     "category": "refrigerantes",
@@ -1040,7 +1040,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-toyota-lexus-oem-5w30-metálico-lp-lur-011",
     "sku": "LP-LUR-011",
-    "slug": "mannol-mannol-toyota-lexus-oem-5w30-metálico-lp-lur-011",
+    "slug": "mannol-mannol-toyota-lexus-oem-5w30-metalico-lp-lur-011",
     "name": "MANNOL Toyota Lexus OEM 5W-30 Metálico",
     "brand": "MANNOL",
     "category": "lubricantes",
@@ -1150,7 +1150,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-hyundai-kia-oem-5w30-metálico-lp-lur-012",
     "sku": "LP-LUR-012",
-    "slug": "mannol-mannol-hyundai-kia-oem-5w30-metálico-lp-lur-012",
+    "slug": "mannol-mannol-hyundai-kia-oem-5w30-metalico-lp-lur-012",
     "name": "MANNOL Hyundai Kia OEM 5W-30 Metálico",
     "brand": "MANNOL",
     "category": "lubricantes",
@@ -1618,7 +1618,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-powerbike-15w50-metálico-lp-lur-017",
     "sku": "LP-LUR-017",
-    "slug": "mannol-mannol-powerbike-15w50-metálico-lp-lur-017",
+    "slug": "mannol-mannol-powerbike-15w50-metalico-lp-lur-017",
     "name": "MANNOL Powerbike 15W-50 Metálico",
     "brand": "MANNOL",
     "category": "lubricantes",
@@ -2005,7 +2005,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-energy-formula-jp-5w30-metálico-lp-lur-021",
     "sku": "LP-LUR-021",
-    "slug": "mannol-mannol-energy-formula-jp-5w30-metálico-lp-lur-021",
+    "slug": "mannol-mannol-energy-formula-jp-5w30-metalico-lp-lur-021",
     "name": "MANNOL Energy Formula Jp 5W-30 Metálico",
     "brand": "MANNOL",
     "category": "lubricantes",
@@ -19455,7 +19455,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-limpiador-de-neumáticos-en-espuma-650-ml-lp-man-017",
     "sku": "LP-MAN-017",
-    "slug": "mannol-mannol-limpiador-de-neumáticos-en-espuma-650-ml-lp-man-017",
+    "slug": "mannol-mannol-limpiador-de-neumaticos-en-espuma-650-ml-lp-man-017",
     "name": "MANNOL Limpiador De Neumáticos En Espuma 650 ml",
     "brand": "MANNOL",
     "category": "aditivos",
@@ -19695,7 +19695,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-limpiador-cuerpo-de-aceleración-mariposa-400ml-lp-man-021",
     "sku": "LP-MAN-021",
-    "slug": "mannol-mannol-limpiador-cuerpo-de-aceleración-mariposa-400ml-lp-man-021",
+    "slug": "mannol-mannol-limpiador-cuerpo-de-aceleracion-mariposa-400ml-lp-man-021",
     "name": "MANNOL Limpiador Cuerpo De Aceleración / Mariposa 400ml",
     "brand": "MANNOL",
     "category": "aditivos",
@@ -19995,7 +19995,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-aditivo-caja-automática-100ml-para-4-litros-lp-man-026",
     "sku": "LP-MAN-026",
-    "slug": "mannol-mannol-aditivo-caja-automática-100ml-para-4-litros-lp-man-026",
+    "slug": "mannol-mannol-aditivo-caja-automatica-100ml-para-4-litros-lp-man-026",
     "name": "MANNOL Aditivo Caja Automática 100ml Para 4 Litros",
     "brand": "MANNOL",
     "category": "aditivos",
@@ -20295,7 +20295,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-aditivo-sellador-fuga-dirección-hidráulica-250-ml-cj-x-50-und-lp-man-031",
     "sku": "LP-MAN-031",
-    "slug": "mannol-mannol-aditivo-sellador-fuga-dirección-hidráulica-250-ml-cj-x-50-und-lp-man-031",
+    "slug": "mannol-mannol-aditivo-sellador-fuga-direccion-hidraulica-250-ml-cj-x-50-und-lp-man-031",
     "name": "MANNOL Aditivo Sellador Fuga Dirección Hidráulica 250 ml",
     "brand": "MANNOL",
     "category": "aditivos",
@@ -20833,7 +20833,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "mannol-mannol-benzin-ester-additive-plástico-250ml-lp-man-039",
     "sku": "LP-MAN-039",
-    "slug": "mannol-mannol-benzin-ester-additive-plástico-250ml-lp-man-039",
+    "slug": "mannol-mannol-benzin-ester-additive-plastico-250ml-lp-man-039",
     "name": "MANNOL Benzin Ester Additive Plástico 250ml",
     "brand": "MANNOL",
     "category": "aditivos",
@@ -22179,7 +22179,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "abro-abro-grasa-3-azul-1lb-envase-plástico-lg-990-lp-abr-006",
     "sku": "LP-ABR-006",
-    "slug": "abro-abro-grasa-3-azul-1lb-envase-plástico-lg-990-lp-abr-006",
+    "slug": "abro-abro-grasa-3-azul-1lb-envase-plastico-lg-990-lp-abr-006",
     "name": "ABRO Grasa # 3 Azul 1 lb Envase Plástico LG-990",
     "brand": "ABRO",
     "category": "aditivos",
@@ -24294,7 +24294,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-24-fe-full-equipo-65-amp-03024-fe",
     "sku": "03024-FE",
-    "slug": "baterías-ecuador-bateria-ecuador-24-fe-full-equipo-65-amp-03024-fe",
+    "slug": "baterias-ecuador-bateria-ecuador-24-fe-full-equipo-65-amp-03024-fe",
     "name": "Batería Ecuador 24 FE — Full Equipo (65 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24391,7 +24391,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-24-fe-i-full-equipo-65-amp-03024-fe-i",
     "sku": "03024-FE-I",
-    "slug": "baterías-ecuador-bateria-ecuador-24-fe-i-full-equipo-65-amp-03024-fe-i",
+    "slug": "baterias-ecuador-bateria-ecuador-24-fe-i-full-equipo-65-amp-03024-fe-i",
     "name": "Batería Ecuador 24 FE I — Full Equipo (65 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24488,7 +24488,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-24-hp-i-high-power-85-amp-03024-hp-i",
     "sku": "03024-HP-I",
-    "slug": "baterías-ecuador-bateria-ecuador-24-hp-i-high-power-85-amp-03024-hp-i",
+    "slug": "baterias-ecuador-bateria-ecuador-24-hp-i-high-power-85-amp-03024-hp-i",
     "name": "Batería Ecuador 24 HP I — High Power Tapa Roja (85 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24585,7 +24585,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-27-fe-full-equipo-80-amp-03027-fe",
     "sku": "03027-FE",
-    "slug": "baterías-ecuador-bateria-ecuador-27-fe-full-equipo-80-amp-03027-fe",
+    "slug": "baterias-ecuador-bateria-ecuador-27-fe-full-equipo-80-amp-03027-fe",
     "name": "Batería Ecuador 27 FE — Full Equipo (80 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24676,7 +24676,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-27-fe-i-full-equipo-80-amp-03027-fe-i",
     "sku": "03027-FE-I",
-    "slug": "baterías-ecuador-bateria-ecuador-27-fe-i-full-equipo-80-amp-03027-fe-i",
+    "slug": "baterias-ecuador-bateria-ecuador-27-fe-i-full-equipo-80-amp-03027-fe-i",
     "name": "Batería Ecuador 27 FE I — Full Equipo (80 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24767,7 +24767,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-27-hp-high-power-95-amp-03027-hp",
     "sku": "03027-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-27-hp-high-power-95-amp-03027-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-27-hp-high-power-95-amp-03027-hp",
     "name": "Batería Ecuador 27 HP — High Power Tapa Roja (95 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24858,7 +24858,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-27-hp-i-high-power-95-amp-03027-hp-i",
     "sku": "03027-HP-I",
-    "slug": "baterías-ecuador-bateria-ecuador-27-hp-i-high-power-95-amp-03027-hp-i",
+    "slug": "baterias-ecuador-bateria-ecuador-27-hp-i-high-power-95-amp-03027-hp-i",
     "name": "Batería Ecuador 27 HP I — High Power Tapa Roja (95 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -24949,7 +24949,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-31-shd-super-heavy-duty-105-amp-03031-shd",
     "sku": "03031-SHD",
-    "slug": "baterías-ecuador-bateria-ecuador-31-shd-super-heavy-duty-105-amp-03031-shd",
+    "slug": "baterias-ecuador-bateria-ecuador-31-shd-super-heavy-duty-105-amp-03031-shd",
     "name": "Batería Ecuador 31 SHD — Super Heavy Duty (105 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25028,7 +25028,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-34-fe-full-equipo-65-amp-03034-fe",
     "sku": "03034-FE",
-    "slug": "baterías-ecuador-bateria-ecuador-34-fe-full-equipo-65-amp-03034-fe",
+    "slug": "baterias-ecuador-bateria-ecuador-34-fe-full-equipo-65-amp-03034-fe",
     "name": "Batería Ecuador 34 FE — Full Equipo (65 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25119,7 +25119,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-34-fe-i-full-equipo-65-amp-03034-fe-i",
     "sku": "03034-FE-I",
-    "slug": "baterías-ecuador-bateria-ecuador-34-fe-i-full-equipo-65-amp-03034-fe-i",
+    "slug": "baterias-ecuador-bateria-ecuador-34-fe-i-full-equipo-65-amp-03034-fe-i",
     "name": "Batería Ecuador 34 FE I — Full Equipo (65 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25210,7 +25210,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-34-hp-high-power-80-amp-03034-hp",
     "sku": "03034-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-34-hp-high-power-80-amp-03034-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-34-hp-high-power-80-amp-03034-hp",
     "name": "Batería Ecuador 34 HP — High Power Tapa Roja (80 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25301,7 +25301,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-34-hp-i-high-power-80-amp-03034-hp-i",
     "sku": "03034-HP-I",
-    "slug": "baterías-ecuador-bateria-ecuador-34-hp-i-high-power-80-amp-03034-hp-i",
+    "slug": "baterias-ecuador-bateria-ecuador-34-hp-i-high-power-80-amp-03034-hp-i",
     "name": "Batería Ecuador 34 HP I — High Power Tapa Roja (80 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25392,7 +25392,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-36-hp-high-power-50-amp-03036-hp",
     "sku": "03036-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-36-hp-high-power-50-amp-03036-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-36-hp-high-power-50-amp-03036-hp",
     "name": "Batería Ecuador 36 HP — High Power Tapa Roja (50 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25489,7 +25489,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-42-fe-full-equipo-55-amp-03042-fe",
     "sku": "03042-FE",
-    "slug": "baterías-ecuador-bateria-ecuador-42-fe-full-equipo-55-amp-03042-fe",
+    "slug": "baterias-ecuador-bateria-ecuador-42-fe-full-equipo-55-amp-03042-fe",
     "name": "Batería Ecuador 42 FE — Full Equipo (55 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25581,7 +25581,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-42-hp-high-power-62-amp-03042-hp",
     "sku": "03042-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-42-hp-high-power-62-amp-03042-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-42-hp-high-power-62-amp-03042-hp",
     "name": "Batería Ecuador 42 HP — High Power Tapa Roja (62 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25672,7 +25672,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-42-hp-i-high-power-62-amp-03042-hp-i",
     "sku": "03042-HP-I",
-    "slug": "baterías-ecuador-bateria-ecuador-42-hp-i-high-power-62-amp-03042-hp-i",
+    "slug": "baterias-ecuador-bateria-ecuador-42-hp-i-high-power-62-amp-03042-hp-i",
     "name": "Batería Ecuador 42 HP I — High Power Tapa Roja (62 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25763,7 +25763,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-55-hd-14pl-63amp-servicio-publico-03055-hd",
     "sku": "03055-HD",
-    "slug": "baterías-ecuador-bateria-ecuador-55-hd-14pl-63amp-servicio-publico-03055-hd",
+    "slug": "baterias-ecuador-bateria-ecuador-55-hd-14pl-63amp-servicio-publico-03055-hd",
     "name": "Batería Ecuador 55 HD 14PL SERVICIO PUBLICO — Maxi Power (63 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25860,7 +25860,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-55-hd-i-14pl-63amp-servicio-publico-03055-hd-i",
     "sku": "03055-HD-I",
-    "slug": "baterías-ecuador-bateria-ecuador-55-hd-i-14pl-63amp-servicio-publico-03055-hd-i",
+    "slug": "baterias-ecuador-bateria-ecuador-55-hd-i-14pl-63amp-servicio-publico-03055-hd-i",
     "name": "Batería Ecuador 55 HD I 14PL SERVICIO PUBLICO — Maxi Power (63 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -25957,7 +25957,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-65-hp-high-power-65-amp-03065-hp",
     "sku": "03065-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-65-hp-high-power-65-amp-03065-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-65-hp-high-power-65-amp-03065-hp",
     "name": "Batería Ecuador 65 HP — High Power Tapa Roja (65 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26054,7 +26054,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-66-hp-high-power-84-amp-03066-hp",
     "sku": "03066-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-66-hp-high-power-84-amp-03066-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-66-hp-high-power-84-amp-03066-hp",
     "name": "Batería Ecuador 66 HP — High Power Tapa Roja (84 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26151,7 +26151,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-n100-shd-i-super-heavy-duty-104-amp-030n100-shd-i",
     "sku": "030N100-SHD-I",
-    "slug": "baterías-ecuador-bateria-ecuador-n100-shd-i-super-heavy-duty-104-amp-030n100-shd-i",
+    "slug": "baterias-ecuador-bateria-ecuador-n100-shd-i-super-heavy-duty-104-amp-030n100-shd-i",
     "name": "Batería Ecuador N100 SHD I — Super Heavy Duty (104 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26230,7 +26230,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-n150-shd-super-heavy-duty-160-amp-030n150-shd",
     "sku": "030N150-SHD",
-    "slug": "baterías-ecuador-bateria-ecuador-n150-shd-super-heavy-duty-160-amp-030n150-shd",
+    "slug": "baterias-ecuador-bateria-ecuador-n150-shd-super-heavy-duty-160-amp-030n150-shd",
     "name": "Batería Ecuador N150 SHD — Super Heavy Duty (160 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26309,7 +26309,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-n40-fe-i-full-equipo-45-amp-030n40-fe-i",
     "sku": "030N40-FE-I",
-    "slug": "baterías-ecuador-bateria-ecuador-n40-fe-i-full-equipo-45-amp-030n40-fe-i",
+    "slug": "baterias-ecuador-bateria-ecuador-n40-fe-i-full-equipo-45-amp-030n40-fe-i",
     "name": "Batería Ecuador N40 FE I — Full Equipo (45 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26400,7 +26400,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-n40-hp-high-power-50-amp-030n40-hp",
     "sku": "030N40-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-n40-hp-high-power-50-amp-030n40-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-n40-hp-high-power-50-amp-030n40-hp",
     "name": "Batería Ecuador N40 HP — High Power Tapa Roja (50 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26492,7 +26492,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-n40-hp-i-high-power-50-amp-030n40-hp-i",
     "sku": "030N40-HP-I",
-    "slug": "baterías-ecuador-bateria-ecuador-n40-hp-i-high-power-50-amp-030n40-hp-i",
+    "slug": "baterias-ecuador-bateria-ecuador-n40-hp-i-high-power-50-amp-030n40-hp-i",
     "name": "Batería Ecuador N40 HP I — High Power Tapa Roja (50 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26583,7 +26583,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-ns40-fe-full-equipo-42-amp-030ns40-fe",
     "sku": "030NS40-FE",
-    "slug": "baterías-ecuador-bateria-ecuador-ns40-fe-full-equipo-42-amp-030ns40-fe",
+    "slug": "baterias-ecuador-bateria-ecuador-ns40-fe-full-equipo-42-amp-030ns40-fe",
     "name": "Batería Ecuador NS40 FE — Full Equipo (42 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26674,7 +26674,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-ns40-fe-i-full-equipo-42-amp-030ns40-fe-i",
     "sku": "030NS40-FE-I",
-    "slug": "baterías-ecuador-bateria-ecuador-ns40-fe-i-full-equipo-42-amp-030ns40-fe-i",
+    "slug": "baterias-ecuador-bateria-ecuador-ns40-fe-i-full-equipo-42-amp-030ns40-fe-i",
     "name": "Batería Ecuador NS40 FE I — Full Equipo (42 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",
@@ -26766,7 +26766,7 @@ export const PRODUCTS: Product[] = [
   {
     "id": "baterías-ecuador-bateria-ecuador-ns40-hp-high-power-45-amp-030ns40-hp",
     "sku": "030NS40-HP",
-    "slug": "baterías-ecuador-bateria-ecuador-ns40-hp-high-power-45-amp-030ns40-hp",
+    "slug": "baterias-ecuador-bateria-ecuador-ns40-hp-high-power-45-amp-030ns40-hp",
     "name": "Batería Ecuador NS40 HP — High Power Tapa Roja (45 Amp)",
     "brand": "BATERÍAS ECUADOR",
     "category": "baterias",

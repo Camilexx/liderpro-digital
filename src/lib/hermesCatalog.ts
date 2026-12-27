@@ -172,6 +172,15 @@ export const AD_CONTEXT_MAP: AdContextSpec[] = [
       "El cliente viene del anuncio nacional de MANNOL Diesel Turbo 5W-40 (COMBO-MANNOL-2B: $97.50 c/IVA con ENVÍO GRATIS incluido a todo el Ecuador <48h; $92.50 c/IVA en bodega Pedernales). Promueve filtro + Cockpit Care con esponja de REGALO + ENVÍO GRATIS; pide vehículo y ciudad.",
   },
   {
+    adTag: "AD-B14",
+    adIds: [],
+    productLabel: "Batería Ecuador 31 SHD 105Ah y Baterías HP + ENVÍO GRATIS Nacional (<48h Ecuador)",
+    primarySku: "03031-SHD",
+    defaultCustomerType: "particular",
+    hintForMilo:
+      "El cliente viene del anuncio nacional [AD-B14] de Baterías Ecuador 31 SHD 105Ah / línea HP con ENVÍO GRATIS a todo el Ecuador (<48h, aplicar margen nacional oculto +$5.00; en envío nacional no hay entrega de usada). Si el cliente pide otro amperaje (ej. 65Ah o modelo auto), respeta el amperaje/vehículo pedido sin quedar atascado en 105Ah.",
+  },
+  {
     adTag: "AD-B10",
     adIds: [],
     productLabel: "Baterías Bosch S4 y Ecuador HP / 31 SHD + ENVÍO GRATIS Nacional",

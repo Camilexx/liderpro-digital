@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   claimAndProcessReactivationBatch,
+  cleanupExpiredZombieLocks,
   getReactivationQueueSummary,
   isCustomerReactivationTemplateApproved,
   isReactivationLiveDispatchEnabled,
@@ -9,6 +10,7 @@ import {
   promoteShadowPreviewToPending,
   purgeUndispatchedShadowPreviews,
   reconcilePendingTouch2Rows,
+  releaseExpiredInventoryReservations,
   resolveMaxPaidTemplatesPerDay,
   seedRecentLeadsShadowPreview,
 } from "@/lib/hermesDb";
@@ -100,6 +102,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // Auto-curación ligera V3: libera locks zombis vencidos (>90m takeover / >12h escalación) y reservas de stock >4h
+    const [zombieCleanup, releasedReservations] = await Promise.all([
+      cleanupExpiredZombieLocks(now).catch(() => ({ cleanedCount: 0, sessions: [] })),
+      releaseExpiredInventoryReservations(now).catch(() => 0),
+    ]);
+
     const promotionResult = liveEnabled
       ? await promoteShadowPreviewToPending({ now })
       : null;
@@ -129,6 +137,10 @@ export async function GET(req: NextRequest) {
         templateApprovedInWaba: isCustomerReactivationTemplateApproved(),
         maxPaidTemplatesPerDay: resolveMaxPaidTemplatesPerDay(),
         promotion: promotionResult,
+        v3Housekeeping: {
+          cleanedZombieLocks: zombieCleanup.cleanedCount,
+          releasedStockReservations: releasedReservations,
+        },
         seed: {
           scannedConversations: seedReport.scannedConversations,
           eligibleConversations: seedReport.eligibleConversations,

@@ -12,6 +12,35 @@
  */
 
 import type { VehicleMake, VehicleModelItem } from "@/data/vehicles";
+import type { InventoryStockRow } from "@/lib/inventoryStockCache";
+
+const VISION_SKU_EQUIVALENTS: Record<string, string[]> = {
+  "03042-HP": ["02742HPIS4", "42HPS4", "03065-HP", "03042-HP-I"],
+  "03042-HP-I": ["02742HPIS4", "03042-HP", "03065-HP"],
+  "02742HPIS4": ["03042-HP", "03042-HP-I", "42HPS4"],
+  "03065-HP": ["02724HPS4", "03042-HP", "03066-HP"],
+  "03024-HP-I": ["02724HPIS4", "02724HPS4", "03027-HP-I"],
+  "02724HPS4": ["03024-HP-I", "02724HPIS4", "03065-HP"],
+  "03027-HP": ["02727HPS4", "03027-HP-I", "03031-SHD"],
+  "03031-SHD": ["030N100-SHD-I", "03027-HP"],
+  "030N40-HP": ["030N40-HP-I", "030NS40-HP", "03042-HP"],
+};
+
+function isSkuAvailableLocal(sku: string, stockMap?: Map<string, InventoryStockRow> | null): boolean {
+  if (!stockMap) return true;
+  const r = stockMap.get((sku || "").toUpperCase());
+  if (!r) return true;
+  return r.status !== "OUT_OF_STOCK" && r.status !== "RETIRED" && Math.max(0, r.stockQty - r.reservedQty) > 0;
+}
+
+function resolveVisionStockSku(sku: string, stockMap?: Map<string, InventoryStockRow> | null): string {
+  const clean = (sku || "").toUpperCase();
+  if (!stockMap || isSkuAvailableLocal(clean, stockMap)) return clean;
+  for (const alt of VISION_SKU_EQUIVALENTS[clean] || []) {
+    if (isSkuAvailableLocal(alt, stockMap)) return alt;
+  }
+  return clean;
+}
 
 function computeExactSriPriceLocal(row: VisionCatalogRow): number {
   if (typeof row.base_price_no_iva === "number" && Number.isFinite(row.base_price_no_iva) && row.base_price_no_iva > 0) {
@@ -76,14 +105,22 @@ export interface VisionExtractedFields {
   batteryAh?: number | null;
   batteryCca?: number | null;
   batteryPolarity?: "I" | "D" | null;
+  terminalType?: "STD" | "THIN_JIS" | "STUD" | null;
+  physicalState?: "OK" | "SULFATED" | "SWOLLEN" | "LEAKING" | "UNKNOWN" | null;
+  voltageSystem?: "12V" | "24V_PAIR" | null;
   vehicleMake?: string | null;
   vehicleModel?: string | null;
   vehicleYear?: number | null;
   vehicleEngine?: string | null;
   dashboardWarning?: string | null;
   bankName?: string | null;
+  bankDestination?: string | null;
+  destinationAcctLast4?: string | null;
+  beneficiaryNameVisible?: string | null;
+  txDatetimeRaw?: string | null;
   receiptAmountUsd?: number | null;
   receiptReference?: string | null;
+  tamperWarning?: boolean;
   blurrySubjectHint?: string | null;
   missingVisualDetail?: string | null;
 }
@@ -195,6 +232,9 @@ export function normalizePartCode(raw: string): string {
 }
 
 export function detectImageMimeFromMagicBytes(buffer: Buffer, fallbackMime = "image/jpeg"): string {
+  if (buffer.length >= 4 && buffer.subarray(0, 4).toString("ascii") === "%PDF") {
+    return "application/pdf";
+  }
   if (buffer.length >= 12) {
     if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return "image/jpeg";
     if (
@@ -213,6 +253,7 @@ export function detectImageMimeFromMagicBytes(buffer: Buffer, fallbackMime = "im
     }
   }
   const low = (fallbackMime || "").toLowerCase();
+  if (low.includes("pdf")) return "application/pdf";
   if (low.includes("png")) return "image/png";
   if (low.includes("webp")) return "image/webp";
   return "image/jpeg";
@@ -220,7 +261,13 @@ export function detectImageMimeFromMagicBytes(buffer: Buffer, fallbackMime = "im
 
 function isSupportedVisionMime(mime: string): boolean {
   const m = (mime || "").toLowerCase();
-  return m.includes("image/jpeg") || m.includes("image/jpg") || m.includes("image/png") || m.includes("image/webp");
+  return (
+    m.includes("image/jpeg") ||
+    m.includes("image/jpg") ||
+    m.includes("image/png") ||
+    m.includes("image/webp") ||
+    m.includes("application/pdf")
+  );
 }
 
 /**
@@ -305,24 +352,32 @@ Analiza la imagen (y el caption del cliente si existe) y devuelve EXCLUSIVAMENTE
     "fuelType": "gasolina"|"diesel"|"moto_2t"|"moto_4t"|"hidraulico"|"refrigerante"|"transmision"|null,
     "presentation": "1L"|"4L"|"5L"|"20L"|string|null,
     "partCodes": string[],
-    "batteryGroup": "24"|"27"|"31"|"34"|"42"|"48"|"NS40"|"NS60"|string|null,
+    "batteryGroup": "24"|"27"|"31"|"34"|"42"|"48"|"65"|"N40"|"NS40"|"NS60"|"N100"|string|null,
     "batteryAh": number|null,
     "batteryCca": number|null,
     "batteryPolarity": "I"|"D"|null,
+    "terminalType": "STD"|"THIN_JIS"|"STUD"|null,
+    "physicalState": "OK"|"SULFATED"|"SWOLLEN"|"LEAKING"|"UNKNOWN",
+    "voltageSystem": "12V"|"24V_PAIR",
     "vehicleMake": string|null,
     "vehicleModel": string|null,
     "vehicleYear": number|null,
     "vehicleEngine": string|null,
     "dashboardWarning": string|null,
     "bankName": string|null,
+    "bankDestination": string|null,
+    "destinationAcctLast4": string|null,
+    "beneficiaryNameVisible": string|null,
+    "txDatetimeRaw": string|null,
     "receiptAmountUsd": number|null,
     "receiptReference": string|null,
+    "tamperWarning": boolean,
     "blurrySubjectHint": string|null,
     "missingVisualDetail": string|null
   }
 }
 REGLAS ESTRICTAS:
-1. Si es captura/foto de transferencia o depósito bancario (Pichincha, Pacífico, Guayaquil, Produbanco, Deuna, comprobante), usa "PAYMENT_RECEIPT" y extrae banco, monto y referencia.
+1. Si es captura/foto/PDF de transferencia o depósito bancario (Pichincha, Pacífico, Guayaquil, Produbanco, Deuna, comprobante), usa "PAYMENT_RECEIPT" y extrae bankName (banco origen), bankDestination, destinationAcctLast4 (últimos 4 dígitos cuenta destino, ej. "0525"), beneficiaryNameVisible, receiptAmountUsd, receiptReference (número de comprobante/documento), txDatetimeRaw (fecha/hora exacta visible) y tamperWarning (true solo si ves edición burda/recorte sospechoso).
 2. Si es matrícula vehicular de Ecuador (ANT / especie de matrícula), usa "ECUADOR_ANT_MATRICULA" y extrae marca, modelo, año, cilindraje y combustible.
 3. Si es filtro de aceite/aire/combustible o caja con código estampado (ej. AA-10891, 080AO-2841, 90915-YZZD1, LF16015, PH3593A), usa "FILTER_OR_PART_CODE" y lista TODOS los códigos legibles en partCodes.
 4. Si es batería bajo capó o etiqueta de batería, usa "BATTERY_UNDER_HOOD" y extrae grupo BCI/JIS, Ah, CCA y polaridad (I/D).
@@ -369,6 +424,19 @@ function parseStructuredVisionJson(rawText: string, provider: string): RawVision
       batteryAh: Number.isFinite(Number(ext.batteryAh)) && Number(ext.batteryAh) > 0 ? Number(ext.batteryAh) : null,
       batteryCca: Number.isFinite(Number(ext.batteryCca)) && Number(ext.batteryCca) > 0 ? Number(ext.batteryCca) : null,
       batteryPolarity: ext.batteryPolarity === "I" || ext.batteryPolarity === "D" ? ext.batteryPolarity : null,
+      terminalType:
+        ext.terminalType === "STD" || ext.terminalType === "THIN_JIS" || ext.terminalType === "STUD"
+          ? ext.terminalType
+          : null,
+      physicalState:
+        ext.physicalState === "OK" ||
+        ext.physicalState === "SULFATED" ||
+        ext.physicalState === "SWOLLEN" ||
+        ext.physicalState === "LEAKING" ||
+        ext.physicalState === "UNKNOWN"
+          ? ext.physicalState
+          : "UNKNOWN",
+      voltageSystem: ext.voltageSystem === "24V_PAIR" ? "24V_PAIR" : "12V",
       vehicleMake: ext.vehicleMake ? String(ext.vehicleMake).trim() : null,
       vehicleModel: ext.vehicleModel ? String(ext.vehicleModel).trim() : null,
       vehicleYear:
@@ -378,11 +446,18 @@ function parseStructuredVisionJson(rawText: string, provider: string): RawVision
       vehicleEngine: ext.vehicleEngine ? String(ext.vehicleEngine).trim() : null,
       dashboardWarning: ext.dashboardWarning ? String(ext.dashboardWarning).trim() : null,
       bankName: ext.bankName ? String(ext.bankName).trim() : null,
+      bankDestination: ext.bankDestination ? String(ext.bankDestination).trim() : null,
+      destinationAcctLast4: ext.destinationAcctLast4
+        ? String(ext.destinationAcctLast4).replace(/\D/g, "").slice(-4) || null
+        : null,
+      beneficiaryNameVisible: ext.beneficiaryNameVisible ? String(ext.beneficiaryNameVisible).trim() : null,
+      txDatetimeRaw: ext.txDatetimeRaw ? String(ext.txDatetimeRaw).trim() : null,
       receiptAmountUsd:
         Number.isFinite(Number(ext.receiptAmountUsd)) && Number(ext.receiptAmountUsd) > 0
           ? Number(Number(ext.receiptAmountUsd).toFixed(2))
           : null,
       receiptReference: ext.receiptReference ? String(ext.receiptReference).trim() : null,
+      tamperWarning: Boolean(ext.tamperWarning),
       blurrySubjectHint: ext.blurrySubjectHint ? String(ext.blurrySubjectHint).trim() : null,
       missingVisualDetail: ext.missingVisualDetail ? String(ext.missingVisualDetail).trim() : null,
     };
@@ -419,11 +494,12 @@ async function callGeminiVisionExtractor(params: {
         ],
         generationConfig: {
           temperature: 0,
-          maxOutputTokens: 450,
+          maxOutputTokens: 520,
           responseMimeType: "application/json",
+          ...(params.model.includes("2.5") ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
         },
       }),
-      signal: AbortSignal.timeout(8500),
+      signal: AbortSignal.timeout(4000),
     }
   );
   if (!res.ok) {
@@ -474,7 +550,7 @@ async function callOpenAiCompatibleVisionExtractor(params: {
         },
       ],
     }),
-    signal: AbortSignal.timeout(8500),
+    signal: AbortSignal.timeout(3200),
   });
   if (!res.ok) {
     console.warn("[MiloVision] compat_vision_http_error", { provider: params.providerLabel, status: res.status });
@@ -515,6 +591,12 @@ async function runLiveMultimodalVisionCascade(params: {
         });
       }
     }
+  }
+
+  // PDF nativo soportado directamente en Gemini 2.5 Flash (`inline_data: application/pdf`);
+  // proveedores image_url solo aceptan imágenes rasterizadas.
+  if (safeMime === "application/pdf") {
+    return null;
   }
 
   const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
@@ -851,7 +933,8 @@ export function matchLubricantOrFluidInCatalog(
 
 export function matchBatteryUnderHoodInCatalog(
   extracted: VisionExtractedFields,
-  catalog: VisionCatalogRow[]
+  catalog: VisionCatalogRow[],
+  stockMap?: Map<string, InventoryStockRow> | null
 ): VisionCatalogMatch[] {
   const grpRaw = (extracted.batteryGroup || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const pol = extracted.batteryPolarity;
@@ -862,6 +945,7 @@ export function matchBatteryUnderHoodInCatalog(
   if (!groupKey && ah > 0) {
     if (ah >= 100) groupKey = "31";
     else if (ah >= 85) groupKey = "27";
+    else if (ah >= 64 && ah <= 66) groupKey = "65";
     else if (ah >= 64) groupKey = "24";
     else if (ah <= 50) groupKey = "NS40";
     else groupKey = "42";
@@ -871,20 +955,29 @@ export function matchBatteryUnderHoodInCatalog(
   const groupSkuMap: Record<string, string[]> = {
     "24": pol === "D" ? ["02724HPS4", "03024-HP-I"] : ["03024-HP-I", "02724HPIS4", "02724HPS4"],
     "27": pol === "I" ? ["03027-HP-I", "02727HPIS4"] : ["03027-HP", "02727HPS4", "03027-HP-I"],
-    "31": ["03031-SHD", "03027-HP"],
+    "31": ["03031-SHD", "030N100-SHD-I", "03027-HP"],
     "34": pol === "I" ? ["03034-HP-I", "02734HPS4"] : ["03034-HP", "02734HPS4"],
     "42": pol === "I" ? ["03042-HP-I", "02742HPIS4"] : ["03042-HP", "42HPS4", "02742HPIS4"],
     "48": ["0277B6548", "03065-HP", "03042-HP"],
+    "65": ["03065-HP", "02724HPS4", "03042-HP"],
     NS40: ["030NS40-HP", "030N40-HP", "030N40-HP-I"],
     N40: ["030N40-HP", "030N40-HP-I", "030NS40-HP"],
     NS60: ["03036-HP", "03042-HP", "02742HPIS4"],
   };
 
-  const targetSkus = groupSkuMap[groupKey] || ["03042-HP", "02742HPIS4"];
+  const rawTargets = groupSkuMap[groupKey] || ["03042-HP", "02742HPIS4"];
   const results: VisionCatalogMatch[] = [];
-  for (const sku of targetSkus) {
-    const row = catalog.find((r) => r.sku.toUpperCase() === sku.toUpperCase() && !isRetiredFeBattery(r.sku));
+  const seen = new Set<string>();
+  for (const rawSku of rawTargets) {
+    const effectiveSku = resolveVisionStockSku(rawSku, stockMap);
+    if (seen.has(effectiveSku.toUpperCase())) continue;
+    const row = catalog.find(
+      (r) => r.sku.toUpperCase() === effectiveSku.toUpperCase() && !isRetiredFeBattery(r.sku) && !r.retail_hidden
+    );
     if (!row) continue;
+    const available = isSkuAvailableLocal(row.sku, stockMap);
+    if (!available) continue;
+    seen.add(row.sku.toUpperCase());
     const isBosch = /bosch/i.test(`${row.brand || ""} ${row.name}`);
     const billing = computeBatteryBillingLocal(row, isBosch);
     results.push({
@@ -896,7 +989,7 @@ export function matchBatteryUnderHoodInCatalog(
       batteryConUsadaUsd: billing.priceWithTradeIn,
       batterySinUsadaUsd: billing.priceWithoutTradeIn,
       matchType: "battery_group",
-      inStock: true,
+      inStock: available,
     });
     if (results.length >= 2) break;
   }
@@ -1106,12 +1199,18 @@ export function buildVisionDrivenReply(params: {
         ).toFixed(2)
       );
       const grpTxt = extracted.batteryGroup ? ` Grupo ${extracted.batteryGroup}` : "";
+      const polTxt =
+        extracted.batteryPolarity === "D"
+          ? " (borne derecho)"
+          : extracted.batteryPolarity === "I"
+          ? " (borne izquierdo)"
+          : "";
       const tail =
         isNational && !isPedernales
           ? "con envío gratis a todo Ecuador. ¿A qué ciudad te la enviamos?"
           : "(entregando tu usada) con chequeo de alternador e instalación gratis en local. ¿Te la dejo separada en mostrador de Vía al Carmen?";
       return {
-        reply: `Vi tu batería${grpTxt} en la foto: tenemos ${lines.join(" y ")} c/IVA ${tail}`,
+        reply: `Vi tu batería${grpTxt}${polTxt} en la foto: tenemos ${lines.join(" y ")} c/IVA ${tail}`,
         quotedTotalUsd: topPrice,
         matchedSkus: catalogMatches.map((m) => m.sku),
         guidedRetryReply: null,
@@ -1190,6 +1289,7 @@ export async function analyzeAutomotiveImageWithVision(params: {
   isPedernales?: boolean;
   catalog: VisionCatalogRow[];
   vehicleDb?: VehicleMake[];
+  stockMap?: Map<string, InventoryStockRow> | null;
   visionExtractorOverride?: VisionModelExtractorFn;
 }): Promise<AutomotiveVisionAnalysis> {
   const analyzedAt = new Date().toISOString();
@@ -1252,12 +1352,17 @@ export async function analyzeAutomotiveImageWithVision(params: {
 
   if (category === "LUBRICANT_OR_FLUID") {
     const res = matchLubricantOrFluidInCatalog(extracted, params.catalog);
-    catalogMatches = res.matches;
+    catalogMatches = params.stockMap
+      ? res.matches.map((m) => ({ ...m, inStock: isSkuAvailableLocal(m.sku, params.stockMap) })).filter((m) => m.inStock)
+      : res.matches;
     outOfStockNotice = res.outOfStockNotice;
   } else if (category === "FILTER_OR_PART_CODE") {
-    catalogMatches = matchFilterOrPartCodeInCatalog(extracted.partCodes || [], params.catalog);
+    const rawFilters = matchFilterOrPartCodeInCatalog(extracted.partCodes || [], params.catalog);
+    catalogMatches = params.stockMap
+      ? rawFilters.map((m) => ({ ...m, inStock: isSkuAvailableLocal(m.sku, params.stockMap) })).filter((m) => m.inStock)
+      : rawFilters;
   } else if (category === "BATTERY_UNDER_HOOD") {
-    catalogMatches = matchBatteryUnderHoodInCatalog(extracted, params.catalog);
+    catalogMatches = matchBatteryUnderHoodInCatalog(extracted, params.catalog, params.stockMap);
   } else if (category === "ECUADOR_ANT_MATRICULA") {
     vehicleMatch = matchVehicleInDatabase(
       extracted.vehicleMake,

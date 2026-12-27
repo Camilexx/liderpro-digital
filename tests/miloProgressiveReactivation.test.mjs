@@ -377,12 +377,12 @@ test("6. 1ms Pre-Send Guard, SHADOW_PREVIEW Default Lock, Button Limits (<=20 ch
     customerPhone: "593996667788",
     city: "Pedernales",
     vehicleLabel: "Chevrolet D-Max 2013",
-    quotedTotalUsd: 46.5,
-    quotedSkus: ["COMBO-MANNOL-1A"],
+    quotedTotalUsd: 69.5,
+    quotedSkus: ["COMBO-MANNOL-2A"],
     lastInboundAtIso: inboundIso,
     messages: [
       { role: "user", content: "Para Dmax diésel 4x4 2013", createdAt: inboundIso },
-      { role: "assistant", content: "Combo MANNOL $46.50 c/IVA en Pedernales.", createdAt: "2026-12-25T15:00:05.000Z", quotedTotalUsd: 46.5, skusUsed: ["COMBO-MANNOL-1A"] },
+      { role: "assistant", content: "Kit Diésel 7L MANNOL 15W-40 + Filtro Advance $69.50 c/IVA en Pedernales.", createdAt: "2026-12-25T15:00:05.000Z", quotedTotalUsd: 69.5, skusUsed: ["COMBO-MANNOL-2A"] },
     ],
     now: oneHourLater,
   });
@@ -393,13 +393,13 @@ test("6. 1ms Pre-Send Guard, SHADOW_PREVIEW Default Lock, Button Limits (<=20 ch
     customerName: "Luis",
     city: "Pedernales",
     vehicleLabel: "Chevrolet D-Max 2013",
-    quotedTotalUsd: 46.5,
+    quotedTotalUsd: 69.5,
     classification: warmClass,
   });
   const t2Payload = buildTouch2InteractivePayload({
     customerPhone: "593996667788",
     customerName: "Luis",
-    quotedTotalUsd: 46.5,
+    quotedTotalUsd: 69.5,
     classification: warmClass,
   });
   for (const btn of t1Payload.waPayload.interactive.action.buttons) {
@@ -621,8 +621,8 @@ test("9. V1.1 Gate-0 Regression (wa:****8416, wa:****4406, wa:****4424): blocks 
   assert.equal(bat4406.needsVehicleOrSpecConfirmation, true);
 });
 
-test("10. V1.1 Clean Copy: dynamic EC greeting ('buen día' <12h, 'buenas tardes' >=12h at 18:12 EC), 'de el' -> 'del', and NFC-safe '[Cliente],' redaction", () => {
-  // Caso `wa:****9013`: D-Max 2013 con cotización única confirmada $46.50 y Toque 2 a las 18:12 EC (23:12 UTC)
+test("10. V1.1 Clean Copy + V3 Diesel Guard: dynamic EC greeting ('buen día' <12h, 'buenas tardes' >=12h), 'de el' -> 'del', NFC redaction & D-Max Diesel remapped from 5W-30 5L to Diesel 7L", () => {
+  // Caso real `wa:****9013` (V3 Fix): D-Max Diésel 2013 arrastraba 5W-30 5L ($46.50 gasolina) -> V3 bloquea $46.50 y remapea a Kit Diésel 7L!
   const dmax9013 = classifyConversationForReactivation({
     conversationId: "wa:593990009013",
     customerPhone: "593990009013",
@@ -652,8 +652,40 @@ test("10. V1.1 Clean Copy: dynamic EC greeting ('buen día' <12h, 'buenas tardes
     ],
   });
 
-  assert.equal(dmax9013.verifiedTotalUsd, 46.5);
-  assert.doesNotMatch(dmax9013.productFocusLabel, /7\s*Litros/i);
+  assert.equal(dmax9013.verifiedTotalUsd, null);
+  assert.equal(dmax9013.priceOmittedReason, "diesel_pickup_gasoline_5w30_blocked");
+  assert.match(dmax9013.productFocusLabel, /Kit Di[eé]sel 7L/i);
+
+  // Auto gasolina (Kia Rio 2019) sí conserva Combo 5L $46.50 + saludo dinámico EC y redacción NFC
+  const rioGas = classifyConversationForReactivation({
+    conversationId: "wa:593990009099",
+    customerPhone: "593990009099",
+    city: "Pedernales",
+    adTag: "AD-A16",
+    vehicleLabel: "Kia Rio 2019",
+    hasMappedVehicleMakeModel: true,
+    hasQualifiedVehicleYear: true,
+    quotedSkus: ["COMBO-MANNOL-1B"],
+    quotedTotalUsd: 46.5,
+    lastInboundAtIso: "2026-12-26T03:12:22.134Z",
+    messages: [
+      { role: "user", content: "[AD-A16] Cotizar Combo MANNOL + filtro Advance + regalo en Pedernales", createdAt: "2026-12-26T03:08:33.059Z" },
+      {
+        role: "assistant",
+        content: "Combo Alemán MANNOL 5W-30 (garrafa 5L) + Filtro Advance + Cockpit Care sale $46.50 c/IVA en Pedernales. ¿Para qué modelo y año lo buscas?",
+        createdAt: "2026-12-26T03:08:39.630Z",
+        skusUsed: ["COMBO-MANNOL-1B"],
+        quotedTotalUsd: 46.5,
+      },
+      { role: "user", content: "Para Kia Rio gasolina 2019", createdAt: "2026-12-26T03:12:22.134Z" },
+      {
+        role: "assistant",
+        content: "Para tu Kia Rio 2019 el combo es MANNOL 5W-30 + Filtro Advance + Cockpit Care de regalo a $46.50 c/IVA en Pedernales.",
+        createdAt: "2026-12-26T03:12:32.818Z",
+      },
+    ],
+  });
+  assert.equal(rioGas.verifiedTotalUsd, 46.5);
 
   const sched1812Ec = new Date("2026-12-26T23:12:22.000Z"); // 18:12 EC
   const sched0915Ec = new Date("2026-12-26T14:15:00.000Z"); // 09:15 EC
@@ -661,10 +693,10 @@ test("10. V1.1 Clean Copy: dynamic EC greeting ('buen día' <12h, 'buenas tardes
   assert.equal(buildGuayaquilDayPeriodGreeting(sched1812Ec), "buenas tardes");
 
   const t2Afternoon = buildTouch2InteractivePayload({
-    customerPhone: "593990009013",
+    customerPhone: "593990009099",
     customerName: "Jose\u0301", // NFD combining accent test
     scheduledForUtc: sched1812Ec,
-    classification: dmax9013,
+    classification: rioGas,
   });
 
   assert.match(t2Afternoon.previewBody, /^José, buenas tardes 👋/);

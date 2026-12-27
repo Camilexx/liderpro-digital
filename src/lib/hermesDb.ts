@@ -27,6 +27,16 @@ import {
 export { buildEscalationInlineKeyboard };
 import type { MiloHumanizerState, SalesCloseStatus } from "@/lib/miloHumanizerV2";
 import type { PersistedMediaAnalysis } from "@/lib/miloVisionEngine";
+import type { CheckoutDraftState, CheckoutStateV3, FulfillmentModeV3, SriIdType } from "@/lib/miloCheckoutMachine";
+import {
+  buildCatalogSeedRows,
+  deriveStockStatus,
+  getStockMapCached60s,
+  invalidateInventoryStockCache,
+  type InventoryStockDbAdapter,
+  type InventoryStockRow,
+  type InventoryStockStatus,
+} from "@/lib/inventoryStockCache";
 import { evaluateWarmQuoteAlertEligibility } from "@/lib/escalationGuard";
 import {
   buildApprovedTemplatePayload,
@@ -112,6 +122,7 @@ export interface CommercialState {
   escalationContext?: EscalationContextSnapshot | null;
   humanizerState?: MiloHumanizerState | null;
   lastMediaAnalysis?: PersistedMediaAnalysis | null;
+  checkoutDraft?: CheckoutDraftState | null;
   unmappedDiagnosticAttempts?: number;
   preOrderType?: "PRESENCIAL_RESERVATION" | "NATIONAL_DISPATCH_READY" | null;
   reactivationState?: {
@@ -413,6 +424,8 @@ interface FallbackStoreData {
   }>;
   scheduledFollowups?: ScheduledFollowupRow[];
   reactivationQueue?: MiloReactivationQueueRow[];
+  paymentReceipts?: PaymentReceiptRecordV3[];
+  inboundBurstMedia?: InboundBurstMediaRecord[];
 }
 
 interface HermesDbGlobals {
@@ -721,6 +734,85 @@ async function getPool(): Promise<Pool | null> {
         BEGIN
           IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexus_readonly') THEN
             EXECUTE 'GRANT SELECT ON TABLE milo_reactivation_queue TO nexus_readonly';
+          END IF;
+        END
+        $$;
+
+        -- === MILO V3.0 ADDITIVE SCHEMA (Stock Bodega + Cierre Autónomo SRI + Antifraude + Burst Media) ===
+        CREATE TABLE IF NOT EXISTS inventory_stock (
+          sku TEXT PRIMARY KEY,
+          excel_code TEXT,
+          stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+          reserved_qty INTEGER NOT NULL DEFAULT 0 CHECK (reserved_qty >= 0),
+          min_alert_qty INTEGER NOT NULL DEFAULT 2,
+          status TEXT NOT NULL DEFAULT 'IN_STOCK'
+            CHECK (status IN ('IN_STOCK', 'LOW_STOCK', 'OUT_OF_STOCK', 'RETIRED')),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_by TEXT NOT NULL DEFAULT 'seed_sync',
+          source TEXT NOT NULL DEFAULT 'catalog_seed'
+        );
+        CREATE INDEX IF NOT EXISTS idx_inventory_stock_status ON inventory_stock (status);
+
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS checkout_state TEXT NOT NULL DEFAULT 'ORDER_DRAFT';
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfillment_mode TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS battery_trade_in BOOLEAN;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sri_id_type TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sri_id_number TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sri_legal_name TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sri_email TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_city TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_reference TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_eta_slot TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_reserved_until TIMESTAMPTZ;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        CREATE INDEX IF NOT EXISTS idx_orders_session_state ON orders (session_id, checkout_state, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS payment_receipts (
+          id BIGSERIAL PRIMARY KEY,
+          order_id BIGINT REFERENCES orders(id),
+          session_id TEXT NOT NULL,
+          media_id TEXT,
+          mime_type TEXT,
+          bank_origin TEXT,
+          destination_acct_last4 TEXT,
+          amount_usd NUMERIC(10, 2),
+          reference_number TEXT,
+          tx_datetime_raw TEXT,
+          ocr_confidence NUMERIC(4, 3),
+          antifraud_checks_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          antifraud_score SMALLINT NOT NULL DEFAULT 0,
+          verification_status TEXT NOT NULL DEFAULT 'PENDING_CAJA'
+            CHECK (verification_status IN ('PENDING_CAJA', 'APPROVED', 'REJECTED', 'DUPLICATE_BLOCKED')),
+          verified_by TEXT,
+          verified_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipt_bank_ref
+          ON payment_receipts (lower(bank_origin), lower(reference_number))
+          WHERE bank_origin IS NOT NULL AND reference_number IS NOT NULL AND verification_status <> 'REJECTED';
+        CREATE INDEX IF NOT EXISTS idx_payment_receipts_order
+          ON payment_receipts (order_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS inbound_burst_media (
+          id BIGSERIAL PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          burst_nonce BIGINT NOT NULL,
+          media_type TEXT NOT NULL CHECK (media_type IN ('image', 'document', 'audio')),
+          media_id TEXT NOT NULL,
+          mime_type TEXT,
+          filename TEXT,
+          caption TEXT,
+          transcript_text TEXT,
+          consumed BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_inbound_burst_media_session
+          ON inbound_burst_media (session_id, consumed, created_at DESC);
+
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexus_readonly') THEN
+            EXECUTE 'GRANT SELECT ON TABLE inventory_stock, payment_receipts, inbound_burst_media TO nexus_readonly';
           END IF;
         END
         $$;
@@ -1461,7 +1553,7 @@ export async function markOrderReceiptPendingVerification(params: {
   return found;
 }
 
-export async function approveOrderPayment(orderId: number): Promise<OrderRecord | null> {
+export async function approveOrderPayment(orderId: number, verifiedBy = "caja_1click"): Promise<OrderRecord | null> {
   try {
     const pool = await getPool();
     if (pool) {
@@ -1469,13 +1561,30 @@ export async function approveOrderPayment(orderId: number): Promise<OrderRecord 
         `UPDATE orders
          SET payment_status = 'verified',
              status = 'ready_for_dispatch',
+             checkout_state = 'READY_FOR_DISPATCH_OR_PICKUP',
              payment_verified_at = NOW(),
-             dispatch_notified_at = NOW()
+             dispatch_notified_at = NOW(),
+             updated_at = NOW()
          WHERE id = $1
          RETURNING ${ORDER_SELECT_COLS}`,
         [orderId]
       );
-      return rows.length > 0 ? mapPgOrderRow(rows[0]) : null;
+      if (rows.length > 0) {
+        const order = mapPgOrderRow(rows[0]);
+        await pool
+          .query(
+            `UPDATE payment_receipts
+                SET verification_status = 'APPROVED',
+                    verified_by = $2,
+                    verified_at = NOW()
+              WHERE order_id = $1 AND verification_status = 'PENDING_CAJA'`,
+            [orderId, verifiedBy]
+          )
+          .catch(() => {});
+        await deductInventoryStockForOrder(order.itemsJson).catch(() => {});
+        return order;
+      }
+      return null;
     }
   } catch (err) {
     console.warn("[HermesDB] approveOrderPayment fallback:", err instanceof Error ? err.message : String(err));
@@ -1488,11 +1597,18 @@ export async function approveOrderPayment(orderId: number): Promise<OrderRecord 
   found.status = "ready_for_dispatch";
   found.paymentVerifiedAt = now;
   found.dispatchNotifiedAt = now;
+  for (const r of store.paymentReceipts || []) {
+    if (r.orderId === orderId && r.verificationStatus === "PENDING_CAJA") {
+      r.verificationStatus = "APPROVED";
+      r.verifiedBy = verifiedBy;
+      r.verifiedAt = now;
+    }
+  }
   persistFallbackStore(store);
   return found;
 }
 
-export async function rejectOrderPayment(orderId: number, reason?: string | null): Promise<OrderRecord | null> {
+export async function rejectOrderPayment(orderId: number, reason?: string | null, verifiedBy = "caja_1click"): Promise<OrderRecord | null> {
   const cleanNote = reason ? `Rechazado: ${reason.trim().slice(0, 220)}` : "Rechazado: comprobante incompleto o sin acreditación";
   try {
     const pool = await getPool();
@@ -1501,12 +1617,27 @@ export async function rejectOrderPayment(orderId: number, reason?: string | null
         `UPDATE orders
          SET payment_status = 'rejected',
              status = 'awaiting_payment',
-             receipt_reference = $2
+             checkout_state = 'PAYMENT_PENDING',
+             receipt_reference = $2,
+             updated_at = NOW()
          WHERE id = $1
          RETURNING ${ORDER_SELECT_COLS}`,
         [orderId, cleanNote]
       );
-      return rows.length > 0 ? mapPgOrderRow(rows[0]) : null;
+      if (rows.length > 0) {
+        await pool
+          .query(
+            `UPDATE payment_receipts
+                SET verification_status = 'REJECTED',
+                    verified_by = $2,
+                    verified_at = NOW()
+              WHERE order_id = $1 AND verification_status = 'PENDING_CAJA'`,
+            [orderId, verifiedBy]
+          )
+          .catch(() => {});
+        return mapPgOrderRow(rows[0]);
+      }
+      return null;
     }
   } catch (err) {
     console.warn("[HermesDB] rejectOrderPayment fallback:", err instanceof Error ? err.message : String(err));
@@ -1514,9 +1645,17 @@ export async function rejectOrderPayment(orderId: number, reason?: string | null
   const store = loadFallbackStore();
   const found = store.orders.find((o) => o.id === orderId);
   if (!found) return null;
+  const now = new Date().toISOString();
   found.paymentStatus = "rejected";
   found.status = "awaiting_payment";
   found.receiptReference = cleanNote;
+  for (const r of store.paymentReceipts || []) {
+    if (r.orderId === orderId && r.verificationStatus === "PENDING_CAJA") {
+      r.verificationStatus = "REJECTED";
+      r.verifiedBy = verifiedBy;
+      r.verifiedAt = now;
+    }
+  }
   persistFallbackStore(store);
   return found;
 }
@@ -2539,6 +2678,11 @@ export async function flagCustomerHumanEscalation(input: {
   return { ok: true, adminWaSent, telegramSent, debounced, alertPreviewMasked, deliveryAudit };
 }
 
+/**
+ * Toma humana temporal desde Telegram (V3.0 Anti-Zombie):
+ * - Desacopla `human_takeover_until` (TTL duro de 90 min por defecto) de `needs_human` (JAMÁS escribe `needs_human = TRUE`).
+ * - Pasa toques pendientes a `PAUSED_HUMAN_TAKEOVER` de forma reversible (no cancela definitivamente).
+ */
 export async function setCustomerHumanTakeover(
   phoneOrSession: string,
   durationMs: number = HUMAN_TAKEOVER_DEFAULT_MS
@@ -2554,9 +2698,8 @@ export async function setCustomerHumanTakeover(
     if (pool) {
       await pool.query(
         `INSERT INTO customers (phone_or_session, needs_human, human_takeover_until, updated_at)
-         VALUES ($1, TRUE, $2::timestamptz, NOW())
+         VALUES ($1, FALSE, $2::timestamptz, NOW())
          ON CONFLICT (phone_or_session) DO UPDATE SET
-           needs_human = TRUE,
            human_takeover_until = $2::timestamptz,
            commercial_state = jsonb_set(
              COALESCE(customers.commercial_state, '{}'::jsonb),
@@ -2567,7 +2710,7 @@ export async function setCustomerHumanTakeover(
            updated_at = NOW()`,
         [key, untilIso, nowIso]
       );
-      await cancelPendingReactivationTouches(key, "ESCALATED_TO_HUMAN");
+      await pausePendingReactivationTouches(key, "PAUSED_HUMAN_TAKEOVER");
       return { ok: true, humanTakeoverUntil: untilIso };
     }
   } catch (err) {
@@ -2576,17 +2719,16 @@ export async function setCustomerHumanTakeover(
 
   const store = loadFallbackStore();
   if (store.customers[key]) {
-    store.customers[key].needsHuman = true;
     store.customers[key].humanTakeoverUntil = untilIso;
     store.customers[key].updatedAt = nowIso;
     persistFallbackStore(store);
-    await cancelPendingReactivationTouches(key, "ESCALATED_TO_HUMAN");
+    await pausePendingReactivationTouches(key, "PAUSED_HUMAN_TAKEOVER");
     return { ok: true, humanTakeoverUntil: untilIso };
   }
   return { ok: false, humanTakeoverUntil: untilIso };
 }
 
-export async function resolveCustomerHumanEscalation(phoneOrSession: string): Promise<{ ok: boolean }> {
+export async function resolveCustomerHumanEscalation(phoneOrSession: string): Promise<{ ok: boolean; resumedTouches?: number }> {
   const key = phoneOrSession.trim();
   if (!key) return { ok: false };
 
@@ -2610,7 +2752,8 @@ export async function resolveCustomerHumanEscalation(phoneOrSession: string): Pr
          WHERE phone_or_session = $1`,
         [key]
       );
-      return { ok: (res.rowCount ?? 0) > 0 };
+      const resumedTouches = await resumePausedReactivationTouches(key);
+      return { ok: (res.rowCount ?? 0) > 0, resumedTouches };
     }
   } catch (err) {
     console.warn("[HermesDB] resolveCustomerHumanEscalation fallback:", err instanceof Error ? err.message : String(err));
@@ -2625,7 +2768,8 @@ export async function resolveCustomerHumanEscalation(phoneOrSession: string): Pr
     store.customers[key].escalatedAt = null;
     store.customers[key].humanTakeoverUntil = null;
     persistFallbackStore(store);
-    return { ok: true };
+    const resumedTouches = await resumePausedReactivationTouches(key);
+    return { ok: true, resumedTouches };
   }
   return { ok: false };
 }
@@ -5868,4 +6012,915 @@ export async function getReactivationQueueSummary(): Promise<{
     storageMode: "local_fallback",
     byStatusAndStep: Array.from(map.values()),
   };
+}
+
+// ============================================================================
+// MILO V3.0 — PAUSA REVERSIBLE, ZOMBIE CLEANUP, STOCK BODEGA, BURST MEDIA,
+//             ÓRDENES ESTRUCTURADAS Y ANTIFRAUDE DE COMPROBANTES
+// ============================================================================
+
+export async function pausePendingReactivationTouches(
+  conversationId: string,
+  pauseReason = "PAUSED_HUMAN_TAKEOVER"
+): Promise<number> {
+  const conv = (conversationId || "").trim();
+  if (!conv) return 0;
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = 'PAUSED_HUMAN_TAKEOVER',
+                cancel_reason = $2,
+                updated_at_utc = NOW()
+          WHERE conversation_id = $1
+            AND status IN ('SHADOW_PREVIEW', 'PENDING')`,
+        [conv, pauseReason]
+      );
+      return res.rowCount ?? 0;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] pausePendingReactivationTouches fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  let paused = 0;
+  const nowIso = new Date().toISOString();
+  for (const row of store.reactivationQueue || []) {
+    if (row.conversationId === conv && (row.status === "SHADOW_PREVIEW" || row.status === "PENDING")) {
+      row.status = "PAUSED_HUMAN_TAKEOVER";
+      row.cancelReason = pauseReason;
+      row.updatedAtUtc = nowIso;
+      paused += 1;
+    }
+  }
+  if (paused > 0) persistFallbackStore(store);
+  return paused;
+}
+
+export async function resumePausedReactivationTouches(
+  conversationId: string,
+  now: Date = new Date()
+): Promise<number> {
+  const conv = (conversationId || "").trim();
+  if (!conv) return 0;
+  const liveEnabled = isReactivationLiveDispatchEnabled();
+  const nextStatus: ReactivationQueueStatus = liveEnabled ? "PENDING" : "SHADOW_PREVIEW";
+  const nowIso = now.toISOString();
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = CASE
+                  WHEN payload_type = 'interactive' AND window_deadline_utc <= $3::timestamptz THEN 'EXPIRED_FREE_WINDOW'
+                  ELSE $2
+                END,
+                cancel_reason = NULL,
+                updated_at_utc = NOW()
+          WHERE conversation_id = $1
+            AND status = 'PAUSED_HUMAN_TAKEOVER'`,
+        [conv, nextStatus, nowIso]
+      );
+      return res.rowCount ?? 0;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] resumePausedReactivationTouches fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  let resumed = 0;
+  for (const row of store.reactivationQueue || []) {
+    if (row.conversationId === conv && row.status === "PAUSED_HUMAN_TAKEOVER") {
+      const expiredInteractive =
+        row.payloadType === "interactive" && Date.parse(row.windowDeadlineUtc) <= now.getTime();
+      row.status = expiredInteractive ? "EXPIRED_FREE_WINDOW" : nextStatus;
+      row.cancelReason = null;
+      row.updatedAtUtc = nowIso;
+      resumed += 1;
+    }
+  }
+  if (resumed > 0) persistFallbackStore(store);
+  return resumed;
+}
+
+export interface ZombieLockCleanupResult {
+  cleanedCount: number;
+  sessions: Array<{
+    maskedSession: string;
+    city: string | null;
+    reason: string | null;
+    escalatedAt: string | null;
+    humanTakeoverUntil: string | null;
+  }>;
+}
+
+/**
+ * Limpia `needs_human = TRUE` zombi en sesiones cuya pausa (`human_takeover_until < NOW()`)
+ * o escalación (`escalated_at < NOW() - 12h`) ya venció, SIN disparar mensajes masivos automáticos.
+ */
+export async function cleanupExpiredZombieLocks(now: Date = new Date()): Promise<ZombieLockCleanupResult> {
+  const nowIso = now.toISOString();
+  const cutoffIso = new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString();
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query<{
+        phone_or_session: string;
+        city: string | null;
+        escalation_reason: string | null;
+        escalated_at: string | Date | null;
+        human_takeover_until: string | Date | null;
+      }>(
+        `UPDATE customers
+            SET needs_human = FALSE,
+                human_takeover_until = CASE
+                  WHEN human_takeover_until IS NOT NULL AND human_takeover_until < $1::timestamptz THEN NULL
+                  ELSE human_takeover_until
+                END,
+                updated_at = NOW()
+          WHERE needs_human = TRUE
+            AND (
+              (human_takeover_until IS NOT NULL AND human_takeover_until < $1::timestamptz)
+              OR (escalated_at IS NOT NULL AND escalated_at < $2::timestamptz)
+              OR (escalated_at IS NULL AND human_takeover_until IS NULL)
+            )
+          RETURNING phone_or_session, city, escalation_reason, escalated_at, human_takeover_until`,
+        [nowIso, cutoffIso]
+      );
+      const sessions = res.rows.map((r) => ({
+        maskedSession: redactConversationId(r.phone_or_session),
+        city: r.city,
+        reason: r.escalation_reason,
+        escalatedAt: r.escalated_at ? new Date(String(r.escalated_at)).toISOString() : null,
+        humanTakeoverUntil: r.human_takeover_until ? new Date(String(r.human_takeover_until)).toISOString() : null,
+      }));
+      console.info("[HermesDB] cleanupExpiredZombieLocks_summary", JSON.stringify({ cleanedCount: sessions.length, sessions }));
+      return { cleanedCount: sessions.length, sessions };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] cleanupExpiredZombieLocks fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  const sessions: ZombieLockCleanupResult["sessions"] = [];
+  for (const cust of Object.values(store.customers)) {
+    if (!cust.needsHuman) continue;
+    const tkMs = cust.humanTakeoverUntil ? Date.parse(cust.humanTakeoverUntil) : Number.NaN;
+    const escMs = cust.escalatedAt ? Date.parse(cust.escalatedAt) : Number.NaN;
+    const expiredTk = Number.isFinite(tkMs) && tkMs < now.getTime();
+    const expiredEsc = Number.isFinite(escMs) && escMs < now.getTime() - 12 * 3600_000;
+    const orphan = !Number.isFinite(tkMs) && !Number.isFinite(escMs);
+    if (expiredTk || expiredEsc || orphan) {
+      sessions.push({
+        maskedSession: redactConversationId(cust.phoneOrSession),
+        city: cust.city,
+        reason: cust.escalationReason ?? null,
+        escalatedAt: cust.escalatedAt ?? null,
+        humanTakeoverUntil: cust.humanTakeoverUntil ?? null,
+      });
+      cust.needsHuman = false;
+      if (expiredTk) cust.humanTakeoverUntil = null;
+      cust.updatedAt = nowIso;
+    }
+  }
+  if (sessions.length > 0) persistFallbackStore(store);
+  console.info("[HermesDB] cleanupExpiredZombieLocks_summary", JSON.stringify({ cleanedCount: sessions.length, sessions }));
+  return { cleanedCount: sessions.length, sessions };
+}
+
+export function getPgInventoryStockAdapter(): InventoryStockDbAdapter | null {
+  if (!resolveDatabaseUrl()) return null;
+  return {
+    async fetchAll(): Promise<InventoryStockRow[]> {
+      const pool = await getPool();
+      if (!pool) return [];
+      const res = await pool.query<Record<string, unknown>>(
+        `SELECT sku, excel_code, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source
+           FROM inventory_stock`
+      );
+      return res.rows.map((r) => ({
+        sku: String(r.sku || "").toUpperCase(),
+        excelCode: typeof r.excel_code === "string" ? r.excel_code : null,
+        stockQty: Number(r.stock_qty || 0),
+        reservedQty: Number(r.reserved_qty || 0),
+        minAlertQty: Number(r.min_alert_qty ?? 2),
+        status: String(r.status || "IN_STOCK") as InventoryStockStatus,
+        updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
+        updatedBy: String(r.updated_by || "seed_sync"),
+        source: String(r.source || "catalog_seed"),
+      }));
+    },
+    async upsertMany(rows): Promise<number> {
+      const pool = await getPool();
+      if (!pool || rows.length === 0) return 0;
+      let count = 0;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (const r of rows) {
+          await client.query(
+            `INSERT INTO inventory_stock (sku, excel_code, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source)
+             VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8)
+             ON CONFLICT (sku) DO UPDATE SET
+               excel_code = COALESCE(EXCLUDED.excel_code, inventory_stock.excel_code),
+               stock_qty = EXCLUDED.stock_qty,
+               status = EXCLUDED.status,
+               updated_at = NOW(),
+               updated_by = EXCLUDED.updated_by,
+               source = EXCLUDED.source`,
+            [
+              r.sku.toUpperCase(),
+              r.excelCode ?? null,
+              Math.max(0, Math.floor(r.stockQty)),
+              Math.max(0, Math.floor(r.reservedQty ?? 0)),
+              Math.max(0, Math.floor(r.minAlertQty ?? 2)),
+              r.status,
+              r.updatedBy,
+              r.source,
+            ]
+          );
+          count += 1;
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      invalidateInventoryStockCache();
+      return count;
+    },
+    async updateSingle(params): Promise<InventoryStockRow | null> {
+      const pool = await getPool();
+      if (!pool) return null;
+      const sku = params.sku.toUpperCase();
+      const res = await pool.query<Record<string, unknown>>(
+        `INSERT INTO inventory_stock (sku, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source)
+         VALUES ($1, $2, 0, 2, $3, NOW(), $4, $5)
+         ON CONFLICT (sku) DO UPDATE SET
+           stock_qty = $2,
+           status = $3,
+           updated_at = NOW(),
+           updated_by = $4,
+           source = $5
+         RETURNING sku, excel_code, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source`,
+        [sku, Math.max(0, Math.floor(params.stockQty)), params.status, params.updatedBy, params.source]
+      );
+      invalidateInventoryStockCache();
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        sku: String(r.sku).toUpperCase(),
+        excelCode: typeof r.excel_code === "string" ? r.excel_code : null,
+        stockQty: Number(r.stock_qty || 0),
+        reservedQty: Number(r.reserved_qty || 0),
+        minAlertQty: Number(r.min_alert_qty ?? 2),
+        status: String(r.status) as InventoryStockStatus,
+        updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
+        updatedBy: String(r.updated_by || params.updatedBy),
+        source: String(r.source || params.source),
+      };
+    },
+  };
+}
+
+export async function getLiveInventoryStockMap60s(forceRefresh = false): Promise<Map<string, InventoryStockRow>> {
+  return getStockMapCached60s(getPgInventoryStockAdapter(), { forceRefresh });
+}
+
+export async function seedInventoryStockFromCatalog(updatedBy = "milo_v3_seed"): Promise<{
+  seededCount: number;
+  activeInStockCount: number;
+  retiredCount: number;
+}> {
+  const rows = buildCatalogSeedRows();
+  const activeInStockCount = rows.filter((r) => r.status === "IN_STOCK").length;
+  const retiredCount = rows.filter((r) => r.status === "RETIRED").length;
+  const adapter = getPgInventoryStockAdapter();
+  if (adapter) {
+    const pool = await getPool();
+    if (pool) {
+      // Idempotente: inserta SKUs faltantes y fuerza RETIRED en los -FE sin pisar ajustes manuales de bodega en SKUs activos
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (const r of rows) {
+          await client.query(
+            `INSERT INTO inventory_stock (sku, excel_code, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source)
+             VALUES ($1, $2, $3, 0, $4, $5, NOW(), $6, 'catalog_seed')
+             ON CONFLICT (sku) DO UPDATE SET
+               excel_code = COALESCE(EXCLUDED.excel_code, inventory_stock.excel_code),
+               stock_qty = CASE WHEN EXCLUDED.status = 'RETIRED' THEN 0 ELSE inventory_stock.stock_qty END,
+               status = CASE WHEN EXCLUDED.status = 'RETIRED' THEN 'RETIRED' ELSE inventory_stock.status END,
+               updated_at = NOW()`,
+            [r.sku, r.excelCode, r.stockQty, r.minAlertQty, r.status, updatedBy]
+          );
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      invalidateInventoryStockCache();
+    }
+  }
+  return { seededCount: rows.length, activeInStockCount, retiredCount };
+}
+
+export async function reserveInventoryStockForOrder(
+  items: Array<{ sku: string; qty?: number }>
+): Promise<void> {
+  const pool = await getPool();
+  if (!pool || !Array.isArray(items) || items.length === 0) return;
+  for (const item of items) {
+    const sku = (item.sku || "").trim().toUpperCase();
+    const qty = Math.max(1, Math.floor(Number(item.qty || 1)));
+    if (!sku) continue;
+    await pool
+      .query(
+        `UPDATE inventory_stock
+            SET reserved_qty = reserved_qty + $2,
+                status = CASE
+                  WHEN status = 'RETIRED' THEN 'RETIRED'
+                  WHEN GREATEST(0, stock_qty - (reserved_qty + $2)) = 0 THEN 'OUT_OF_STOCK'
+                  WHEN GREATEST(0, stock_qty - (reserved_qty + $2)) <= min_alert_qty THEN 'LOW_STOCK'
+                  ELSE 'IN_STOCK'
+                END,
+                updated_at = NOW()
+          WHERE sku = $1 AND status <> 'RETIRED'`,
+        [sku, qty]
+      )
+      .catch(() => {});
+  }
+  invalidateInventoryStockCache();
+}
+
+export async function deductInventoryStockForOrder(
+  items: Array<{ sku: string; qty?: number }>
+): Promise<void> {
+  const pool = await getPool();
+  if (!pool || !Array.isArray(items) || items.length === 0) return;
+  for (const item of items) {
+    const sku = (item.sku || "").trim().toUpperCase();
+    const qty = Math.max(1, Math.floor(Number(item.qty || 1)));
+    if (!sku) continue;
+    await pool
+      .query(
+        `UPDATE inventory_stock
+            SET stock_qty = GREATEST(0, stock_qty - $2),
+                reserved_qty = GREATEST(0, reserved_qty - $2),
+                status = CASE
+                  WHEN status = 'RETIRED' THEN 'RETIRED'
+                  WHEN GREATEST(0, GREATEST(0, stock_qty - $2) - GREATEST(0, reserved_qty - $2)) = 0 THEN 'OUT_OF_STOCK'
+                  WHEN GREATEST(0, GREATEST(0, stock_qty - $2) - GREATEST(0, reserved_qty - $2)) <= min_alert_qty THEN 'LOW_STOCK'
+                  ELSE 'IN_STOCK'
+                END,
+                updated_at = NOW(),
+                updated_by = 'order_approved_deduct'
+          WHERE sku = $1 AND status <> 'RETIRED'`,
+        [sku, qty]
+      )
+      .catch(() => {});
+  }
+  invalidateInventoryStockCache();
+}
+
+export async function releaseExpiredInventoryReservations(now: Date = new Date()): Promise<number> {
+  const pool = await getPool();
+  if (!pool) return 0;
+  const expired = await pool.query<{ id: number; items_json: Array<{ sku: string; qty?: number }> }>(
+    `UPDATE orders
+        SET stock_reserved_until = NULL,
+            updated_at = NOW()
+      WHERE stock_reserved_until IS NOT NULL
+        AND stock_reserved_until < $1::timestamptz
+        AND payment_status IN ('awaiting_receipt', 'not_applicable')
+        AND status IN ('awaiting_payment', 'pending_dispatch')
+      RETURNING id, items_json`,
+    [now.toISOString()]
+  );
+  for (const row of expired.rows) {
+    for (const item of Array.isArray(row.items_json) ? row.items_json : []) {
+      const sku = (item.sku || "").trim().toUpperCase();
+      const qty = Math.max(1, Math.floor(Number(item.qty || 1)));
+      if (!sku) continue;
+      await pool
+        .query(
+          `UPDATE inventory_stock
+              SET reserved_qty = GREATEST(0, reserved_qty - $2),
+                  status = CASE
+                    WHEN status = 'RETIRED' THEN 'RETIRED'
+                    WHEN GREATEST(0, stock_qty - GREATEST(0, reserved_qty - $2)) = 0 THEN 'OUT_OF_STOCK'
+                    WHEN GREATEST(0, stock_qty - GREATEST(0, reserved_qty - $2)) <= min_alert_qty THEN 'LOW_STOCK'
+                    ELSE 'IN_STOCK'
+                  END,
+                  updated_at = NOW()
+            WHERE sku = $1 AND status <> 'RETIRED'`,
+          [sku, qty]
+        )
+        .catch(() => {});
+    }
+  }
+  if (expired.rows.length > 0) invalidateInventoryStockCache();
+  return expired.rows.length;
+}
+
+export interface InboundBurstMediaRecord {
+  id: number;
+  sessionId: string;
+  burstNonce: number;
+  mediaType: "image" | "document" | "audio";
+  mediaId: string;
+  mimeType: string | null;
+  filename: string | null;
+  caption: string | null;
+  transcriptText: string | null;
+  consumed: boolean;
+  createdAt: string;
+}
+
+/**
+ * Registra un adjunto multimodal (`image` | `document` | `audio`) dentro del PG Burst Debouncer
+ * actualizando atómicamente `customers.last_inbound_nonce` para consolidar ráfagas multi-foto + texto + audio.
+ */
+export async function registerInboundBurstMedia(params: {
+  sessionId: string;
+  mediaType: "image" | "document" | "audio";
+  mediaId: string;
+  mimeType?: string | null;
+  filename?: string | null;
+  caption?: string | null;
+  transcriptText?: string | null;
+  adId?: string | null;
+  adTag?: string | null;
+  ctwaClid?: string | null;
+}): Promise<{ id: number; nonce: number; storageMode: "postgres" | "local_fallback" }> {
+  const key = params.sessionId.trim();
+  const nowIso = new Date().toISOString();
+  const textLog =
+    params.transcriptText?.trim() ||
+    (params.caption?.trim()
+      ? `[Adjunto ${params.mediaType}: ${params.filename || params.mediaId} — "${params.caption.trim().slice(0, 140)}"]`
+      : `[Adjunto ${params.mediaType}: ${params.filename || params.mediaId}]`);
+  const intentTag = params.mediaType === "audio" ? "audio_voice_note" : "inbound_burst_media";
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          `INSERT INTO messages (session_id, channel, role, content, skus_used, intent_tag, ad_id, ad_tag, ctwa_clid, created_at)
+           VALUES ($1, 'whatsapp', 'user', $2, '[]'::jsonb, $3, $4, $5, $6, NOW())`,
+          [key, textLog, intentTag, params.adId ?? null, params.adTag ?? null, params.ctwaClid ?? null]
+        );
+        const custRes = await client.query<{ last_inbound_nonce: string | number }>(
+          `INSERT INTO customers (phone_or_session, last_inbound_nonce, last_inbound_at, ad_id, ad_tag, ctwa_clid, updated_at)
+           VALUES ($1, 1, NOW(), $2, $3, $4, NOW())
+           ON CONFLICT (phone_or_session) DO UPDATE SET
+             last_inbound_nonce = COALESCE(customers.last_inbound_nonce, 0) + 1,
+             last_inbound_at = NOW(),
+             ad_id = COALESCE(EXCLUDED.ad_id, customers.ad_id),
+             ad_tag = COALESCE(EXCLUDED.ad_tag, customers.ad_tag),
+             ctwa_clid = COALESCE(EXCLUDED.ctwa_clid, customers.ctwa_clid),
+             updated_at = NOW()
+           RETURNING last_inbound_nonce`,
+          [key, params.adId ?? null, params.adTag ?? null, params.ctwaClid ?? null]
+        );
+        const nonce = Number(custRes.rows[0]?.last_inbound_nonce || 1);
+        const mediaRes = await client.query<{ id: string | number }>(
+          `INSERT INTO inbound_burst_media (session_id, burst_nonce, media_type, media_id, mime_type, filename, caption, transcript_text, consumed, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, NOW())
+           RETURNING id`,
+          [
+            key,
+            nonce,
+            params.mediaType,
+            params.mediaId,
+            params.mimeType ?? null,
+            params.filename ?? null,
+            params.caption ?? null,
+            params.transcriptText ?? null,
+          ]
+        );
+        await client.query("COMMIT");
+        return { id: Number(mediaRes.rows[0]?.id || 0), nonce, storageMode: "postgres" };
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+  } catch (err) {
+    console.warn("[HermesDB] registerInboundBurstMedia fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  if (!store.inboundBurstMedia) store.inboundBurstMedia = [];
+  const msgId = store.nextMessageId++;
+  store.messages.push({
+    id: msgId,
+    sessionId: key,
+    channel: "whatsapp",
+    role: "user",
+    content: textLog,
+    skusUsed: [],
+    quotedTotalUsd: null,
+    latencyMs: null,
+    intentTag,
+    adId: params.adId ?? null,
+    adTag: params.adTag ?? null,
+    ctwaClid: params.ctwaClid ?? null,
+    qaFlag: null,
+    qaNote: null,
+    createdAt: nowIso,
+  });
+  const prev = store.customers[key];
+  const nextNonce = (prev?.lastInboundNonce ?? 0) + 1;
+  store.customers[key] = {
+    phoneOrSession: key,
+    name: prev?.name ?? null,
+    activeVehicle: prev?.activeVehicle ?? null,
+    city: prev?.city ?? null,
+    customerType: prev?.customerType ?? "particular",
+    lastQuote: prev?.lastQuote ?? null,
+    commercialState: prev?.commercialState ?? null,
+    adId: params.adId ?? prev?.adId ?? null,
+    adTag: params.adTag ?? prev?.adTag ?? null,
+    ctwaClid: params.ctwaClid ?? prev?.ctwaClid ?? null,
+    adHeadline: prev?.adHeadline ?? null,
+    funnelStage: prev?.funnelStage ?? "chat_iniciado",
+    lastFollowupAt: prev?.lastFollowupAt ?? null,
+    followupCount: prev?.followupCount ?? 0,
+    needsHuman: prev?.needsHuman ?? false,
+    escalationReason: prev?.escalationReason ?? null,
+    escalationSummary: prev?.escalationSummary ?? null,
+    escalationUrgency: prev?.escalationUrgency ?? null,
+    escalatedAt: prev?.escalatedAt ?? null,
+    humanTakeoverUntil: prev?.humanTakeoverUntil ?? null,
+    salesCloseStatus: prev?.salesCloseStatus ?? "OPEN",
+    closedPaidUsd: prev?.closedPaidUsd ?? 0,
+    closedPaidAt: prev?.closedPaidAt ?? null,
+    lastInboundNonce: nextNonce,
+    lastInboundAt: nowIso,
+    lastClaimedNonce: prev?.lastClaimedNonce ?? 0,
+    lastRepliedMessageId: prev?.lastRepliedMessageId ?? 0,
+    updatedAt: nowIso,
+  };
+  const nextId = (store.inboundBurstMedia.reduce((m, r) => Math.max(m, r.id), 0) || 0) + 1;
+  store.inboundBurstMedia.push({
+    id: nextId,
+    sessionId: key,
+    burstNonce: nextNonce,
+    mediaType: params.mediaType,
+    mediaId: params.mediaId,
+    mimeType: params.mimeType ?? null,
+    filename: params.filename ?? null,
+    caption: params.caption ?? null,
+    transcriptText: params.transcriptText ?? null,
+    consumed: false,
+    createdAt: nowIso,
+  });
+  persistFallbackStore(store);
+  return { id: nextId, nonce: nextNonce, storageMode: "local_fallback" };
+}
+
+export async function claimPendingInboundBurstMedia(
+  sessionId: string
+): Promise<InboundBurstMediaRecord[]> {
+  const key = sessionId.trim();
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query<Record<string, unknown>>(
+        `UPDATE inbound_burst_media
+            SET consumed = TRUE
+          WHERE session_id = $1
+            AND consumed = FALSE
+            AND created_at >= NOW() - INTERVAL '3 minutes'
+          RETURNING id, session_id, burst_nonce, media_type, media_id, mime_type, filename, caption, transcript_text, consumed, created_at`,
+        [key]
+      );
+      return res.rows
+        .map((r) => ({
+          id: Number(r.id),
+          sessionId: String(r.session_id),
+          burstNonce: Number(r.burst_nonce || 0),
+          mediaType: String(r.media_type) as "image" | "document" | "audio",
+          mediaId: String(r.media_id),
+          mimeType: typeof r.mime_type === "string" ? r.mime_type : null,
+          filename: typeof r.filename === "string" ? r.filename : null,
+          caption: typeof r.caption === "string" ? r.caption : null,
+          transcriptText: typeof r.transcript_text === "string" ? r.transcript_text : null,
+          consumed: Boolean(r.consumed),
+          createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : new Date().toISOString(),
+        }))
+        .sort((a, b) => a.id - b.id);
+    }
+  } catch (err) {
+    console.warn("[HermesDB] claimPendingInboundBurstMedia fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  const rows = (store.inboundBurstMedia || []).filter((r) => r.sessionId === key && !r.consumed);
+  for (const r of rows) r.consumed = true;
+  if (rows.length > 0) persistFallbackStore(store);
+  return rows.sort((a, b) => a.id - b.id);
+}
+
+export interface UpsertStructuredOrderV3Input {
+  sessionId: string;
+  customerName: string | null;
+  phone: string | null;
+  vehicle: VehicleProfile | null;
+  itemsJson: Array<{ sku: string; name: string; unitPriceIva: number; qty?: number }>;
+  totalUsd: number;
+  deliveryAddress: string | null;
+  paymentMethod: string | null;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  checkoutState: CheckoutStateV3;
+  fulfillmentMode: FulfillmentModeV3 | null;
+  batteryTradeIn?: boolean | null;
+  sriIdType?: SriIdType | null;
+  sriIdNumber?: string | null;
+  sriLegalName?: string | null;
+  sriEmail?: string | null;
+  shippingCity?: string | null;
+  shippingReference?: string | null;
+  pickupEtaSlot?: string | null;
+  adId?: string | null;
+  adTag?: string | null;
+  ctwaClid?: string | null;
+  reserveHours?: number;
+}
+
+export async function upsertStructuredOrderV3(
+  input: UpsertStructuredOrderV3Input
+): Promise<OrderRecord> {
+  const total = Number(Number(input.totalUsd || 0).toFixed(2));
+  const reserveHours = Math.max(1, Math.min(24, Number(input.reserveHours ?? 4)));
+  const reservedUntilIso = new Date(Date.now() + reserveHours * 3600_000).toISOString();
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `INSERT INTO orders (
+           session_id, customer_name, phone, vehicle, items_json,
+           total_usd, delivery_address, payment_method, status, payment_status,
+           checkout_state, fulfillment_mode, battery_trade_in,
+           sri_id_type, sri_id_number, sri_legal_name, sri_email,
+           shipping_city, shipping_reference, pickup_eta_slot, stock_reserved_until,
+           ad_id, ad_tag, ctwa_clid, created_at, updated_at
+         )
+         VALUES (
+           $1, $2, $3, $4::jsonb, $5::jsonb,
+           $6, $7, $8, $9, $10,
+           $11, $12, $13,
+           $14, $15, $16, $17,
+           $18, $19, $20, $21::timestamptz,
+           $22, $23, $24, NOW(), NOW()
+         )
+         RETURNING ${ORDER_SELECT_COLS}`,
+        [
+          input.sessionId.trim(),
+          input.customerName,
+          input.phone,
+          input.vehicle ? JSON.stringify(input.vehicle) : null,
+          JSON.stringify(input.itemsJson || []),
+          total,
+          input.deliveryAddress,
+          input.paymentMethod,
+          input.status,
+          input.paymentStatus,
+          input.checkoutState,
+          input.fulfillmentMode,
+          input.batteryTradeIn ?? null,
+          input.sriIdType ?? null,
+          input.sriIdNumber ?? null,
+          input.sriLegalName ?? null,
+          input.sriEmail ?? null,
+          input.shippingCity ?? null,
+          input.shippingReference ?? null,
+          input.pickupEtaSlot ?? null,
+          reservedUntilIso,
+          input.adId ?? null,
+          input.adTag ?? null,
+          input.ctwaClid ?? null,
+        ]
+      );
+      if (rows.length > 0) {
+        const order = mapPgOrderRow(rows[0]);
+        await reserveInventoryStockForOrder(order.itemsJson).catch(() => {});
+        return order;
+      }
+    }
+  } catch (err) {
+    console.warn("[HermesDB] upsertStructuredOrderV3 fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  const saved: OrderRecord = {
+    id: store.nextOrderId++,
+    sessionId: input.sessionId.trim(),
+    customerName: input.customerName,
+    phone: input.phone,
+    vehicle: input.vehicle,
+    itemsJson: input.itemsJson || [],
+    totalUsd: total,
+    deliveryAddress: input.deliveryAddress,
+    paymentMethod: input.paymentMethod,
+    status: input.status,
+    paymentStatus: input.paymentStatus,
+    receiptMediaId: null,
+    receiptReference: null,
+    adId: input.adId ?? null,
+    adTag: input.adTag ?? null,
+    ctwaClid: input.ctwaClid ?? null,
+    receiptReceivedAt: null,
+    paymentVerifiedAt: null,
+    dispatchNotifiedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+  store.orders.push(saved);
+  persistFallbackStore(store);
+  return saved;
+}
+
+export interface PaymentReceiptRecordV3 {
+  id: number;
+  orderId: number | null;
+  sessionId: string;
+  mediaId: string | null;
+  mimeType: string | null;
+  bankOrigin: string | null;
+  destinationAcctLast4: string | null;
+  amountUsd: number | null;
+  referenceNumber: string | null;
+  txDatetimeRaw: string | null;
+  ocrConfidence: number | null;
+  antifraudChecksJson: Record<string, unknown>;
+  antifraudScore: number;
+  verificationStatus: "PENDING_CAJA" | "APPROVED" | "REJECTED" | "DUPLICATE_BLOCKED";
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export async function isPaymentReceiptReferenceDuplicate(
+  bankOrigin: string | null | undefined,
+  referenceNumber: string | null | undefined
+): Promise<boolean> {
+  const bank = (bankOrigin || "").trim().toLowerCase();
+  const ref = (referenceNumber || "").trim().toLowerCase();
+  if (!bank || !ref) return false;
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const res = await pool.query<{ cnt: string | number }>(
+        `SELECT COUNT(*)::int AS cnt
+           FROM payment_receipts
+          WHERE lower(bank_origin) = $1
+            AND lower(reference_number) = $2
+            AND verification_status <> 'REJECTED'`,
+        [bank, ref]
+      );
+      return Number(res.rows[0]?.cnt || 0) > 0;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] isPaymentReceiptReferenceDuplicate fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  return (store.paymentReceipts || []).some(
+    (r) =>
+      (r.bankOrigin || "").trim().toLowerCase() === bank &&
+      (r.referenceNumber || "").trim().toLowerCase() === ref &&
+      r.verificationStatus !== "REJECTED"
+  );
+}
+
+export async function insertPaymentReceiptRecordV3(params: {
+  orderId: number | null;
+  sessionId: string;
+  mediaId?: string | null;
+  mimeType?: string | null;
+  bankOrigin?: string | null;
+  destinationAcctLast4?: string | null;
+  amountUsd?: number | null;
+  referenceNumber?: string | null;
+  txDatetimeRaw?: string | null;
+  ocrConfidence?: number | null;
+  antifraudChecksJson: Record<string, unknown>;
+  antifraudScore: number;
+  verificationStatus: "PENDING_CAJA" | "APPROVED" | "REJECTED" | "DUPLICATE_BLOCKED";
+}): Promise<{ ok: boolean; duplicateBlocked: boolean; id: number | null }> {
+  const cleanBank = params.bankOrigin ? params.bankOrigin.trim() : null;
+  const cleanRef = params.referenceNumber ? params.referenceNumber.trim() : null;
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      try {
+        const res = await pool.query<{ id: string | number }>(
+          `INSERT INTO payment_receipts (
+             order_id, session_id, media_id, mime_type, bank_origin,
+             destination_acct_last4, amount_usd, reference_number, tx_datetime_raw,
+             ocr_confidence, antifraud_checks_json, antifraud_score, verification_status, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, NOW())
+           RETURNING id`,
+          [
+            params.orderId,
+            params.sessionId.trim(),
+            params.mediaId ?? null,
+            params.mimeType ?? null,
+            cleanBank,
+            params.destinationAcctLast4 ?? null,
+            params.amountUsd ?? null,
+            cleanRef,
+            params.txDatetimeRaw ?? null,
+            params.ocrConfidence ?? null,
+            JSON.stringify(params.antifraudChecksJson || {}),
+            params.antifraudScore,
+            params.verificationStatus,
+          ]
+        );
+        if (params.orderId) {
+          await pool
+            .query(
+              `UPDATE orders SET checkout_state = 'RECEIPT_UPLOADED', updated_at = NOW() WHERE id = $1`,
+              [params.orderId]
+            )
+            .catch(() => {});
+        }
+        return { ok: true, duplicateBlocked: params.verificationStatus === "DUPLICATE_BLOCKED", id: Number(res.rows[0]?.id || 0) };
+      } catch (pgErr: unknown) {
+        const code = (pgErr as { code?: string })?.code;
+        if (code === "23505") {
+          return { ok: false, duplicateBlocked: true, id: null };
+        }
+        throw pgErr;
+      }
+    }
+  } catch (err) {
+    console.warn("[HermesDB] insertPaymentReceiptRecordV3 fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const store = loadFallbackStore();
+  if (!store.paymentReceipts) store.paymentReceipts = [];
+  if (
+    cleanBank &&
+    cleanRef &&
+    params.verificationStatus !== "REJECTED" &&
+    store.paymentReceipts.some(
+      (r) =>
+        (r.bankOrigin || "").toLowerCase() === cleanBank.toLowerCase() &&
+        (r.referenceNumber || "").toLowerCase() === cleanRef.toLowerCase() &&
+        r.verificationStatus !== "REJECTED"
+    )
+  ) {
+    return { ok: false, duplicateBlocked: true, id: null };
+  }
+
+  const nextId = (store.paymentReceipts.reduce((m, r) => Math.max(m, r.id), 0) || 0) + 1;
+  store.paymentReceipts.push({
+    id: nextId,
+    orderId: params.orderId,
+    sessionId: params.sessionId.trim(),
+    mediaId: params.mediaId ?? null,
+    mimeType: params.mimeType ?? null,
+    bankOrigin: cleanBank,
+    destinationAcctLast4: params.destinationAcctLast4 ?? null,
+    amountUsd: params.amountUsd ?? null,
+    referenceNumber: cleanRef,
+    txDatetimeRaw: params.txDatetimeRaw ?? null,
+    ocrConfidence: params.ocrConfidence ?? null,
+    antifraudChecksJson: params.antifraudChecksJson || {},
+    antifraudScore: params.antifraudScore,
+    verificationStatus: params.verificationStatus,
+    verifiedBy: null,
+    verifiedAt: null,
+    createdAt: new Date().toISOString(),
+  });
+  persistFallbackStore(store);
+  return { ok: true, duplicateBlocked: params.verificationStatus === "DUPLICATE_BLOCKED", id: nextId };
+}
+
+export function resetFallbackReceiptsAndBurstForTests(): void {
+  const store = loadFallbackStore();
+  store.paymentReceipts = [];
+  store.inboundBurstMedia = [];
+  store.orders = [];
+  persistFallbackStore(store);
+}
+
+export function _ensureDeriveStockStatusReferenced(): typeof deriveStockStatus {
+  return deriveStockStatus;
 }

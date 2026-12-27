@@ -19,6 +19,7 @@ export interface AudioTranscriptionResult {
   text?: string;
   provider?: "groq" | "openai" | "nvidia";
   reason?: string;
+  rejectedRaw?: string;
 }
 
 export interface ProductPhotoAnalysisResult {
@@ -28,6 +29,75 @@ export interface ProductPhotoAnalysisResult {
   provider?: string;
   reason?: string;
   visionAnalysis?: AutomotiveVisionAnalysis;
+}
+
+const WHISPER_HALLUCINATION_RX =
+  /\b(subt[ií]tulos\s+realizados|amara\.org|gracias\s+por\s+ver|suscr[ií]b(?:ete|anse)|dale\s+like|music|aplausos|thanks\s+for\s+watching|please\s+subscribe|mbc\s+news)\b/i;
+
+const FOREIGN_ASR_STOPWORDS = new Set([
+  "eru", "hun", "og", "seg", "fild", "fiad", "það", "þeir", "ekki", "var", "með", "til", "fyrir",
+  "the", "and", "with", "that", "this", "from", "have", "they", "would", "there", "their", "about",
+  "ich", "und", "nicht", "das", "ist", "eine", "haben", "wird",
+  "vous", "avec", "pour", "dans", "mais", "sont", "cette", "nous",
+]);
+
+const SPANISH_OR_AUTO_SIGNAL_RX =
+  /\b(hola|buenas?|buenos?|amigo|estimado|precio|cuanto|cuesta|vale|tienen|tienes|necesito|quiero|busco|bateria|baterias|aceite|lubricante|filtro|filtros|mannol|mobil|valvoline|bosch|ecuador|galon|litro|litros|caneca|combo|kit|carro|vehiculo|camioneta|moto|motor|diesel|gasolina|pedernales|quito|guayaquil|cuenca|ambato|manta|santo|domingo|portoviejo|esmeraldas|dmax|d-max|hilux|sail|aveo|spark|bt50|bt-50|amarok|montero|poer|hino|amperios?|placas?|para|por|favor|gracias|envio|local|direccion|factura|ruc|cedula|transferencia|comprobante|si|no|que|del|las|los|una|uno|con|sin|5w-?30|5w-?40|10w-?30|10w-?40|15w-?40|20w-?50|75w-?90|80w-?90|1540|1040|530|540|2050)\b/i;
+
+/**
+ * Guardia anti-alucinación ASR en español (`es`) para notas de voz WhatsApp:
+ * - Rechaza alucinaciones típicas de Whisper en silencios/ruido (ej. `wa:****1840`: "Eru hun fiad og fild seg.",
+ *   subtítulos de YouTube, scripts no latinos o ruido de baja entropía).
+ */
+export function validateSpanishAsrTranscript(rawText: string): {
+  valid: boolean;
+  reason: string | null;
+} {
+  const clean = String(rawText || "").trim();
+  if (clean.length < 2) {
+    return { valid: false, reason: "empty_or_too_short" };
+  }
+  if (WHISPER_HALLUCINATION_RX.test(clean)) {
+    return { valid: false, reason: "whisper_boilerplate_hallucination" };
+  }
+  // Rechazar scripts no latinos (cirílico, árabe, CJK, griego, etc.)
+  if (/[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0370-\u03FF]/.test(clean)) {
+    return { valid: false, reason: "non_latin_script_detected" };
+  }
+  // Caracteres nórdicos/islandeses exclusivos fuera del español
+  if (/[þðæøåßłżźčšž]/i.test(clean)) {
+    return { valid: false, reason: "non_spanish_diacritics_detected" };
+  }
+
+  const ascii = clean
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const tokens = ascii.split(/[^a-z0-9-]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { valid: false, reason: "no_alphanumeric_tokens" };
+  }
+
+  // Repetición extrema (Whisper looping "a a a a a a" o "gracias gracias gracias gracias")
+  if (tokens.length >= 6) {
+    const uniqueRatio = new Set(tokens).size / tokens.length;
+    if (uniqueRatio < 0.28) {
+      return { valid: false, reason: "low_entropy_repetition" };
+    }
+  }
+
+  const foreignHits = tokens.filter((t) => FOREIGN_ASR_STOPWORDS.has(t)).length;
+  const hasSpanishOrAutoSignal = SPANISH_OR_AUTO_SIGNAL_RX.test(ascii);
+
+  // Caso real `wa:****1840`: "Eru hun fiad og fild seg." -> múltiples stopwords nórdicas/extranjeras + 0 señal ES/auto
+  if (foreignHits >= 2 && !hasSpanishOrAutoSignal) {
+    return { valid: false, reason: "non_spanish_language_detected" };
+  }
+  if (tokens.length >= 4 && !hasSpanishOrAutoSignal && foreignHits >= 1) {
+    return { valid: false, reason: "likely_foreign_hallucination" };
+  }
+
+  return { valid: true, reason: null };
 }
 
 export function isAudioTranscriptionConfigured(): boolean {
@@ -102,6 +172,7 @@ async function transcribeWithOpenAiCompatible(params: {
     form.append("file", blob, params.filename);
     form.append("model", params.model);
     form.append("language", "es");
+    form.append("temperature", "0");
     form.append("prompt", WHISPER_AUTOMOTIVE_PROMPT_EC);
     form.append("response_format", "json");
 
@@ -111,7 +182,7 @@ async function transcribeWithOpenAiCompatible(params: {
         Authorization: `Bearer ${params.apiKey}`,
       },
       body: form,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(5500),
     });
 
     if (!resp.ok) {
@@ -119,7 +190,18 @@ async function transcribeWithOpenAiCompatible(params: {
     }
 
     const json = (await resp.json()) as { text?: string };
-    const text = normalizeVoiceAsrArtifacts((json.text || "").trim());
+    const raw = (json.text || "").trim();
+    const quality = validateSpanishAsrTranscript(raw);
+    if (!quality.valid) {
+      return {
+        ok: false,
+        provider: params.provider,
+        reason: `asr_rejected:${quality.reason}`,
+        rejectedRaw: raw.slice(0, 140),
+      };
+    }
+
+    const text = normalizeVoiceAsrArtifacts(raw);
     if (!text) {
       return { ok: false, provider: params.provider, reason: "empty_transcript" };
     }
@@ -165,7 +247,7 @@ export async function transcribeAudioBuffer(params: {
   const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
   if (openaiKey) {
     const res = await transcribeWithOpenAiCompatible({
-      url: "https://api.openai.com/v1/audio/transcriptions",
+      url: "https://api.openai.com/openai/v1/audio/transcriptions",
       apiKey: openaiKey,
       model: "whisper-1",
       provider: "openai",
@@ -197,8 +279,8 @@ export async function transcribeAudioBuffer(params: {
 }
 
 /**
- * Extrae datos reales de fotos de producto (batería usada, envase de aceite, filtro, matrícula o comprobante)
- * delegando al motor estructurado Milo Vision V2 (Gemini 2.5 Flash -> OpenAI -> NVIDIA VL -> fallback seguro).
+ * Extrae datos reales de fotos o PDFs de producto/comprobante
+ * delegando al motor estructurado Milo Vision V3 (Gemini 2.5 Flash PDF/IMG nativo -> OpenAI -> NVIDIA VL -> fallback seguro).
  */
 export async function analyzeInboundProductPhotoBuffer(params: {
   buffer: Buffer;
@@ -234,7 +316,7 @@ export async function analyzeInboundProductPhotoBuffer(params: {
       visionAnalysis: analysis,
     };
   } catch (err) {
-    console.warn("[AudioTranscriber] vision_v2_error", err instanceof Error ? err.message : String(err));
+    console.warn("[AudioTranscriber] vision_v3_error", err instanceof Error ? err.message : String(err));
     return { ok: false, reason: "vision_unavailable" };
   }
 }

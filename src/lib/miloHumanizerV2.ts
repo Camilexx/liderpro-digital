@@ -18,6 +18,52 @@
  */
 
 import type { AutomotiveVisionAnalysis } from "@/lib/miloVisionEngine";
+import type { InventoryStockRow } from "@/lib/inventoryStockCache";
+
+const HUMANIZER_SKU_EQUIVALENTS: Record<string, string[]> = {
+  "03042-HP": ["02742HPIS4", "42HPS4", "03065-HP", "03042-HP-I"],
+  "03042-HP-I": ["02742HPIS4", "03042-HP", "03065-HP"],
+  "02742HPIS4": ["03042-HP", "03042-HP-I", "42HPS4"],
+  "03065-HP": ["02724HPS4", "03042-HP", "03066-HP"],
+  "03024-HP-I": ["02724HPIS4", "02724HPS4", "03027-HP-I"],
+  "02724HPS4": ["03024-HP-I", "02724HPIS4", "03065-HP"],
+  "03027-HP": ["02727HPS4", "03027-HP-I", "03031-SHD"],
+  "03031-SHD": ["030N100-SHD-I", "03027-HP"],
+  "030N40-HP": ["030N40-HP-I", "030NS40-HP", "03042-HP"],
+};
+
+function resolveInStockSkuLocal(sku: string, stockMap?: Map<string, InventoryStockRow> | null): string {
+  if (!stockMap) return sku;
+  const clean = sku.toUpperCase();
+  const isAvail = (s: string) => {
+    const r = stockMap.get(s.toUpperCase());
+    if (!r) return true;
+    return r.status !== "OUT_OF_STOCK" && r.status !== "RETIRED" && Math.max(0, r.stockQty - r.reservedQty) > 0;
+  };
+  if (isAvail(clean)) return clean;
+  for (const alt of HUMANIZER_SKU_EQUIVALENTS[clean] || []) {
+    if (isAvail(alt)) return alt;
+  }
+  return clean;
+}
+
+function isStoreLocationInquiryLocal(rawText: string): boolean {
+  const norm = String(rawText || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (!norm.trim()) return false;
+  if (
+    /\b(mi\s+direccion(?:\s+de\s+envio)?\s*(?:es|:)|direccion\s+de\s+(?:envio|entrega)\s*(?:es|:)|enviar\s+a\s+(?:la\s+)?(?:calle|av\.?|avenida|sector|barrio|cdla|ciudadela)|despachar\s+a\s+(?:la\s+)?(?:calle|av\.?|avenida|sector))\b/.test(
+      norm
+    )
+  ) {
+    return false;
+  }
+  return /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda|agencia|punto\s+de\s+venta|bodega)|hay\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados|queda\s+el\s+local|tienen\s+(?:el\s+)?local|esta\s+su\s+local)|en\s+donde\s+(?:quedan|estan\s+ubicados)|cual\s+es\s+(?:su|la)\s+direccion(?:\s+del\s+local)?|ubicacion\s+del\s+local|sucursal\s+en\s+[a-z]|tienda\s+fisica\s+en|direccion\s+en\s+(?:santo\s+domingo|quito|guayaquil|cuenca|ambato|manta|portoviejo|esmeraldas|machala|ibarra|riobamba|loja|quevedo|milagro|babahoyo|latacunga))\b/.test(
+    norm
+  );
+}
 
 const LOCAL_COUNTER_RESERVATION_QUESTION =
   "¿Te lo dejo separado en mostrador de Vía al Carmen a tu nombre para hoy o mañana? Dime a qué hora aproximada pasas.";
@@ -220,6 +266,9 @@ const VEHICLE_PATTERNS: Array<{
   { rx: /\byaris\b/i, label: "Toyota Yaris", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\branger\b/i, label: "Ford Ranger", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bbt[\s-]?50\b/i, label: "Mazda BT-50", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bamarok\b/i, label: "Volkswagen Amarok", defaultFuel: "diesel", defaultLiters: 7 },
+  { rx: /\b(?:hyundai\s+)?h[\s-]?1\b/i, label: "Hyundai H-1", defaultFuel: "diesel", defaultLiters: 7 },
+  { rx: /\bmontero(?:\s+(?:sport|io|i\.?o\.?))?\b/i, label: "Mitsubishi Montero", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bcx[\s-]?5\b/i, label: "Mazda CX-5", defaultFuel: "gasolina", defaultLiters: 5 },
   { rx: /\bwim?gle\s*7\b/i, label: "Great Wall Wingle 7", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bpoer\b/i, label: "Great Wall Poer", defaultFuel: "diesel", defaultLiters: 5 },
@@ -344,7 +393,38 @@ export function normalizeVoiceAsrArtifacts(rawText: string): string {
     .replace(/\bdiez\s*(?:doble\s*ve|uve\s*doble|w)?\s*treinta\b/gi, "10W-30")
     .replace(/\bdiez\s*(?:doble\s*ve|uve\s*doble|w)?\s*cuarenta\b/gi, "10W-40")
     .replace(/\bveinte\s*(?:doble\s*ve|uve\s*doble|w)?\s*cincuenta\b/gi, "20W-50")
-    .replace(/\bochenta\s*(?:doble\s*ve|uve\s*doble|w)?\s*noventa\b/gi, "80W-90");
+    .replace(/\bochenta\s*(?:doble\s*ve|uve\s*doble|w)?\s*noventa\b/gi, "80W-90")
+    // Viscosidades dictadas sin la letra "W" (ej. `wa:****1840`: "MANNOL 1540" -> "MANNOL 15W-40")
+    .replace(
+      /\b(mannol|mobil|valvoline|amalie|aceite|lubricante|sint[eé]tico|semi\s*sint[eé]tico|mineral|gal[oó]n|litro|litros|caneca|combo|kit|viscosidad)\s+(1540|1040|1030|530|540|2050|8090|7590)\b/gi,
+      (_m, prefix: string, digits: string) => {
+        const map: Record<string, string> = {
+          "1540": "15W-40",
+          "1040": "10W-40",
+          "1030": "10W-30",
+          "530": "5W-30",
+          "540": "5W-40",
+          "2050": "20W-50",
+          "8090": "80W-90",
+          "7590": "75W-90",
+        };
+        return `${prefix} ${map[digits] || digits}`;
+      }
+    )
+    .replace(
+      /\b(1540|1040|1030|530|540|2050)\s+(mannol|mobil|valvoline|amalie|di[eé]sel|diesel|gasolina|gal[oó]n|litros?|canecas?)\b/gi,
+      (_m, digits: string, suffix: string) => {
+        const map: Record<string, string> = {
+          "1540": "15W-40",
+          "1040": "10W-40",
+          "1030": "10W-30",
+          "530": "5W-30",
+          "540": "5W-40",
+          "2050": "20W-50",
+        };
+        return `${map[digits] || digits} ${suffix}`;
+      }
+    );
   return out;
 }
 
@@ -1552,6 +1632,7 @@ export function runMiloHumanizerTurn(params: {
   imageCaption?: string | null;
   imageFilename?: string | null;
   visionAnalysis?: AutomotiveVisionAnalysis | null;
+  stockMap?: Map<string, InventoryStockRow> | null;
   nowMs?: number;
 }): HumanizerTurnResult {
   const nowMs = typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
@@ -1598,7 +1679,7 @@ export function runMiloHumanizerTurn(params: {
     }
   }
 
-  if (state.ad_tag && ["AD-A10", "AD-V13-BAT", "AD-V13-4X4"].includes(state.ad_tag)) {
+  if (state.ad_tag && ["AD-A10", "AD-V13-BAT", "AD-V13-4X4", "AD-B14", "AD-B10"].includes(state.ad_tag)) {
     state.wants_battery = true;
   }
   extractEntitiesIntoState(normalizedUserText, state, params.catalog, nowMs);
@@ -1807,19 +1888,31 @@ export function runMiloHumanizerTurn(params: {
         ? "¡Perfecto! En Pedernales tenemos entrega local gratis e instalación con chequeo de alternador sin costo en Vía al Carmen. ¿Me indicas marca, modelo y año de tu vehículo (o foto de tu batería actual) para pasarte el valor exacto?"
         : `¡Perfecto! A ${cityOnlyMatched} tenemos envío gratis asegurado (<48h) con factura electrónica SRI en todas nuestras baterías. ¿Me indicas marca, modelo y año de tu vehículo (o foto de tu batería actual) para pasarte el valor exacto?`;
   }
-  // 2A. Consulta de ubicación / fotos del local / factura o comprobante real (Protocolo Cotizar + Reservar Turno)
+  // 2A. Consulta de ubicación / sucursal en otra ciudad / fotos del local / factura SRI (`wa:****7520` fix!)
+  // Diferencia estrictamente "¿tienen local / dirección en Santo Domingo?" de "mi dirección de envío es..."
   else if (
-    state.order_lines.length === 0 &&
-    !normalizeViscosity(low) &&
-    !/\b(bater[ií]a|refrigerante|coolant|af12|g12|g11)\b/i.test(low) &&
-    /\b(fotos?\s+del\s+local|d[oó]nde\s+quedan|d[oó]nde\s+est[aá]n\s+ubicados|en\s+d[oó]nde\s+est[aá]n\s+ubicados|de\s+(?:qu[eé]|k)\s+parte\s+me\s+escribe|de\s+d[oó]nde\s+me\s+escribe|comprobante\s+real\s+del\s+pedido|dan\s+factura|emiten\s+factura)\b/i.test(
-      low
-    )
+    isStoreLocationInquiryLocal(normalizedUserText) ||
+    (state.order_lines.length === 0 &&
+      !normalizeViscosity(low) &&
+      !/\b(bater[ií]a|refrigerante|coolant|af12|g12|g11)\b/i.test(low) &&
+      /\b(fotos?\s+del\s+local|d[oó]nde\s+quedan|d[oó]nde\s+est[aá]n\s+ubicados|en\s+d[oó]nde\s+est[aá]n\s+ubicados|de\s+(?:qu[eé]|k)\s+parte\s+me\s+escribe|de\s+d[oó]nde\s+me\s+escribe|comprobante\s+real\s+del\s+pedido|dan\s+factura|emiten\s+factura)\b/i.test(
+        low
+      ))
   ) {
     intentTag = "info_confianza_local_sri";
-    if (state.quoted_total_usd !== null && state.quoted_total_usd > 0) {
+    const inquiredOtherCity = state.ciudad_entrega && !isPedernales ? state.ciudad_entrega : null;
+    if (inquiredOtherCity) {
+      const quoteNote =
+        state.quoted_total_usd !== null && state.quoted_total_usd > 0
+          ? ` Tu cotización sigue lista en $${state.quoted_total_usd.toFixed(2)} c/IVA.`
+          : "";
+      rawBubble =
+        `Nuestra única sede física y bodega central está en Vía al Carmen, Pedernales (frente a la gasolinera), ` +
+        `pero despachamos con envío nacional sin costo (<48h) a ${inquiredOtherCity} con factura electrónica SRI.${quoteNote} ` +
+        `¿Deseas coordinar tu envío a ${inquiredOtherCity}?`;
+    } else if (state.quoted_total_usd !== null && state.quoted_total_usd > 0) {
       rawBubble = isNational && !isPedernales
-        ? `Somos tienda física LíderPro en Pedernales (Vía al Carmen, frente a la gasolinera) y emitimos factura electrónica SRI. Tu cotización sigue lista en $${state.quoted_total_usd.toFixed(2)} c/IVA con envío gratis. ¿A qué ciudad despachamos?`
+        ? `Nuestra única sede física está en Vía al Carmen, Pedernales (frente a la gasolinera) y despachamos con envío nacional sin costo (<48h) y factura electrónica SRI. Tu cotización sigue lista en $${state.quoted_total_usd.toFixed(2)} c/IVA. ¿A qué ciudad despachamos?`
         : buildLocalCounterReservationReply({
             vehicleLabel: state.vehiculo_modelo,
             productLabel: "Tu cotización con factura SRI",
@@ -2047,9 +2140,10 @@ export function runMiloHumanizerTurn(params: {
       rawBubble = `No manejamos ${reqBrand}, pero tenemos stock original en MANNOL, Mobil, Amalie y Valvoline en ${visc} con factura SRI. ¿Qué marca y ciudad prefieres?`;
     }
   }
-  // 5B. Confirmación de compra / dirección / transferencia / total final en sesión activa (Casos #19 y #52 — CERO truncamiento y CERO guía falsa)
+  // 5B. Confirmación de compra / dirección / transferencia / total final en sesión activa (Casos #19 y #52 — CERO truncamiento, CERO guía falsa y CERO disparo en preguntas de sucursal!)
   else if (
     state.turn_count > 1 &&
+    !isStoreLocationInquiryLocal(normalizedUserText) &&
     (state.quoted_total_usd !== null || state.wants_battery || Boolean(state.vehiculo_modelo)) &&
     (/(emitimos\s+transferencia|hacemos\s+transferencia|pago\s+por\s+transferencia|pasamos\s+retirando|paso\s+retirando|confirmo\s+(?:el\s+)?pedido|procedemos|me\s+la\s+llevo|separam[eo]s|env[ií]amelo|m[aá]ndamelo)/i.test(
       low
@@ -2183,7 +2277,7 @@ export function runMiloHumanizerTurn(params: {
     const isCodeNS60 = state.battery_group_code === "NS60";
     const isCode66Ah = state.battery_group_code === "G66" || state.battery_amp_requested === 66;
 
-    const ecSku = isHighAmp100Plus
+    const rawEcSku = isHighAmp100Plus
       ? state.battery_group_code === "N100"
         ? "030N100-SHD-I"
         : "03031-SHD"
@@ -2200,7 +2294,7 @@ export function runMiloHumanizerTurn(params: {
       : isGroup24Requested
       ? "03024-HP-I"
       : "03042-HP";
-    const boSku = isHighAmp100Plus
+    const rawBoSku = isHighAmp100Plus
       ? "030N100-SHD-I"
       : isCodeN40
       ? "02742HPIS4"
@@ -2213,6 +2307,8 @@ export function runMiloHumanizerTurn(params: {
       : isGroup24Requested
       ? "02724HPS4"
       : "02742HPIS4";
+    const ecSku = resolveInStockSkuLocal(rawEcSku, params.stockMap);
+    const boSku = resolveInStockSkuLocal(rawBoSku, params.stockMap);
     const ecRow = skuMap.get(ecSku) || skuMap.get("03042-HP");
     const boRow = skuMap.get(boSku) || skuMap.get("02742HPIS4");
 
@@ -2649,11 +2745,19 @@ export function runMiloHumanizerTurn(params: {
   else if (
     state.turn_count === 1 &&
     state.ad_tag &&
-    ["AD-B10", "AD-B12", "AD-B06", "AD-B13", "AD-V13-BAT", "AD-V13-4X4", "AD-V13-5W30", "AD-V13-7L", "AD-A10", "AD-A16", "AD-A01"].includes(state.ad_tag) &&
+    ["AD-B14", "AD-B10", "AD-B12", "AD-B06", "AD-B13", "AD-V13-BAT", "AD-V13-4X4", "AD-V13-5W30", "AD-V13-7L", "AD-A10", "AD-A16", "AD-A01"].includes(state.ad_tag) &&
     !state.vehiculo_modelo
   ) {
     intentTag = `ad_hook_${state.ad_tag.toLowerCase()}`;
-    if (state.ad_tag === "AD-B10") {
+    if (state.ad_tag === "AD-B14") {
+      const shd31Row = skuMap.get("03031-SHD");
+      const shd31Base = shd31Row ? Math.round((Math.round((shd31Row.base_price_no_iva || shd31Row.quoted_pvp_iva / 1.15) * 100) * 70 * 115) / 10000) / 100 : 168.25;
+      const shd31Nat = priceWithPolicy(shd31Base, true, false).finalUsd;
+      skusUsed = ["03031-SHD"];
+      state.quoted_total_usd = shd31Nat;
+      rawBubble =
+        `Batería Ecuador 31 SHD 105Ah sale $${shd31Nat.toFixed(2)} c/IVA con ENVÍO GRATIS a todo Ecuador (<48h) y factura SRI (también tenemos línea HP en 50Ah, 62Ah, 65Ah y 85Ah). ¿Para qué marca, modelo, año y ciudad la buscas?`;
+    } else if (state.ad_tag === "AD-B10") {
       const ec27Row = skuMap.get("03027-HP");
       const bo27Row = skuMap.get("02727HPS4");
       const ec27Base = ec27Row ? Math.round((Math.round((ec27Row.base_price_no_iva || ec27Row.quoted_pvp_iva / 1.15) * 100) * 70 * 115) / 10000) / 100 : 146.97;
@@ -2765,8 +2869,21 @@ export function runMiloHumanizerTurn(params: {
           `o 10W-40 en $${p10.finalUsd.toFixed(2)} c/IVA ${shipNote}. ¿Cuántas necesitas y a qué ciudad?`;
       }
     } else {
-      // Compatibilidad estricta gasolina / híbrido vs diésel (jamás 15W-40 diésel a motor gasolina o híbrido!)
+      // Compatibilidad estricta gasolina / híbrido vs Pickups/SUV Diésel (`D-Max`, `Hilux`, `BT-50`, `Amarok`, `H-1`, `Montero Diesel`)
+      // PROHIBIDO recomendar `5W-30 5L` de gasolina a pickups/SUV diésel -> mapear siempre a Kit Diésel 7L (15W-40 / 10W-40 / 5W-40)!
+      const isPickupOrSuvDiesel =
+        state.tipo_motor_combustible === "diesel" &&
+        Boolean(
+          state.vehiculo_modelo &&
+            /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|amarok|h[-\s]?1|montero|ranger|frontier|l\s*200|fortuner|wingle)\b/i.test(
+              state.vehiculo_modelo
+            )
+        );
+      const userExplicitlyAsked5w30Tdi = /\b5\s*w\s*-?\s*30\b.*\btdi\b|\btdi\b.*\b5\s*w\s*-?\s*30\b|\bpoer\b/i.test(low);
       let visc = state.viscosidad;
+      if (isPickupOrSuvDiesel && visc === "5W-30" && !userExplicitlyAsked5w30Tdi) {
+        visc = null; // Purga 5W-30 heredado de anuncio gasolina (ej. AD-A16 / wa:****9013)
+      }
       if (!visc) {
         if (state.tipo_motor_combustible === "hibrido") {
           visc = "0W-20";
@@ -2774,7 +2891,7 @@ export function runMiloHumanizerTurn(params: {
           visc = /400[.,]?000/.test(low) ? "20W-50" : "5W-30";
         } else if (
           state.ad_tag === "AD-B06" ||
-          (state.tipo_motor_combustible === "diesel" && (state.vehiculo_anio ?? 2020) >= 2018)
+          (state.tipo_motor_combustible === "diesel" && (state.vehiculo_anio ?? 0) >= 2018)
         ) {
           visc = "5W-40";
         } else if (state.tipo_motor_combustible === "diesel") {
@@ -2787,6 +2904,9 @@ export function runMiloHumanizerTurn(params: {
       }
       if ((state.tipo_motor_combustible === "gasolina" || state.tipo_motor_combustible === "hibrido") && visc === "15W-40") {
         visc = "5W-30";
+      }
+      if (isPickupOrSuvDiesel && (!state.litros_totales || state.litros_totales < 7)) {
+        state.litros_totales = 7;
       }
 
       // Verificación honesta en los 426 SKUs: si la viscosidad pedida (ej. 0W-20) tiene 0 SKUs en bodega,
@@ -2942,6 +3062,8 @@ export function runMiloHumanizerTurn(params: {
           visc === "5W-30" &&
           (!state.litros_totales || state.litros_totales === 7)
             ? 5
+            : isPickupOrSuvDiesel
+            ? Math.max(7, state.litros_totales ?? 7)
             : state.litros_totales ?? baseLiters;
         const extraQty = Math.max(0, desiredLiters - baseLiters);
         const totalLiters = baseLiters + extraQty;

@@ -1,4 +1,4 @@
-# PUNTERO CONSTITUCIONAL — LIDERPRO DIGITAL / MILO V2.3 (#NEXUS-CARBON-5B · 2026-12-26)
+# PUNTERO CONSTITUCIONAL — LIDERPRO DIGITAL / MILO V2.3 (#NEXUS-CARBON-6 · 2026-12-26)
 - Constitucion global: `/opt/nexus/CONSTITUTION.md` · Estado vivo: `/opt/nexus/01-liderpro-pedernales/STATE.md`
 - **Super-Skills + Workflow:** `.agents/skills/01-liderpro-revenue-engine/SKILL.md` + `.agents/skills/00-fabrica-video-storytelling-soberana/SKILL.md` + `.agents/workflows/fabrica-video.md`
 - Silo exclusivo: `/opt/nexus/nexus-brain/02_LIDERPRO_PEDERNALES/{CANON_VERIFICADO,ANTIPATTERNS_PROHIBIDOS,STATE_HANDOFF}.md`

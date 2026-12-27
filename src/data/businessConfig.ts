@@ -121,7 +121,7 @@ export const BUSINESS_CONFIG: BusinessConfig = {
   slogan: "Distribuidor Autorizado Multimarca desde Pedernales para Todo el Ecuador.",
   heroHeadline: "Distribuidor Autorizado Multimarca para Tu Vehículo y Flota.",
   heroSubtitle:
-    "Baterías Ecuador, Bosch, Mannol, Motul, Mobil, Havoline, Castrol y Fram. Despacho inmediato mayorista y minorista desde nuestro Hub Central en Pedernales hacia las 24 provincias.",
+    "Baterías Ecuador HP, Bosch S4, Mannol, Motul, Mobil, Valvoline, Amalie y Filtros Advance. Despacho inmediato mayorista y minorista desde nuestro Hub Central en Pedernales hacia las 24 provincias.",
   supportingProposition:
     "Productos 100% originales con garantía de fábrica, facturación electrónica SRI y validación técnica por manual antes de enviar.",
   supportAvailability: {
@@ -148,7 +148,7 @@ export const BUSINESS_CONFIG: BusinessConfig = {
       hours: "Lunes a Sábado: 08:00 – 18:00",
       isStrategicHub: true,
       features: [
-        "Bodega matriz de Baterías Ecuador, Bosch, Mannol, Motul, Mobil, Havoline y Castrol",
+        "Bodega matriz de Baterías Ecuador HP, Bosch S4, Mannol, Motul, Mobil, Valvoline y Filtros Advance",
         "Despacho diario a nivel nacional según destino coordinado por WhatsApp",
         "Abastecimiento de canecas, tambores y Baterías Grupo 31 para camaroneras y flotas",
         "Diagnóstico eléctrico y facturación electrónica SRI inmediata",

@@ -25,6 +25,19 @@
 
 import crypto from "node:crypto";
 
+function isStoreLocationInquiryReact(rawText: string): boolean {
+  const norm = String(rawText || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (/\b(mi\s+direccion(?:\s+de\s+envio)?\s*(?:es|:)|direccion\s+de\s+(?:envio|entrega)\s*(?:es|:))\b/.test(norm)) {
+    return false;
+  }
+  return /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados)|direccion\s+del\s+local|sucursal\s+en\s+[a-z])\b/.test(
+    norm
+  );
+}
+
 export type ReactivationIntentStage =
   | "COLD_BOUNCE"
   | "WARM_PRODUCT_INTEREST"
@@ -43,6 +56,7 @@ export type ReactivationQueueStatus =
   | "SHADOW_PREVIEW"
   | "PENDING"
   | "PROCESSING"
+  | "PAUSED_HUMAN_TAKEOVER"
   | "DISPATCHED"
   | "CANCELLED_BY_EVENT"
   | "EXPIRED_FREE_WINDOW"
@@ -641,10 +655,20 @@ export function resolveVerifiedQuoteAndFocus(input: ConversationClassificationIn
   const assistantMsgs = input.messages.filter((m) => m.role === "assistant");
   const allUserNorm = userMsgs.map((m) => normalizePlainEs(m.content)).join(" || ");
 
+  // Guardia V3 Pickups/SUV Diésel (`wa:****9013`): D-Max, Hilux, BT-50, Amarok, H-1, Montero Diésel
+  // JAMÁS propagar Combo 5W-30 5L ($46.50 gasolina) en reactivaciones T1-T3 -> mapear a Kit Diésel 7L (15W-40 / 10W-40 + Filtro Advance).
+  const vehAndChatNorm = normalizePlainEs(`${vehRaw} ${allUserNorm}`);
+  const isPickupSuvModel = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|amarok|h[-\s]?1|montero)\b/.test(vehAndChatNorm);
+  const isExplicitGasoline = /\b(gasolina|2\.7)\b/.test(vehAndChatNorm);
+  const isExplicitDiesel =
+    /\b(diesel|disel|tdi|turbo\s*diesel)\b/.test(vehAndChatNorm) ||
+    /\b(amarok|h[-\s]?1)\b/.test(vehAndChatNorm);
+  const isDieselPickupOrSuv = isPickupSuvModel && isExplicitDiesel && !isExplicitGasoline;
+
   // 1. Detectar qué pidió realmente el CLIENTE (prioridad absoluta sobre fallbacks genéricos de Milo)
   const userAskedBattery = /\b(bateria|bosch|s4|27\s*hp|31\s*shd|amper|ah|\d{1,2}\s*placas|n40|arranque)\b/.test(allUserNorm);
   const userAskedCaneca20L = /\b(caneca|20l|20\s*litros)\b/.test(allUserNorm);
-  const userAskedDiesel7L = /\b(7l|7\s*litros|kit\s*4x4)\b/.test(allUserNorm);
+  const userAskedDiesel7L = /\b(7l|7\s*litros|kit\s*4x4)\b/.test(allUserNorm) || (isDieselPickupOrSuv && !userAskedBattery && !userAskedCaneca20L);
   const userAskedGearboxOil = /\b(caja\s+de\s+cambio|75w-?90|80w-?90|gl-?[45])\b/.test(allUserNorm);
   const userAskedOilOrFilter =
     userAskedGearboxOil ||
@@ -676,7 +700,7 @@ export function resolveVerifiedQuoteAndFocus(input: ConversationClassificationIn
       focusLabel = `la Caneca MANNOL 20L con Factura SRI${vehSuffix}`;
     } else if (userAskedDiesel7L) {
       focusCategory = "diesel_7l";
-      focusLabel = `el Kit 4x4 MANNOL 7 Litros + Filtro Advance${vehSuffix}`;
+      focusLabel = `el Kit Diésel 7L MANNOL (15W-40 / 10W-40) + Filtro Advance${vehSuffix}`;
     } else if (userAskedGearboxOil) {
       focusCategory = "combo_or_oil";
       focusLabel = `el aceite de caja de cambios${vehSuffix}`;
@@ -891,8 +915,21 @@ export function resolveVerifiedQuoteAndFocus(input: ConversationClassificationIn
     };
   }
 
+  // Guardia V3: si es pickup/SUV diésel (`wa:****9013` D-Max Diésel) y el turno previo arrastraba 5W-30 5L ($46.50 gasolina),
+  // bloquear el precio gasolina erróneo y mapear a Kit Diésel 7L (`COMBO-MANNOL-2A` 15W-40 / 10W-40 + Filtro Advance).
+  if (isDieselPickupOrSuv && !userAskedBattery && (turnPrice < 62 || /5w-?30/i.test(candidateTurn.content))) {
+    return {
+      label: `el Kit Diésel 7L MANNOL (15W-40 / 10W-40) + Filtro Advance${vehSuffix}`,
+      verifiedTotalUsd: null,
+      verifiedSkus: ["COMBO-MANNOL-2A"],
+      needsVehicleOrSpecConfirmation: false,
+      priceOmittedReason: "diesel_pickup_gasoline_5w30_blocked",
+      frictionHint: "checkout_close",
+    };
+  }
+
   // Alinear etiqueta exacta si es Combo 5L ($46.50) vs Kit 7L (>=$69.50)
-  if (dominantSkuCat === "combo_or_oil" && turnPrice < 62 && /7\s*litros/i.test(focusLabel)) {
+  if (dominantSkuCat === "combo_or_oil" && turnPrice < 62 && /7\s*litros|7l/i.test(focusLabel)) {
     focusLabel = `el Combo Alemán MANNOL + Filtro Advance${vehSuffix}`;
   }
 
@@ -1048,15 +1085,18 @@ export function classifyConversationForReactivation(
   }
 
   const takeoverUntilMs = input.humanTakeoverUntil ? Date.parse(input.humanTakeoverUntil) : Number.NaN;
-  const takeoverActive = Number.isFinite(takeoverUntilMs) && takeoverUntilMs > now.getTime();
-  if (input.needsHuman === true || takeoverActive) {
+  const hasTakeoverTs = Number.isFinite(takeoverUntilMs);
+  const takeoverActive = hasTakeoverTs && takeoverUntilMs > now.getTime();
+  // Si `humanTakeoverUntil` existía y YA venció (< now), auto-libera (erradica Zombie Mute Lock)
+  const needsHumanEffective = input.needsHuman === true && !(hasTakeoverTs && !takeoverActive);
+  if (needsHumanEffective || takeoverActive) {
     return {
       conversationId: input.conversationId,
       intentStage: "ESCALATED_TO_HUMAN",
       intentScore: 0,
       eligibleForReactivation: false,
-      isTerminalCancel: true,
-      reason: input.needsHuman ? "needs_human_active" : "human_takeover_active",
+      isTerminalCancel: !takeoverActive,
+      reason: takeoverActive ? "human_takeover_active" : "needs_human_active",
       detectedOptOutPhrase: null,
       ...baseFields,
     };
@@ -1108,15 +1148,17 @@ export function classifyConversationForReactivation(
   const cleanedJoined = cleanedUserTurns.filter(Boolean).join(" || ");
   const allUserNorm = userMsgs.map((m) => normalizePlainEs(m.content)).join(" || ");
 
+  const lastUserOnlyAskedLocation = Boolean(lastUserMsg && isStoreLocationInquiryReact(lastUserMsg.content));
   const hasExplicitCheckoutSignal =
-    input.salesStage === "cierre" ||
-    input.salesStage === "pedido_confirmado" ||
-    input.funnelStage === "pedido_confirmado" ||
-    Boolean(input.preOrderType) ||
-    input.awaitingPaymentOrder === true ||
-    /\b(numero\s+de\s+cuenta|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|cuenta\s+bancaria|datos\s+para\s+(?:transferir|pagar|depositar)|banco\s+pichincha|voy\s+a\s+transferir|ya\s+(?:le|te)\s+transfiero|ya\s+(?:le|te)\s+confirmo|confirmo\s+(?:el\s+)?pedido|me\s+lo\s+llevo|me\s+la\s+llevo|separamelo|separame|dejamelo\s+separado|apartamelo|apartame|paso\s+(?:hoy|manana|por\s+el\s+local|a\s+retirar|a\s+las\s+\d)|voy\s+(?:hoy|manana|para\s+alla|al\s+local)|retiro\s+en\s+(?:mostrador|local|tienda)|enviamelo|despachamelo|costo\s+de\s+envio|cuanto\s+(?:sale|cuesta|es)\s+el\s+envio|donde\s+estan\s+ubicados|direccion\s+del\s+local|un\s+local\s+en)\b/.test(
-      cleanedJoined
-    );
+    !lastUserOnlyAskedLocation &&
+    (input.salesStage === "cierre" ||
+      input.salesStage === "pedido_confirmado" ||
+      input.funnelStage === "pedido_confirmado" ||
+      Boolean(input.preOrderType) ||
+      input.awaitingPaymentOrder === true ||
+      /\b(numero\s+de\s+cuenta|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|cuenta\s+bancaria|datos\s+para\s+(?:transferir|pagar|depositar)|banco\s+pichincha|voy\s+a\s+transferir|ya\s+(?:le|te)\s+transfiero|ya\s+(?:le|te)\s+confirmo|confirmo\s+(?:el\s+)?pedido|me\s+lo\s+llevo|me\s+la\s+llevo|separamelo|separame|dejamelo\s+separado|apartamelo|apartame|paso\s+(?:hoy|manana|por\s+el\s+local|a\s+retirar|a\s+las\s+\d)|voy\s+(?:hoy|manana|para\s+alla|al\s+local)|retiro\s+en\s+(?:mostrador|local|tienda)|enviamelo|despachamelo|costo\s+de\s+envio|cuanto\s+(?:sale|cuesta|es)\s+el\s+envio)\b/.test(
+        cleanedJoined
+      ));
 
   const hasQuoteOrSku =
     verified.verifiedTotalUsd !== null ||

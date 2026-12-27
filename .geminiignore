@@ -1,15 +1,19 @@
-# NEXUS #NEXUS-CARBON-5B Passive Indexing & OpSec Shield — liderpro-digital
+# NEXUS #NEXUS-CARBON-6 Passive Indexing & OpSec Shield — liderpro-digital
 .secrets/**
 **/.secrets/**
+.env*
+**/.env*
 .env
 .env.*
 **/.env
 **/.env.*
 _restore_points/**
 **/_restore_points/**
+_quarantine_archive/**
 **/_quarantine_archive/**
 **/_quarantine_ai_banned/**
 **/vault_descartes_*/**
+vault/**
 social-organico/**
 .vercel/**
 **/*.parquet

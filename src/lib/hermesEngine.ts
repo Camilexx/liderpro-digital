@@ -41,10 +41,12 @@ import {
   flagCustomerHumanEscalation,
   getCustomer,
   getDbStorageMode,
+  getLiveInventoryStockMap60s,
   getRecentMessages,
   insertMessage,
   recordConversionEvent,
   upsertCustomer,
+  upsertStructuredOrderV3,
   type AdAttribution,
   type ChannelType,
   type CommercialState,
@@ -54,6 +56,11 @@ import {
   type OrderRecord,
   type VehicleProfile,
 } from "@/lib/hermesDb";
+import {
+  advanceCheckoutStateMachine,
+  createEmptyCheckoutDraft,
+} from "@/lib/miloCheckoutMachine";
+import { isPedernalesLocalCity } from "@/lib/miloLogisticsPolicy";
 import { getIndexedCatalogEntry } from "@/lib/miloCatalogIndex";
 import {
   createEmptyHumanizerState,
@@ -1024,10 +1031,11 @@ export async function generateHermesReply(
   const totalBudgetMs = Math.max(8000, options.timeoutMs ?? 11000);
   const storageMode = getDbStorageMode();
 
-  // 1. Cargar cliente y 30 mensajes recientes desde Neon Postgres
-  const [persistedCustomer, dbHistory] = await Promise.all([
+  // 1. Cargar cliente, 30 mensajes recientes y caché RAM 60s de stock bodega Pedernales en paralelo
+  const [persistedCustomer, dbHistory, stockMap] = await Promise.all([
     getCustomer(sessionId),
     getRecentMessages(sessionId, 30),
+    getLiveInventoryStockMap60s().catch(() => null),
   ]);
 
   // Fusión de contexto visual persistido (`lastMediaAnalysis`) para turnos de seguimiento ("¿tienen este?", "es para mi D-Max")
@@ -1129,6 +1137,7 @@ export async function generateHermesReply(
         lastMediaAnalysis: options.visionAnalysis
           ? toPersistedMediaAnalysis(options.visionAnalysis)
           : persistedCustomer.commercialState.lastMediaAnalysis ?? null,
+        checkoutDraft: persistedCustomer.commercialState.checkoutDraft ?? null,
         unmappedDiagnosticAttempts: Number(persistedCustomer.commercialState.unmappedDiagnosticAttempts || 0),
         preOrderType: persistedCustomer.commercialState.preOrderType ?? null,
       }
@@ -1142,6 +1151,7 @@ export async function generateHermesReply(
         escalationContext: null,
         humanizerState: null,
         lastMediaAnalysis: options.visionAnalysis ? toPersistedMediaAnalysis(options.visionAnalysis) : null,
+        checkoutDraft: null,
         unmappedDiagnosticAttempts: 0,
         preOrderType: null,
       };
@@ -1205,6 +1215,9 @@ export async function generateHermesReply(
     escalatedToHuman: false,
     escalationAlertPreview: null,
     sendLiveAlerts: shouldPersist,
+    turnCount: Math.max(1, Math.floor(effectiveHistory.length / 2) + 1),
+    lastUserMessage: rawCleanMessage,
+    stockMap,
     intentTag: bulkQuote ? "b2b_flota" : "general",
     toolsUsed: [],
   };
@@ -1249,11 +1262,20 @@ export async function generateHermesReply(
     { role: "user", content: cleanMessage },
   ];
 
-  // 3. Bucle Agéntico Multi-Herramienta (máximo 4 iteraciones)
+  // 3. Bucle Agéntico Multi-Herramienta (Fast-path determinista <8s para Vision de alta confianza >= 0.78)
   let finalReply = "";
   let usedModel = "milo-offline-fallback";
   let usedFallback = false;
-  const MAX_TOOL_ROUNDS = 3;
+  const skipLlmForHighConfVision = Boolean(
+    options.isImageAttachment &&
+      options.visionAnalysis &&
+      options.visionAnalysis.confidence >= 0.78 &&
+      !options.visionAnalysis.routeToPaymentVerification
+  );
+  const MAX_TOOL_ROUNDS = skipLlmForHighConfVision ? 0 : 3;
+  if (skipLlmForHighConfVision) {
+    usedModel = `milo-v3-vision-fastpath:${options.visionAnalysis?.provider || "vision"}`;
+  }
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const elapsed = Date.now() - startedAt;
@@ -1456,10 +1478,96 @@ export async function generateHermesReply(
     imageCaption: options.imageCaption,
     imageFilename: options.imageFilename,
     visionAnalysis: options.visionAnalysis ?? null,
+    stockMap,
   });
   toolCtx.commercialState.humanizerState = humanizerTurn.state;
   if (!toolCtx.city && humanizerTurn.state.ciudad_entrega) {
     toolCtx.city = humanizerTurn.state.ciudad_entrega;
+  }
+
+  // 5C. Máquina de Cierre Autónomo V3 (`ORDER_DRAFT -> PAYMENT_PENDING -> RECEIPT_UPLOADED -> READY_FOR_DISPATCH_OR_PICKUP`)
+  const checkoutQuotedTotal =
+    humanizerTurn.quotedTotalUsd ??
+    toolCtx.primaryRecommendedPriceUsd ??
+    prevState.checkoutDraft?.totalUsd ??
+    null;
+  const checkoutQuotedItems =
+    toolCtx.commercialState.cartItems.length > 0
+      ? toolCtx.commercialState.cartItems.map((i) => ({
+          sku: i.sku,
+          name: i.name,
+          qty: i.qty || 1,
+          unitPriceIva: i.unitPriceIva,
+        }))
+      : humanizerTurn.skusUsed.length > 0 && checkoutQuotedTotal
+      ? humanizerTurn.skusUsed.slice(0, 2).map((sku) => {
+          const row = (privatePricing as CatalogPricingRow[]).find((r) => r.sku.toUpperCase() === sku.toUpperCase());
+          return {
+            sku,
+            name: row?.name || sku,
+            qty: 1,
+            unitPriceIva: Number(checkoutQuotedTotal.toFixed(2)),
+          };
+        })
+      : prevState.checkoutDraft?.items ?? [];
+  const checkoutEval = advanceCheckoutStateMachine({
+    userText: rawCleanMessage,
+    draft: createEmptyCheckoutDraft(prevState.checkoutDraft),
+    quotedTotalUsd: checkoutQuotedTotal,
+    quotedItems: checkoutQuotedItems,
+    customerCity: toolCtx.city ?? humanizerTurn.state.ciudad_entrega ?? null,
+    customerName: toolCtx.customerName,
+    isPedernalesLocal: isPedernalesLocalCity(toolCtx.city ?? humanizerTurn.state.ciudad_entrega ?? null),
+    isBatteryOrder: Boolean(humanizerTurn.state.wants_battery),
+  });
+  toolCtx.commercialState.checkoutDraft = checkoutEval.nextDraft;
+
+  if (checkoutEval.handled && checkoutEval.reply) {
+    let checkoutReply = checkoutEval.reply;
+    if (checkoutEval.shouldCreateOrUpdateOrder && !toolCtx.createdOrder) {
+      const orderRec = await upsertStructuredOrderV3({
+        sessionId,
+        customerName: checkoutEval.nextDraft.sriLegalName ?? toolCtx.customerName,
+        phone: toolCtx.customerPhone ?? (sessionId.startsWith("wa:") ? sessionId.slice(3).replace(/\D/g, "") : null),
+        vehicle: toolCtx.activeVehicle,
+        itemsJson:
+          checkoutEval.nextDraft.items.length > 0
+            ? checkoutEval.nextDraft.items
+            : [
+                {
+                  sku: humanizerTurn.skusUsed[0] || "PEDIDO-MILO-V3",
+                  name: formatVehicleLabel(toolCtx.activeVehicle) || "Pedido Milo V3",
+                  qty: 1,
+                  unitPriceIva: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
+                },
+              ],
+        totalUsd: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
+        deliveryAddress: checkoutEval.orderDeliveryAddress,
+        paymentMethod: checkoutEval.orderPaymentMethod,
+        status: checkoutEval.readyForBankTransfer ? "awaiting_payment" : "pending_dispatch",
+        paymentStatus: checkoutEval.readyForBankTransfer ? "awaiting_receipt" : "not_applicable",
+        checkoutState: checkoutEval.nextDraft.state,
+        fulfillmentMode: checkoutEval.nextDraft.fulfillmentMode,
+        batteryTradeIn: checkoutEval.nextDraft.batteryTradeIn,
+        sriIdType: checkoutEval.nextDraft.sriIdType,
+        sriIdNumber: checkoutEval.nextDraft.sriIdNumber,
+        sriLegalName: checkoutEval.nextDraft.sriLegalName,
+        sriEmail: checkoutEval.nextDraft.sriEmail,
+        shippingCity: checkoutEval.nextDraft.shippingCity ?? toolCtx.city,
+        shippingReference: checkoutEval.nextDraft.shippingReference ?? checkoutEval.nextDraft.shippingAddress,
+        pickupEtaSlot: checkoutEval.nextDraft.pickupEtaSlot,
+        adId: effectiveAttribution.adId ?? null,
+        adTag: effectiveAttribution.adTag ?? null,
+        ctwaClid: effectiveAttribution.ctwaClid ?? null,
+      });
+      toolCtx.createdOrder = orderRec;
+      toolCtx.commercialState.checkoutDraft.orderId = orderRec.id;
+      toolCtx.commercialState.salesStage = "pedido_confirmado";
+      toolCtx.intentTag = "pedido_confirmado";
+      checkoutReply = checkoutReply.replace(/✅ Pedido (registrado|listo)/, `✅ *Pedido #LP-${orderRec.id}* $1`);
+    }
+    finalReply = checkoutReply;
+    usedModel = "milo-v3-checkout-machine";
   }
 
   // Si la respuesta LLM falla, excede límite, reinicia sesión, confunde amperaje/Pedernales o tiene tono robótico/fuga,
@@ -1514,6 +1622,7 @@ export async function generateHermesReply(
     (/\b(?:solo\s+)?(?:un\s+|1\s+|el\s+)?gal[oó]n\b|\bgarrafa\b|\btdi\b|\bno\s+quiero\s+el/i.test(cleanMessage) ||
       /\bgal[oó]n\s*\(\s*1\s*l/i.test(finalReply));
   const llmViolatesHumanizer =
+    !checkoutEval.handled && (
     (!humanizerIsGeneric && Boolean(options.isImageAttachment)) ||
     Boolean(humanizerTurn.urgentLocalPedernales) ||
     !finalReply ||
@@ -1559,7 +1668,7 @@ export async function generateHermesReply(
     ((humanizerTurn.state.tipo_motor_combustible === "gasolina" ||
       humanizerTurn.state.tipo_motor_combustible === "hibrido" ||
       humanizerTurn.state.tipo_motor_combustible === "moto_4t") &&
-      /\b15w[\s-]?40\b/i.test(finalReply));
+      /\b15w[\s-]?40\b/i.test(finalReply)));
 
   let replyBubbles: string[];
   if (llmViolatesHumanizer) {

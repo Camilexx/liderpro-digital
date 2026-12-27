@@ -1,12 +1,16 @@
 /**
- * MILO VISION ENGINE V2 — Motor Multimodal Automotriz en 2 Etapas (WhatsApp Cloud API).
+ * MILO VISION ENGINE V3.1 — Motor Multimodal Automotriz Frontier (WhatsApp Cloud API).
  *
  * - Descarga binaria íntegra en alta resolución desde Meta Graph API (`GET /{media_id}` -> `GET {url}` Bearer)
- *   con soporte `image/jpeg`, `image/png`, `image/webp` y captura obligatoria de `image.caption`.
- * - Extractor estructurado de 7 categorías automotrices con cruce directo contra `privatePricing.server.json`
- *   y `src/data/vehicles.ts` (100% HP/SHD en baterías, 0 FE, 0 alucinaciones de 5W-40).
- * - Persistencia de contexto visual en sesión (`PersistedMediaAnalysis` -> `CommercialState.lastMediaAnalysis`)
- *   y fusión multi-turno (`fuseVisualContextIntoTurn`) cuando el cliente envía foto y 2–10s después escribe.
+ *   con soporte `image/jpeg`, `image/png`, `image/webp` y `application/pdf` nativo.
+ * - Cerebro Primario Frontier Vision: Google Gemini (`gemini-3-flash-preview` verificado live, override vía
+ *   `MILO_VISION_PRIMARY_MODEL` -> respaldo `gemini-2.5-flash`) con `mediaResolution: "MEDIA_RESOLUTION_HIGH"`
+ *   y razonamiento visual dinámico (`thinkingBudget: 1024` en repuestos/PDFs, `2048` en comprobantes/etiquetas difíciles).
+ *   Retirados definitivamente: `thinkingBudget: 0`, `gemini-2.5-flash-lite`, `gpt-4o-mini` y `nemotron-vl`.
+ * - Respaldo Flagship + Doble Juez en Pagos (`>$80` USD o `confidence < 0.88` o `tamperWarning`):
+ *   Anthropic (`claude-sonnet-4-5` / `claude-opus-4-5`) -> OpenAI (`gpt-4.1` / `gpt-4o`) -> juez cruzado Gemini 2.5 Flash.
+ * - Protocolo de Razonamiento Espacial Automotriz (orientación de cámara 0° vs 180° desde el parachoques antes de
+ *   deducir polaridad +D/+I, borne JIS/SAE/DIN-LN, tecnología AGM/EFB/Calcio HP/SHD y cruce real contra `inventory_stock`).
  *
  * Sin dependencias de Next.js: 100% testeable directamente con `node --test`.
  */
@@ -93,6 +97,47 @@ export interface VisionCatalogRow {
   retail_hidden?: boolean;
 }
 
+export const MILO_VISION_V31_CONFIG = {
+  version: "MILO_VISION_V3_1",
+  defaultPrimaryModel: "gemini-3-flash-preview",
+  defaultFallbackModel: "gemini-2.5-flash",
+  defaultAnthropicModel: "claude-sonnet-4-5",
+  defaultOpenAiModel: "gpt-4.1",
+  mediaResolution: "MEDIA_RESOLUTION_HIGH" as const,
+  thinkingBudgetStandard: 1024,
+  thinkingBudgetComplex: 2048,
+  dualJudgeAmountThresholdUsd: 80,
+  dualJudgeConfidenceFloor: 0.88,
+  retiredModelsRemoved: [
+    "thinkingBudget:0",
+    "gpt-4o-mini",
+    "nemotron-vl",
+    "gemini-2.5-flash-lite",
+  ] as const,
+};
+
+export interface VisionDualJudgeVerdict {
+  triggered: boolean;
+  triggerReason: string | null;
+  primaryProvider: string;
+  secondaryProvider: string | null;
+  agreed: boolean;
+  discrepancies: string[];
+  secondaryAmountUsd?: number | null;
+  secondaryAcctLast4?: string | null;
+  secondaryReference?: string | null;
+  secondaryConfidence?: number | null;
+}
+
+export type BatteryCameraOrientation =
+  | "0_DEG_FRONT_LABEL"
+  | "180_DEG_BUMPER_INVERTED"
+  | "TOP_DOWN"
+  | "SIDE_ANGLE"
+  | "UNKNOWN";
+
+export type BatteryTechnologyType = "AGM" | "EFB" | "CALCIUM_HP" | "SHD" | "UNKNOWN";
+
 export interface VisionExtractedFields {
   brand?: string | null;
   productName?: string | null;
@@ -105,7 +150,10 @@ export interface VisionExtractedFields {
   batteryAh?: number | null;
   batteryCca?: number | null;
   batteryPolarity?: "I" | "D" | null;
-  terminalType?: "STD" | "THIN_JIS" | "STUD" | null;
+  terminalType?: "STD" | "STD_SAE" | "THIN_JIS" | "DIN_LN_RECESSED" | "STUD" | null;
+  batteryTechnology?: BatteryTechnologyType | null;
+  cameraOrientation?: BatteryCameraOrientation | null;
+  spatialReasoningNote?: string | null;
   physicalState?: "OK" | "SULFATED" | "SWOLLEN" | "LEAKING" | "UNKNOWN" | null;
   voltageSystem?: "12V" | "24V_PAIR" | null;
   vehicleMake?: string | null;
@@ -121,6 +169,7 @@ export interface VisionExtractedFields {
   receiptAmountUsd?: number | null;
   receiptReference?: string | null;
   tamperWarning?: boolean;
+  dualJudge?: VisionDualJudgeVerdict | null;
   blurrySubjectHint?: string | null;
   missingVisualDetail?: string | null;
 }
@@ -338,12 +387,12 @@ export async function downloadMetaWhatsAppMediaHighRes(
   }
 }
 
-const STRUCTURED_VISION_PROMPT = `Eres el motor de visión OCR automotriz de LíderPro Pedernales (Ecuador).
-Analiza la imagen (y el caption del cliente si existe) y devuelve EXCLUSIVAMENTE un objeto JSON válido sin markdown con esta estructura exacta:
+export const STRUCTURED_VISION_PROMPT = `Eres el motor Frontier Vision Automotriz y Auditor Forense de Pagos de LíderPro Pedernales (Ecuador).
+Analiza la imagen o PDF en ALTA RESOLUCIÓN (junto con el caption del cliente si existe) y devuelve EXCLUSIVAMENTE un objeto JSON válido sin markdown con esta estructura exacta:
 {
   "category": "LUBRICANT_OR_FLUID" | "FILTER_OR_PART_CODE" | "BATTERY_UNDER_HOOD" | "ECUADOR_ANT_MATRICULA" | "VEHICLE_OR_DASHBOARD" | "PAYMENT_RECEIPT" | "LOW_CLARITY_NEEDS_GUIDED_RETRY",
   "confidence": 0.0-1.0,
-  "summary": "resumen técnico breve en español (máx 18 palabras)",
+  "summary": "resumen técnico breve en español (máx 22 palabras)",
   "extracted": {
     "brand": string|null,
     "productName": string|null,
@@ -352,11 +401,14 @@ Analiza la imagen (y el caption del cliente si existe) y devuelve EXCLUSIVAMENTE
     "fuelType": "gasolina"|"diesel"|"moto_2t"|"moto_4t"|"hidraulico"|"refrigerante"|"transmision"|null,
     "presentation": "1L"|"4L"|"5L"|"20L"|string|null,
     "partCodes": string[],
-    "batteryGroup": "24"|"27"|"31"|"34"|"42"|"48"|"65"|"N40"|"NS40"|"NS60"|"N100"|string|null,
+    "batteryGroup": "24"|"27"|"31"|"34"|"42"|"48"|"65"|"N40"|"NS40"|"NS60"|"N100"|"LN2"|"LN3"|string|null,
     "batteryAh": number|null,
     "batteryCca": number|null,
     "batteryPolarity": "I"|"D"|null,
-    "terminalType": "STD"|"THIN_JIS"|"STUD"|null,
+    "terminalType": "STD_SAE"|"THIN_JIS"|"DIN_LN_RECESSED"|"STUD"|null,
+    "batteryTechnology": "AGM"|"EFB"|"CALCIUM_HP"|"SHD"|"UNKNOWN",
+    "cameraOrientation": "0_DEG_FRONT_LABEL"|"180_DEG_BUMPER_INVERTED"|"TOP_DOWN"|"SIDE_ANGLE"|"UNKNOWN",
+    "spatialReasoningNote": string|null,
     "physicalState": "OK"|"SULFATED"|"SWOLLEN"|"LEAKING"|"UNKNOWN",
     "voltageSystem": "12V"|"24V_PAIR",
     "vehicleMake": string|null,
@@ -376,14 +428,47 @@ Analiza la imagen (y el caption del cliente si existe) y devuelve EXCLUSIVAMENTE
     "missingVisualDetail": string|null
   }
 }
-REGLAS ESTRICTAS:
-1. Si es captura/foto/PDF de transferencia o depósito bancario (Pichincha, Pacífico, Guayaquil, Produbanco, Deuna, comprobante), usa "PAYMENT_RECEIPT" y extrae bankName (banco origen), bankDestination, destinationAcctLast4 (últimos 4 dígitos cuenta destino, ej. "0525"), beneficiaryNameVisible, receiptAmountUsd, receiptReference (número de comprobante/documento), txDatetimeRaw (fecha/hora exacta visible) y tamperWarning (true solo si ves edición burda/recorte sospechoso).
-2. Si es matrícula vehicular de Ecuador (ANT / especie de matrícula), usa "ECUADOR_ANT_MATRICULA" y extrae marca, modelo, año, cilindraje y combustible.
-3. Si es filtro de aceite/aire/combustible o caja con código estampado (ej. AA-10891, 080AO-2841, 90915-YZZD1, LF16015, PH3593A), usa "FILTER_OR_PART_CODE" y lista TODOS los códigos legibles en partCodes.
-4. Si es batería bajo capó o etiqueta de batería, usa "BATTERY_UNDER_HOOD" y extrae grupo BCI/JIS, Ah, CCA y polaridad (I/D).
-5. Si es aceite, refrigerante (G11/G12+/AF12+/AG13), hidráulico ISO 68, grasa o aditivo, usa "LUBRICANT_OR_FLUID" y extrae marca, viscosidad/especificación, norma (API SP/CK-4/CI-4/JASO FD/MA2), combustible y presentación (1L/4L/5L/20L).
-6. Si es foto del vehículo exterior o tablero con testigo encendido, usa "VEHICLE_OR_DASHBOARD".
-7. Si la imagen está borrosa, oscura, muy lejos o no se lee el código/viscosidad clave, usa "LOW_CLARITY_NEEDS_GUIDED_RETRY" e indica blurrySubjectHint y missingVisualDetail. JAMÁS inventes códigos ni viscosidades no visibles.`;
+
+PROTOCOLO OBLIGATORIO DE RAZONAMIENTO ESPACIAL AUTOMOTRIZ (BATERÍAS):
+Antes de emitir "batteryPolarity" ("D" = Positivo Derecho, "I" = Positivo Izquierdo), DEBES razonar paso a paso la orientación real de la cámara:
+- Paso 1 (Orientación de cámara): Verifica si las letras de la etiqueta frontal y/o los símbolos "+" / "-" están al derecho ("0_DEG_FRONT_LABEL", cámara frente a la etiqueta) o si la foto fue tomada desde el parachoques delantero mirando hacia el motor con la etiqueta invertida/de cabeza ("180_DEG_BUMPER_INVERTED").
+- Paso 2 (Regla geométrica estándar BCI/JIS): La polaridad oficial SIEMPRE se define mirando la batería con la etiqueta frontal al derecho y los bornes en el borde MÁS CERCANO al observador (o rotando mentalmente la imagen 180° hasta dejar la etiqueta al derecho y los bornes abajo/al frente).
+  * Si la foto está invertida 180° ("180_DEG_BUMPER_INVERTED": texto de cabeza, bornes en el borde superior de la foto): el lado IZQUIERDO de la foto corresponde al lado DERECHO ("D") de la batería al derecho, y el lado DERECHO de la foto corresponde al lado IZQUIERDO ("I")!
+  * Ejemplo crítico: Si el texto está de cabeza (180°) y ves el borne positivo "+" rojo en la esquina superior izquierda de la foto, al girar mentalmente 180° queda en la esquina inferior DERECHA -> "batteryPolarity": "D"!
+  * Anota tu deducción en "spatialReasoningNote" (ej. "Foto invertida 180° desde parachoques; + rojo arriba-izquierda en foto => + Derecho al frente de etiqueta").
+- Paso 3 (Tipo de borne/caja): Distingue "THIN_JIS" (poste delgado/alto asiático NS40/N40/NS60), "STD_SAE" (poste grueso estándar americano/BCI 24/27/34/42/65), "DIN_LN_RECESSED" (caja europea DIN/LN con bornes hundidos a ras de tapa) o "STUD" (bornes de tornillo/tuerca Grupo 31 SHD).
+- Paso 4 (Tecnología): Identifica "AGM" o "EFB" (Start-Stop, vehículos modernos/europeos), "SHD" (servicio pesado camiones/diésel 31 SHD / N100) o "CALCIUM_HP" (calcio High Power estándar Ecuador HP / Bosch S4).
+- Paso 5 (Código grabado/amperaje): Lee el código exacto de grupo, amperios-hora (Ah) y CCA grabados en la tapa o etiqueta.
+
+REGLAS ESTRICTAS POR CATEGORÍA:
+1. PAYMENT_RECEIPT: Captura, foto o PDF de transferencia/depósito bancario (Banco Pichincha, Pacífico, Guayaquil, Produbanco, Deuna, comprobante). Extrae con precisión forense: bankName (banco origen), bankDestination (banco destino), destinationAcctLast4 (últimos 4 dígitos cuenta destino, ej. "0525"), beneficiaryNameVisible (ej. "ADRIAN MOSQUERA"), receiptAmountUsd (número decimal exacto), receiptReference (número de comprobante/documento/operación), txDatetimeRaw (fecha y hora exacta visible) y tamperWarning (true si detectas fuentes inconsistentes, recorte burdo, alineación adulterada o alteración digital).
+2. ECUADOR_ANT_MATRICULA: Especie/matrícula vehicular ANT de Ecuador. Extrae marca, modelo, año, cilindraje y combustible.
+3. FILTER_OR_PART_CODE: Filtro de aceite/aire/combustible o caja con código estampado (ej. AA-10891, 080AO-2841, 90915-YZZD1, LF16015, PH3593A). Lista TODOS los códigos legibles en partCodes.
+4. BATTERY_UNDER_HOOD: Batería bajo capó o etiqueta de batería. Aplica el Protocolo de Razonamiento Espacial completo.
+5. LUBRICANT_OR_FLUID: Aceite de motor/transmisión, refrigerante (G11/G12+/AF12+/AG13), hidráulico ISO 68, grasa o aditivo. Extrae marca exacta, viscosidad (15W-40, 10W-40, 5W-30, etc.), norma exacta (API SP/CK-4/CI-4/ACEA E7/JASO FD/MA2), combustible (diesel/gasolina/moto_4t/moto_2t) y presentación (1L/4L/5L/20L).
+6. VEHICLE_OR_DASHBOARD: Exterior del vehículo o tablero con testigo encendido.
+7. LOW_CLARITY_NEEDS_GUIDED_RETRY: Si está borrosa, oscura o no se lee el código/viscosidad clave, indica blurrySubjectHint y missingVisualDetail. JAMÁS inventes códigos, montos, referencias ni viscosidades no visibles.`;
+
+const DUAL_JUDGE_PAYMENT_PROMPT = `Eres el SEGUNDO JUEZ FORENSE INDEPENDIENTE de Caja de LíderPro Pedernales (Ecuador).
+Tu misión es auditar con máximo escepticismo este comprobante de pago (imagen o PDF) para prevenir fraude o errores de lectura.
+Cuenta oficial esperada: Banco Pichincha, últimos 4 dígitos "0525", titular "ADRIAN MOSQUERA".
+Devuelve EXCLUSIVAMENTE un objeto JSON válido sin markdown:
+{
+  "category": "PAYMENT_RECEIPT" | "LOW_CLARITY_NEEDS_GUIDED_RETRY",
+  "confidence": 0.0-1.0,
+  "summary": "veredicto forense breve",
+  "extracted": {
+    "bankName": string|null,
+    "bankDestination": string|null,
+    "destinationAcctLast4": string|null,
+    "beneficiaryNameVisible": string|null,
+    "txDatetimeRaw": string|null,
+    "receiptAmountUsd": number|null,
+    "receiptReference": string|null,
+    "tamperWarning": boolean
+  }
+}
+REGLAS: Lee cada dígito del monto, número de comprobante y los últimos 4 dígitos de la cuenta destino directamente de la imagen/PDF. Si ves edición de fuente, borrones en el monto/fecha o discrepancia de alineación, marca tamperWarning: true. JAMÁS adivines dígitos ilegibles.`;
 
 function parseStructuredVisionJson(rawText: string, provider: string): RawVisionModelPayload | null {
   const trimmed = (rawText || "").trim();
@@ -425,9 +510,30 @@ function parseStructuredVisionJson(rawText: string, provider: string): RawVision
       batteryCca: Number.isFinite(Number(ext.batteryCca)) && Number(ext.batteryCca) > 0 ? Number(ext.batteryCca) : null,
       batteryPolarity: ext.batteryPolarity === "I" || ext.batteryPolarity === "D" ? ext.batteryPolarity : null,
       terminalType:
-        ext.terminalType === "STD" || ext.terminalType === "THIN_JIS" || ext.terminalType === "STUD"
+        ext.terminalType === "STD" ||
+        ext.terminalType === "STD_SAE" ||
+        ext.terminalType === "THIN_JIS" ||
+        ext.terminalType === "DIN_LN_RECESSED" ||
+        ext.terminalType === "STUD"
           ? ext.terminalType
           : null,
+      batteryTechnology:
+        ext.batteryTechnology === "AGM" ||
+        ext.batteryTechnology === "EFB" ||
+        ext.batteryTechnology === "CALCIUM_HP" ||
+        ext.batteryTechnology === "SHD" ||
+        ext.batteryTechnology === "UNKNOWN"
+          ? ext.batteryTechnology
+          : "UNKNOWN",
+      cameraOrientation:
+        ext.cameraOrientation === "0_DEG_FRONT_LABEL" ||
+        ext.cameraOrientation === "180_DEG_BUMPER_INVERTED" ||
+        ext.cameraOrientation === "TOP_DOWN" ||
+        ext.cameraOrientation === "SIDE_ANGLE" ||
+        ext.cameraOrientation === "UNKNOWN"
+          ? ext.cameraOrientation
+          : "UNKNOWN",
+      spatialReasoningNote: ext.spatialReasoningNote ? String(ext.spatialReasoningNote).trim().slice(0, 240) : null,
       physicalState:
         ext.physicalState === "OK" ||
         ext.physicalState === "SULFATED" ||
@@ -467,16 +573,211 @@ function parseStructuredVisionJson(rawText: string, provider: string): RawVision
   }
 }
 
+function isUsableVisionApiKey(val: string | undefined, requiredPrefix?: string): boolean {
+  const clean = (val || "").trim();
+  if (!clean || clean.length < 16) return false;
+  if (/your_|placeholder|changeme|example/i.test(clean)) return false;
+  if (requiredPrefix && !clean.startsWith(requiredPrefix)) return false;
+  return true;
+}
+
+export function getMiloVisionRuntimeConfig() {
+  const geminiConfigured = isUsableVisionApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
+  const anthropicConfigured = isUsableVisionApiKey(process.env.ANTHROPIC_API_KEY, "sk-ant-");
+  const openaiConfigured = isUsableVisionApiKey(process.env.OPENAI_API_KEY, "sk-");
+
+  const primaryModel = (
+    process.env.MILO_VISION_PRIMARY_MODEL || MILO_VISION_V31_CONFIG.defaultPrimaryModel
+  ).trim();
+  const fallbackModel = (
+    process.env.MILO_VISION_FALLBACK_MODEL || MILO_VISION_V31_CONFIG.defaultFallbackModel
+  ).trim();
+  const anthropicModel = (
+    process.env.MILO_VISION_ANTHROPIC_MODEL || MILO_VISION_V31_CONFIG.defaultAnthropicModel
+  ).trim();
+  const openaiModelRaw = (
+    process.env.MILO_VISION_OPENAI_MODEL || MILO_VISION_V31_CONFIG.defaultOpenAiModel
+  ).trim();
+  const openaiModel = /mini/i.test(openaiModelRaw) ? MILO_VISION_V31_CONFIG.defaultOpenAiModel : openaiModelRaw;
+
+  const secondaryJudgeProvider = anthropicConfigured
+    ? `anthropic:${anthropicModel}`
+    : openaiConfigured
+    ? `openai:${openaiModel}`
+    : geminiConfigured
+    ? `gemini:${primaryModel === fallbackModel ? MILO_VISION_V31_CONFIG.defaultFallbackModel : fallbackModel}`
+    : "none";
+
+  return {
+    version: MILO_VISION_V31_CONFIG.version,
+    primaryModel,
+    fallbackModel,
+    anthropicModel,
+    openaiModel,
+    mediaResolution: MILO_VISION_V31_CONFIG.mediaResolution,
+    thinkingBudgetStandard: MILO_VISION_V31_CONFIG.thinkingBudgetStandard,
+    thinkingBudgetComplex: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
+    dualJudgeAmountThresholdUsd: MILO_VISION_V31_CONFIG.dualJudgeAmountThresholdUsd,
+    dualJudgeConfidenceFloor: MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor,
+    secondaryJudgeProvider,
+    retiredModelsRemoved: [...MILO_VISION_V31_CONFIG.retiredModelsRemoved],
+    providersConfigured: {
+      gemini: geminiConfigured,
+      anthropic: anthropicConfigured,
+      openai: openaiConfigured,
+    },
+  };
+}
+
+export function resolveVisionThinkingBudget(params: {
+  mimeType?: string;
+  caption?: string;
+  filename?: string;
+  hasPendingPaymentOrder?: boolean;
+  isComplexRetry?: boolean;
+}): number {
+  if (params.isComplexRetry || params.hasPendingPaymentOrder) {
+    return MILO_VISION_V31_CONFIG.thinkingBudgetComplex;
+  }
+  const lowMime = (params.mimeType || "").toLowerCase();
+  const cueText = normalizeAscii(`${params.caption || ""} ${params.filename || ""}`);
+  if (
+    lowMime.includes("pdf") ||
+    /\b(comprobante|transferencia|deposito|pichincha|pacifico|guayaquil|produbanco|deuna|baucher|voucher|pago|recibo|invertid|borros|etiqueta)\b/i.test(
+      cueText
+    )
+  ) {
+    return MILO_VISION_V31_CONFIG.thinkingBudgetComplex;
+  }
+  return MILO_VISION_V31_CONFIG.thinkingBudgetStandard;
+}
+
+export function shouldTriggerPaymentDualJudge(payload: RawVisionModelPayload): {
+  trigger: boolean;
+  reason: string | null;
+} {
+  if (payload.category !== "PAYMENT_RECEIPT") {
+    return { trigger: false, reason: null };
+  }
+  const amt = payload.extracted?.receiptAmountUsd ?? 0;
+  if (amt > MILO_VISION_V31_CONFIG.dualJudgeAmountThresholdUsd) {
+    return { trigger: true, reason: `high_value_gt_${MILO_VISION_V31_CONFIG.dualJudgeAmountThresholdUsd}_usd` };
+  }
+  if ((payload.confidence ?? 0) < MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor) {
+    return { trigger: true, reason: `low_confidence_lt_${MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor}` };
+  }
+  if (payload.extracted?.tamperWarning === true) {
+    return { trigger: true, reason: "tamper_warning_flagged" };
+  }
+  return { trigger: false, reason: null };
+}
+
+export function reconcilePaymentDualJudge(params: {
+  primary: RawVisionModelPayload;
+  secondary: RawVisionModelPayload | null;
+  triggerReason: string;
+}): RawVisionModelPayload {
+  const { primary, secondary, triggerReason } = params;
+  const primaryProvider = primary.provider || "gemini:primary";
+  if (!secondary) {
+    return {
+      ...primary,
+      extracted: {
+        ...primary.extracted,
+        dualJudge: {
+          triggered: true,
+          triggerReason,
+          primaryProvider,
+          secondaryProvider: null,
+          agreed: false,
+          discrepancies: ["secondary_judge_unavailable"],
+        },
+      },
+    };
+  }
+
+  const discrepancies: string[] = [];
+  const pExt = primary.extracted || {};
+  const sExt = secondary.extracted || {};
+
+  if (
+    typeof pExt.receiptAmountUsd === "number" &&
+    typeof sExt.receiptAmountUsd === "number" &&
+    Math.abs(pExt.receiptAmountUsd - sExt.receiptAmountUsd) > 0.05
+  ) {
+    discrepancies.push(
+      `amount_mismatch:${pExt.receiptAmountUsd.toFixed(2)}_vs_${sExt.receiptAmountUsd.toFixed(2)}`
+    );
+  }
+  if (
+    pExt.destinationAcctLast4 &&
+    sExt.destinationAcctLast4 &&
+    pExt.destinationAcctLast4 !== sExt.destinationAcctLast4
+  ) {
+    discrepancies.push(`acct_last4_mismatch:${pExt.destinationAcctLast4}_vs_${sExt.destinationAcctLast4}`);
+  }
+  const pRefNorm = normalizePartCode(pExt.receiptReference || "");
+  const sRefNorm = normalizePartCode(sExt.receiptReference || "");
+  if (pRefNorm.length >= 4 && sRefNorm.length >= 4 && pRefNorm !== sRefNorm) {
+    discrepancies.push(`ref_mismatch:${pExt.receiptReference}_vs_${sExt.receiptReference}`);
+  }
+  if (sExt.tamperWarning && !pExt.tamperWarning) {
+    discrepancies.push("secondary_judge_tamper_warning");
+  }
+
+  const agreed = discrepancies.length === 0;
+  const mergedExtracted: VisionExtractedFields = {
+    ...pExt,
+    bankName: pExt.bankName || sExt.bankName || null,
+    bankDestination: pExt.bankDestination || sExt.bankDestination || null,
+    destinationAcctLast4: pExt.destinationAcctLast4 || sExt.destinationAcctLast4 || null,
+    beneficiaryNameVisible: pExt.beneficiaryNameVisible || sExt.beneficiaryNameVisible || null,
+    txDatetimeRaw: pExt.txDatetimeRaw || sExt.txDatetimeRaw || null,
+    receiptAmountUsd: pExt.receiptAmountUsd ?? sExt.receiptAmountUsd ?? null,
+    receiptReference: pExt.receiptReference || sExt.receiptReference || null,
+    tamperWarning: Boolean(pExt.tamperWarning || sExt.tamperWarning || !agreed),
+    dualJudge: {
+      triggered: true,
+      triggerReason,
+      primaryProvider,
+      secondaryProvider: secondary.provider || "secondary_judge",
+      agreed,
+      discrepancies,
+      secondaryAmountUsd: sExt.receiptAmountUsd ?? null,
+      secondaryAcctLast4: sExt.destinationAcctLast4 ?? null,
+      secondaryReference: sExt.receiptReference ?? null,
+      secondaryConfidence: secondary.confidence ?? null,
+    },
+  };
+
+  return {
+    ...primary,
+    confidence: agreed
+      ? Math.max(primary.confidence, Math.min(0.99, (primary.confidence + secondary.confidence) / 2))
+      : Math.min(primary.confidence, 0.72),
+    extracted: mergedExtracted,
+  };
+}
+
 async function callGeminiVisionExtractor(params: {
   apiKey: string;
   model: string;
   base64: string;
   mimeType: string;
   caption?: string;
+  thinkingBudget: number;
+  systemPrompt?: string;
+  timeoutMs?: number;
 }): Promise<RawVisionModelPayload | null> {
+  const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
   const promptText = params.caption?.trim()
-    ? `${STRUCTURED_VISION_PROMPT}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
-    : STRUCTURED_VISION_PROMPT;
+    ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
+    : basePrompt;
+
+  const safeBudget = Math.max(
+    MILO_VISION_V31_CONFIG.thinkingBudgetStandard,
+    Math.min(MILO_VISION_V31_CONFIG.thinkingBudgetComplex, Math.floor(params.thinkingBudget))
+  );
 
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
@@ -494,40 +795,109 @@ async function callGeminiVisionExtractor(params: {
         ],
         generationConfig: {
           temperature: 0,
-          maxOutputTokens: 520,
+          maxOutputTokens: Math.max(2048, safeBudget + 1024),
           responseMimeType: "application/json",
-          ...(params.model.includes("2.5") ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          mediaResolution: MILO_VISION_V31_CONFIG.mediaResolution,
+          thinkingConfig: { thinkingBudget: safeBudget },
         },
       }),
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 16000),
     }
   );
   if (!res.ok) {
-    console.warn("[MiloVision] gemini_http_error", { model: params.model, status: res.status });
+    console.warn("[MiloVision] gemini_http_error", {
+      model: params.model,
+      status: res.status,
+      thinkingBudget: safeBudget,
+    });
     return null;
   }
   const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
   };
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const text = parts
+    .filter((p) => !p.thought && typeof p.text === "string")
+    .map((p) => p.text || "")
+    .join("");
   return parseStructuredVisionJson(text, `gemini:${params.model}`);
 }
 
-async function callOpenAiCompatibleVisionExtractor(params: {
-  url: string;
+async function callAnthropicVisionExtractor(params: {
   apiKey: string;
   model: string;
-  providerLabel: string;
   base64: string;
   mimeType: string;
   caption?: string;
-  highDetail?: boolean;
+  systemPrompt?: string;
+  timeoutMs?: number;
 }): Promise<RawVisionModelPayload | null> {
+  const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
   const promptText = params.caption?.trim()
-    ? `${STRUCTURED_VISION_PROMPT}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
-    : STRUCTURED_VISION_PROMPT;
+    ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
+    : basePrompt;
+
+  const isPdf = params.mimeType === "application/pdf";
+  const mediaBlock = isPdf
+    ? {
+        type: "document",
+        source: { type: "base64", media_type: "application/pdf", data: params.base64 },
+      }
+    : {
+        type: "image",
+        source: { type: "base64", media_type: params.mimeType, data: params.base64 },
+      };
+
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": params.apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: params.model,
+      max_tokens: 1024,
+      temperature: 0,
+      messages: [
+        {
+          role: "user",
+          content: [mediaBlock, { type: "text", text: promptText }],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 15000),
+  });
+  if (!res.ok) {
+    console.warn("[MiloVision] anthropic_http_error", { model: params.model, status: res.status });
+    return null;
+  }
+  const data = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+  };
+  const text = (data.content || [])
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text || "")
+    .join("");
+  return parseStructuredVisionJson(text, `anthropic:${params.model}`);
+}
+
+async function callOpenAiFlagshipVisionExtractor(params: {
+  apiKey: string;
+  model: string;
+  base64: string;
+  mimeType: string;
+  caption?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+}): Promise<RawVisionModelPayload | null> {
+  if (params.mimeType === "application/pdf") return null;
+  const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
+  const promptText = params.caption?.trim()
+    ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
+    : basePrompt;
   const dataUrl = `data:${params.mimeType};base64,${params.base64}`;
-  const res = await fetch(params.url, {
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -536,7 +906,8 @@ async function callOpenAiCompatibleVisionExtractor(params: {
     body: JSON.stringify({
       model: params.model,
       temperature: 0,
-      max_tokens: 450,
+      max_tokens: 900,
+      response_format: { type: "json_object" },
       messages: [
         {
           role: "user",
@@ -544,23 +915,100 @@ async function callOpenAiCompatibleVisionExtractor(params: {
             { type: "text", text: promptText },
             {
               type: "image_url",
-              image_url: params.highDetail ? { url: dataUrl, detail: "high" } : { url: dataUrl },
+              image_url: { url: dataUrl, detail: "high" },
             },
           ],
         },
       ],
     }),
-    signal: AbortSignal.timeout(3200),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 15000),
   });
   if (!res.ok) {
-    console.warn("[MiloVision] compat_vision_http_error", { provider: params.providerLabel, status: res.status });
+    console.warn("[MiloVision] openai_flagship_http_error", { model: params.model, status: res.status });
     return null;
   }
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
   const text = data.choices?.[0]?.message?.content || "";
-  return parseStructuredVisionJson(text, `${params.providerLabel}:${params.model}`);
+  return parseStructuredVisionJson(text, `openai:${params.model}`);
+}
+
+async function runPaymentDualJudgeExtractor(params: {
+  primaryProvider: string;
+  base64: string;
+  mimeType: string;
+  caption?: string;
+}): Promise<RawVisionModelPayload | null> {
+  const cfg = getMiloVisionRuntimeConfig();
+
+  const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
+  if (isUsableVisionApiKey(anthropicKey, "sk-ant-") && !params.primaryProvider.startsWith("anthropic:")) {
+    try {
+      const res = await callAnthropicVisionExtractor({
+        apiKey: anthropicKey,
+        model: cfg.anthropicModel,
+        base64: params.base64,
+        mimeType: params.mimeType,
+        caption: params.caption,
+        systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+      });
+      if (res) return res;
+    } catch (err) {
+      console.warn("[MiloVision] dual_judge_anthropic_err", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+  if (
+    params.mimeType !== "application/pdf" &&
+    isUsableVisionApiKey(openaiKey, "sk-") &&
+    !params.primaryProvider.startsWith("openai:")
+  ) {
+    try {
+      const res = await callOpenAiFlagshipVisionExtractor({
+        apiKey: openaiKey,
+        model: cfg.openaiModel,
+        base64: params.base64,
+        mimeType: params.mimeType,
+        caption: params.caption,
+        systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+      });
+      if (res) return res;
+    } catch (err) {
+      console.warn("[MiloVision] dual_judge_openai_err", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Respaldo cruzado de segunda generación distinto al primario (p. ej. gemini-3-flash-preview vs gemini-2.5-flash)
+  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
+  if (isUsableVisionApiKey(geminiKey)) {
+    const secondaryGeminiModel =
+      params.primaryProvider === `gemini:${cfg.primaryModel}` ? cfg.fallbackModel : cfg.primaryModel;
+    try {
+      return await callGeminiVisionExtractor({
+        apiKey: geminiKey,
+        model: secondaryGeminiModel,
+        base64: params.base64,
+        mimeType: params.mimeType,
+        caption: params.caption,
+        thinkingBudget: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
+        systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+        timeoutMs: 14000,
+      });
+    } catch (err) {
+      console.warn("[MiloVision] dual_judge_gemini_err", {
+        model: secondaryGeminiModel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return null;
 }
 
 async function runLiveMultimodalVisionCascade(params: {
@@ -568,13 +1016,25 @@ async function runLiveMultimodalVisionCascade(params: {
   mimeType: string;
   caption?: string;
   filename?: string;
+  hasPendingPaymentOrder?: boolean;
 }): Promise<RawVisionModelPayload | null> {
   const safeMime = detectImageMimeFromMagicBytes(params.buffer, params.mimeType);
   const base64 = params.buffer.toString("base64");
+  const cfg = getMiloVisionRuntimeConfig();
+  const initialBudget = resolveVisionThinkingBudget({
+    mimeType: safeMime,
+    caption: params.caption,
+    filename: params.filename,
+    hasPendingPaymentOrder: params.hasPendingPaymentOrder,
+  });
 
+  let primaryResult: RawVisionModelPayload | null = null;
+
+  // 1. Cerebro Primario Frontier Vision Google AI (MEDIA_RESOLUTION_HIGH + thinkingBudget 1024/2048)
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
-  if (geminiKey && !/your_|placeholder/i.test(geminiKey)) {
-    for (const model of ["gemini-2.5-flash", "gemini-2.5-flash-lite"]) {
+  if (isUsableVisionApiKey(geminiKey)) {
+    const geminiModels = Array.from(new Set([cfg.primaryModel, cfg.fallbackModel]));
+    for (const model of geminiModels) {
       try {
         const res = await callGeminiVisionExtractor({
           apiKey: geminiKey,
@@ -582,8 +1042,12 @@ async function runLiveMultimodalVisionCascade(params: {
           base64,
           mimeType: safeMime,
           caption: params.caption,
+          thinkingBudget: initialBudget,
         });
-        if (res) return res;
+        if (res) {
+          primaryResult = res;
+          break;
+        }
       } catch (err) {
         console.warn("[MiloVision] gemini_call_exception", {
           model,
@@ -591,56 +1055,97 @@ async function runLiveMultimodalVisionCascade(params: {
         });
       }
     }
+
+    // Re-análisis automático en thinkingBudget=2048 si el primer pase con 1024 resultó difícil o de baja confianza
+    if (
+      primaryResult &&
+      initialBudget < MILO_VISION_V31_CONFIG.thinkingBudgetComplex &&
+      (primaryResult.category === "LOW_CLARITY_NEEDS_GUIDED_RETRY" ||
+        primaryResult.confidence < 0.8 ||
+        (primaryResult.category === "BATTERY_UNDER_HOOD" && !primaryResult.extracted?.batteryPolarity))
+    ) {
+      const retryModel = primaryResult.provider?.replace(/^gemini:/, "") || cfg.primaryModel;
+      try {
+        const deepRes = await callGeminiVisionExtractor({
+          apiKey: geminiKey,
+          model: retryModel,
+          base64,
+          mimeType: safeMime,
+          caption: params.caption,
+          thinkingBudget: MILO_VISION_V31_CONFIG.thinkingBudgetComplex,
+        });
+        if (deepRes && deepRes.confidence >= primaryResult.confidence) {
+          primaryResult = deepRes;
+        }
+      } catch (err) {
+        console.warn("[MiloVision] gemini_deep_retry_exception", {
+          model: retryModel,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
   }
 
-  // PDF nativo soportado directamente en Gemini 2.5 Flash (`inline_data: application/pdf`);
-  // proveedores image_url solo aceptan imágenes rasterizadas.
-  if (safeMime === "application/pdf") {
+  // 2. Respaldo Flagship Proveedor Secundario (Anthropic Claude Sonnet/Opus 4.5 -> OpenAI GPT-4.1/4o)
+  if (!primaryResult) {
+    const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
+    if (isUsableVisionApiKey(anthropicKey, "sk-ant-")) {
+      try {
+        primaryResult = await callAnthropicVisionExtractor({
+          apiKey: anthropicKey,
+          model: cfg.anthropicModel,
+          base64,
+          mimeType: safeMime,
+          caption: params.caption,
+        });
+      } catch (err) {
+        console.warn("[MiloVision] anthropic_call_exception", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (!primaryResult && safeMime !== "application/pdf") {
+    const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+    if (isUsableVisionApiKey(openaiKey, "sk-")) {
+      try {
+        primaryResult = await callOpenAiFlagshipVisionExtractor({
+          apiKey: openaiKey,
+          model: cfg.openaiModel,
+          base64,
+          mimeType: safeMime,
+          caption: params.caption,
+        });
+      } catch (err) {
+        console.warn("[MiloVision] openai_flagship_call_exception", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (!primaryResult) {
     return null;
   }
 
-  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-  if (openaiKey && openaiKey.startsWith("sk-") && !/your_|placeholder/i.test(openaiKey)) {
-    try {
-      const res = await callOpenAiCompatibleVisionExtractor({
-        url: "https://api.openai.com/v1/chat/completions",
-        apiKey: openaiKey,
-        model: (process.env.MILO_VISION_MODEL || "gpt-4o-mini").trim(),
-        providerLabel: "openai",
-        base64,
-        mimeType: safeMime,
-        caption: params.caption,
-        highDetail: true,
-      });
-      if (res) return res;
-    } catch (err) {
-      console.warn("[MiloVision] openai_call_exception", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  // 3. Doble Juez Forense en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
+  const judgeDecision = shouldTriggerPaymentDualJudge(primaryResult);
+  if (judgeDecision.trigger && judgeDecision.reason) {
+    const secondary = await runPaymentDualJudgeExtractor({
+      primaryProvider: primaryResult.provider || `gemini:${cfg.primaryModel}`,
+      base64,
+      mimeType: safeMime,
+      caption: params.caption,
+    });
+    return reconcilePaymentDualJudge({
+      primary: primaryResult,
+      secondary,
+      triggerReason: judgeDecision.reason,
+    });
   }
 
-  const nvidiaKey = (process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY || "").trim();
-  if (nvidiaKey && !/your_|placeholder/i.test(nvidiaKey)) {
-    try {
-      const res = await callOpenAiCompatibleVisionExtractor({
-        url: "https://integrate.api.nvidia.com/v1/chat/completions",
-        apiKey: nvidiaKey,
-        model: (process.env.NVIDIA_VISION_MODEL || "nvidia/nemotron-3.5-super-vl-120b-a12b").trim(),
-        providerLabel: "nvidia",
-        base64,
-        mimeType: safeMime,
-        caption: params.caption,
-      });
-      if (res) return res;
-    } catch (err) {
-      console.warn("[MiloVision] nvidia_call_exception", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  return null;
+  return primaryResult;
 }
 
 /**
@@ -959,6 +1464,8 @@ export function matchBatteryUnderHoodInCatalog(
     "34": pol === "I" ? ["03034-HP-I", "02734HPS4"] : ["03034-HP", "02734HPS4"],
     "42": pol === "I" ? ["03042-HP-I", "02742HPIS4"] : ["03042-HP", "42HPS4", "02742HPIS4"],
     "48": ["0277B6548", "03065-HP", "03042-HP"],
+    LN2: ["0277B6548", "03065-HP", "03042-HP"],
+    LN3: ["0277B6548", "03024-HP-I", "03065-HP"],
     "65": ["03065-HP", "02724HPS4", "03042-HP"],
     NS40: ["030NS40-HP", "030N40-HP", "030N40-HP-I"],
     N40: ["030N40-HP", "030N40-HP-I", "030NS40-HP"],
@@ -1205,12 +1712,16 @@ export function buildVisionDrivenReply(params: {
           : extracted.batteryPolarity === "I"
           ? " (borne izquierdo)"
           : "";
+      const techNote =
+        extracted.batteryTechnology === "AGM" || extracted.batteryTechnology === "EFB"
+          ? ` (nota: tu batería actual es ${extracted.batteryTechnology} Start-Stop; confirmemos si tu auto exige ${extracted.batteryTechnology} antes de instalar calcio HP)`
+          : "";
       const tail =
         isNational && !isPedernales
           ? "con envío gratis a todo Ecuador. ¿A qué ciudad te la enviamos?"
           : "(entregando tu usada) con chequeo de alternador e instalación gratis en local. ¿Te la dejo separada en mostrador de Vía al Carmen?";
       return {
-        reply: `Vi tu batería${grpTxt}${polTxt} en la foto: tenemos ${lines.join(" y ")} c/IVA ${tail}`,
+        reply: `Vi tu batería${grpTxt}${polTxt} en la foto: tenemos ${lines.join(" y ")} c/IVA${techNote} ${tail}`,
         quotedTotalUsd: topPrice,
         matchedSkus: catalogMatches.map((m) => m.sku),
         guidedRetryReply: null,
@@ -1309,6 +1820,7 @@ export async function analyzeAutomotiveImageWithVision(params: {
       mimeType: params.mimeType,
       caption,
       filename: params.filename,
+      hasPendingPaymentOrder: params.hasPendingPaymentOrder,
     });
   }
 

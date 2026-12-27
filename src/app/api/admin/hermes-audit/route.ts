@@ -14,6 +14,7 @@ import {
   insertMessage,
   recordConversionEvent,
   rejectOrderPayment,
+  releaseExpiredInventoryReservations,
   resolveCustomerHumanEscalation,
   resolveStaffWhatsAppPhone,
   seedInventoryStockFromCatalog,
@@ -24,7 +25,9 @@ import {
   type ChannelType,
   type OrderStatus,
 } from "@/lib/hermesDb";
+import { getAudioTranscriberRuntimeConfig } from "@/lib/audioTranscriber";
 import { generateHermesReply } from "@/lib/hermesEngine";
+import { getMiloVisionRuntimeConfig } from "@/lib/miloVisionEngine";
 import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
 import { buildStaffDispatchOrderText } from "@/lib/miloB2bCloser";
 import {
@@ -95,6 +98,7 @@ export async function GET(req: NextRequest) {
     const view = (searchParams.get("view") || "").toLowerCase();
 
     if (view === "health_v3") {
+      const expiredReservationsReleased = await releaseExpiredInventoryReservations().catch(() => 0);
       const stockMap = await getLiveInventoryStockMap60s(true);
       const rows = Array.from(stockMap.values());
       const activeInStock = rows.filter((r) => r.status === "IN_STOCK").length;
@@ -102,10 +106,18 @@ export async function GET(req: NextRequest) {
       const outOfStock = rows.filter((r) => r.status === "OUT_OF_STOCK").length;
       const retired = rows.filter((r) => r.status === "RETIRED").length;
       const feActive = rows.filter((r) => /-FE(?:$|[-A-Z0-9])/i.test(r.sku) && r.status !== "RETIRED").length;
+      const visionEngine = getMiloVisionRuntimeConfig();
+      const audioEngine = getAudioTranscriberRuntimeConfig();
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_0",
+          version: "MILO_V3_1",
+          visionEngine,
+          audioEngine,
+          telegramCashier: {
+            webhookSecretConfigured: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || "").trim()),
+            mode: "signed_vps_forwarder_case_b",
+          },
           inventoryStock: {
             totalRows: rows.length,
             activeInStock,
@@ -113,6 +125,7 @@ export async function GET(req: NextRequest) {
             outOfStock,
             retired,
             feActive,
+            expiredReservationsReleased,
           },
         },
         { status: 200 }

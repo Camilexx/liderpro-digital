@@ -12,14 +12,53 @@ export const AUDIO_FALLBACK_REPLY_ES =
   "No logré escuchar bien tu nota de voz. ¿Me escribes en una línea qué producto o vehículo necesitas y te cotizo enseguida?";
 
 export const WHISPER_AUTOMOTIVE_PROMPT_EC =
-  "LíderPro Pedernales Ecuador: aceites MANNOL, Mobil, Valvoline, 5W-30, 5W-40, 10W-30, 10W-40, 15W-40, 20W-50, 80W-90, ATF, galón, litro, caneca 20L, filtro Advance, Batería Ecuador, Bosch S4, amperios, Chevrolet D-Max, Sail, Aveo, Toyota Hilux, Great Wall Poer, Wingle 7, Haval, Pedernales, Manta, Quito, Guayaquil, Ambato, Cuenca.";
+  "LíderPro Pedernales Ecuador: Mannol, Baterías Ecuador, Bosch S4, Mobil, Valvoline, Advance, 15W-40, 10W-40, 5W-30, 5W-40, 10W-30, 20W-50, 75W-90, 80W-90, ATF, 65 HP, 31 SHD, 42 HP, 24 HP, 27 HP, amperios, galón, litro, caneca 20L, filtro Advance, D-Max, Chevrolet D-Max, Hilux, Toyota Hilux, Sail, Aveo, Great Wall Poer, Wingle 7, Haval, Pedernales, Servientrega, Banco Pichincha, Deuna, Manta, Quito, Guayaquil, Ambato, Cuenca, Santo Domingo.";
 
 export interface AudioTranscriptionResult {
   ok: boolean;
   text?: string;
-  provider?: "groq" | "openai" | "nvidia";
+  provider?: "openai" | "gemini" | "groq" | "nvidia";
+  model?: string;
   reason?: string;
   rejectedRaw?: string;
+}
+
+function isUsableAudioApiKey(val: string | undefined, requiredPrefix?: string): boolean {
+  const clean = (val || "").trim();
+  if (!clean || clean.length < 16) return false;
+  if (/your_|placeholder|changeme|example/i.test(clean)) return false;
+  if (requiredPrefix && !clean.startsWith(requiredPrefix)) return false;
+  return true;
+}
+
+export function getAudioTranscriberRuntimeConfig(): {
+  primaryProvider: "openai" | "gemini" | "groq" | "nvidia" | "none";
+  primaryModel: string | null;
+  fallbackChain: string[];
+  vocabularyDomain: string;
+} {
+  const chain: string[] = [];
+  if (isUsableAudioApiKey(process.env.OPENAI_API_KEY, "sk-")) {
+    chain.push(`openai:${(process.env.MILO_AUDIO_OPENAI_MODEL || "gpt-4o-transcribe").trim()}`);
+  }
+  if (isUsableAudioApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) {
+    chain.push(`gemini:${(process.env.MILO_AUDIO_GEMINI_MODEL || "gemini-3.5-transcribe").trim()}`);
+    chain.push("gemini:gemini-2.5-flash");
+  }
+  if (isUsableAudioApiKey(process.env.GROQ_API_KEY)) {
+    chain.push("groq:whisper-large-v3-turbo");
+  }
+  if (isUsableAudioApiKey(process.env.NVIDIA_WHISPER_API_KEY)) {
+    chain.push(`nvidia:${(process.env.NVIDIA_WHISPER_MODEL || "openai/whisper-large-v3").trim()}`);
+  }
+  const first = chain[0] || "";
+  const [prov, mod] = first ? first.split(":", 2) : ["none", ""];
+  return {
+    primaryProvider: (prov as "openai" | "gemini" | "groq" | "nvidia" | "none") || "none",
+    primaryModel: mod || null,
+    fallbackChain: chain,
+    vocabularyDomain: "EC_AUTOMOTIVE_V3_1",
+  };
 }
 
 export interface ProductPhotoAnalysisResult {
@@ -102,9 +141,10 @@ export function validateSpanishAsrTranscript(rawText: string): {
 
 export function isAudioTranscriptionConfigured(): boolean {
   return Boolean(
-    (process.env.GROQ_API_KEY || "").trim() ||
-      (process.env.OPENAI_API_KEY || "").trim() ||
-      (process.env.NVIDIA_WHISPER_API_KEY || "").trim()
+    isUsableAudioApiKey(process.env.OPENAI_API_KEY, "sk-") ||
+      isUsableAudioApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY) ||
+      isUsableAudioApiKey(process.env.GROQ_API_KEY) ||
+      isUsableAudioApiKey(process.env.NVIDIA_WHISPER_API_KEY)
   );
 }
 
@@ -180,13 +220,14 @@ async function transcribeWithOpenAiCompatible(params: {
       method: "POST",
       headers: {
         Authorization: `Bearer ${params.apiKey}`,
+        "User-Agent": "LiderProMilo/3.1",
       },
       body: form,
-      signal: AbortSignal.timeout(5500),
+      signal: AbortSignal.timeout(8500),
     });
 
     if (!resp.ok) {
-      return { ok: false, provider: params.provider, reason: `http_${resp.status}` };
+      return { ok: false, provider: params.provider, model: params.model, reason: `http_${resp.status}` };
     }
 
     const json = (await resp.json()) as { text?: string };
@@ -196,6 +237,7 @@ async function transcribeWithOpenAiCompatible(params: {
       return {
         ok: false,
         provider: params.provider,
+        model: params.model,
         reason: `asr_rejected:${quality.reason}`,
         rejectedRaw: raw.slice(0, 140),
       };
@@ -203,14 +245,95 @@ async function transcribeWithOpenAiCompatible(params: {
 
     const text = normalizeVoiceAsrArtifacts(raw);
     if (!text) {
-      return { ok: false, provider: params.provider, reason: "empty_transcript" };
+      return { ok: false, provider: params.provider, model: params.model, reason: "empty_transcript" };
     }
-    return { ok: true, text, provider: params.provider };
+    return { ok: true, text, provider: params.provider, model: params.model };
   } catch (err) {
     return {
       ok: false,
       provider: params.provider,
+      model: params.model,
       reason: err instanceof Error ? err.message : "transcription_error",
+    };
+  }
+}
+
+async function transcribeWithGeminiNativeAudio(params: {
+  apiKey: string;
+  model: string;
+  buffer: Buffer;
+  mimeType: string;
+}): Promise<AudioTranscriptionResult> {
+  try {
+    const cleanMime = (params.mimeType || "audio/ogg").split(";")[0].trim().toLowerCase();
+    const base64 = params.buffer.toString("base64");
+    const instruction =
+      `Transcribe exactamente al español de Ecuador esta nota de voz de WhatsApp de un cliente automotriz. ` +
+      `Devuelve SOLO la transcripción literal en texto plano (sin comillas, sin comentarios, sin traducción). ` +
+      `Si el audio es solo silencio o ruido ininteligible, devuelve cadena vacía. ` +
+      `Vocabulario técnico y marcas frecuentes: ${WHISPER_AUTOMOTIVE_PROMPT_EC}`;
+
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: instruction },
+                { inline_data: { mime_type: cleanMime, data: base64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: 320,
+          },
+        }),
+        signal: AbortSignal.timeout(9500),
+      }
+    );
+
+    if (!resp.ok) {
+      return { ok: false, provider: "gemini", model: params.model, reason: `http_${resp.status}` };
+    }
+
+    const data = (await resp.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+    };
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const raw = parts
+      .filter((p) => !p.thought && typeof p.text === "string")
+      .map((p) => p.text || "")
+      .join(" ")
+      .trim()
+      .replace(/^["'«]+|["'»]+$/g, "")
+      .trim();
+
+    const quality = validateSpanishAsrTranscript(raw);
+    if (!quality.valid) {
+      return {
+        ok: false,
+        provider: "gemini",
+        model: params.model,
+        reason: `asr_rejected:${quality.reason}`,
+        rejectedRaw: raw.slice(0, 140),
+      };
+    }
+
+    const text = normalizeVoiceAsrArtifacts(raw);
+    if (!text) {
+      return { ok: false, provider: "gemini", model: params.model, reason: "empty_transcript" };
+    }
+    return { ok: true, text, provider: "gemini", model: params.model };
+  } catch (err) {
+    return {
+      ok: false,
+      provider: "gemini",
+      model: params.model,
+      reason: err instanceof Error ? err.message : "gemini_audio_error",
     };
   }
 }
@@ -230,8 +353,40 @@ export async function transcribeAudioBuffer(params: {
     : "ogg";
   const filename = params.filename || `whatsapp-voice.${ext}`;
 
+  // 1. OpenAI Frontier Audio (`gpt-4o-transcribe`) cuando existe llave válida activa
+  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+  if (isUsableAudioApiKey(openaiKey, "sk-")) {
+    const res = await transcribeWithOpenAiCompatible({
+      url: "https://api.openai.com/v1/audio/transcriptions",
+      apiKey: openaiKey,
+      model: (process.env.MILO_AUDIO_OPENAI_MODEL || "gpt-4o-transcribe").trim(),
+      provider: "openai",
+      buffer: params.buffer,
+      mimeType,
+      filename,
+    });
+    if (res.ok) return res;
+  }
+
+  // 2. Audio nativo Google Gemini (`gemini-3.5-transcribe` -> `gemini-2.5-flash`) con vocabulario automotriz EC
+  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
+  if (isUsableAudioApiKey(geminiKey)) {
+    const primaryGeminiAudio = (process.env.MILO_AUDIO_GEMINI_MODEL || "gemini-3.5-transcribe").trim();
+    const geminiAudioModels = Array.from(new Set([primaryGeminiAudio, "gemini-2.5-flash"]));
+    for (const model of geminiAudioModels) {
+      const res = await transcribeWithGeminiNativeAudio({
+        apiKey: geminiKey,
+        model,
+        buffer: params.buffer,
+        mimeType,
+      });
+      if (res.ok) return res;
+    }
+  }
+
+  // 3. Groq Whisper Large V3 Turbo (respaldo ultra-rápido con prompt automotriz EC)
   const groqKey = (process.env.GROQ_API_KEY || "").trim();
-  if (groqKey) {
+  if (isUsableAudioApiKey(groqKey)) {
     const res = await transcribeWithOpenAiCompatible({
       url: "https://api.groq.com/openai/v1/audio/transcriptions",
       apiKey: groqKey,
@@ -244,25 +399,11 @@ export async function transcribeAudioBuffer(params: {
     if (res.ok) return res;
   }
 
-  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-  if (openaiKey) {
-    const res = await transcribeWithOpenAiCompatible({
-      url: "https://api.openai.com/openai/v1/audio/transcriptions",
-      apiKey: openaiKey,
-      model: "whisper-1",
-      provider: "openai",
-      buffer: params.buffer,
-      mimeType,
-      filename,
-    });
-    if (res.ok) return res;
-  }
-
   const nvidiaWhisperKey = (process.env.NVIDIA_WHISPER_API_KEY || "").trim();
   const nvidiaWhisperUrl = (
     process.env.NVIDIA_WHISPER_URL || "https://integrate.api.nvidia.com/v1/audio/transcriptions"
   ).trim();
-  if (nvidiaWhisperKey) {
+  if (isUsableAudioApiKey(nvidiaWhisperKey)) {
     const res = await transcribeWithOpenAiCompatible({
       url: nvidiaWhisperUrl,
       apiKey: nvidiaWhisperKey,
@@ -280,7 +421,7 @@ export async function transcribeAudioBuffer(params: {
 
 /**
  * Extrae datos reales de fotos o PDFs de producto/comprobante
- * delegando al motor estructurado Milo Vision V3 (Gemini 2.5 Flash PDF/IMG nativo -> OpenAI -> NVIDIA VL -> fallback seguro).
+ * delegando al motor estructurado Milo Vision V3.1 (Frontier Gemini 3 HIGH + thinking dinámico + Doble Juez en Pagos).
  */
 export async function analyzeInboundProductPhotoBuffer(params: {
   buffer: Buffer;

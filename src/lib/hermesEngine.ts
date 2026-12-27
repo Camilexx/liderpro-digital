@@ -41,6 +41,7 @@ import {
   flagCustomerHumanEscalation,
   getCustomer,
   getDbStorageMode,
+  getLiveInventoryStockDirectForCheckout,
   getLiveInventoryStockMap60s,
   getRecentMessages,
   insertMessage,
@@ -59,7 +60,9 @@ import {
 import {
   advanceCheckoutStateMachine,
   createEmptyCheckoutDraft,
+  verifyCheckoutItemsAgainstFreshStock,
 } from "@/lib/miloCheckoutMachine";
+import { SKU_EQUIVALENCE_FALLBACKS } from "@/lib/inventoryStockCache";
 import { isPedernalesLocalCity } from "@/lib/miloLogisticsPolicy";
 import { getIndexedCatalogEntry } from "@/lib/miloCatalogIndex";
 import {
@@ -1525,46 +1528,76 @@ export async function generateHermesReply(
   if (checkoutEval.handled && checkoutEval.reply) {
     let checkoutReply = checkoutEval.reply;
     if (checkoutEval.shouldCreateOrUpdateOrder && !toolCtx.createdOrder) {
-      const orderRec = await upsertStructuredOrderV3({
-        sessionId,
-        customerName: checkoutEval.nextDraft.sriLegalName ?? toolCtx.customerName,
-        phone: toolCtx.customerPhone ?? (sessionId.startsWith("wa:") ? sessionId.slice(3).replace(/\D/g, "") : null),
-        vehicle: toolCtx.activeVehicle,
-        itemsJson:
-          checkoutEval.nextDraft.items.length > 0
-            ? checkoutEval.nextDraft.items
-            : [
-                {
-                  sku: humanizerTurn.skusUsed[0] || "PEDIDO-MILO-V3",
-                  name: formatVehicleLabel(toolCtx.activeVehicle) || "Pedido Milo V3",
-                  qty: 1,
-                  unitPriceIva: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
-                },
-              ],
-        totalUsd: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
-        deliveryAddress: checkoutEval.orderDeliveryAddress,
-        paymentMethod: checkoutEval.orderPaymentMethod,
-        status: checkoutEval.readyForBankTransfer ? "awaiting_payment" : "pending_dispatch",
-        paymentStatus: checkoutEval.readyForBankTransfer ? "awaiting_receipt" : "not_applicable",
-        checkoutState: checkoutEval.nextDraft.state,
-        fulfillmentMode: checkoutEval.nextDraft.fulfillmentMode,
-        batteryTradeIn: checkoutEval.nextDraft.batteryTradeIn,
-        sriIdType: checkoutEval.nextDraft.sriIdType,
-        sriIdNumber: checkoutEval.nextDraft.sriIdNumber,
-        sriLegalName: checkoutEval.nextDraft.sriLegalName,
-        sriEmail: checkoutEval.nextDraft.sriEmail,
-        shippingCity: checkoutEval.nextDraft.shippingCity ?? toolCtx.city,
-        shippingReference: checkoutEval.nextDraft.shippingReference ?? checkoutEval.nextDraft.shippingAddress,
-        pickupEtaSlot: checkoutEval.nextDraft.pickupEtaSlot,
-        adId: effectiveAttribution.adId ?? null,
-        adTag: effectiveAttribution.adTag ?? null,
-        ctwaClid: effectiveAttribution.ctwaClid ?? null,
-      });
-      toolCtx.createdOrder = orderRec;
-      toolCtx.commercialState.checkoutDraft.orderId = orderRec.id;
-      toolCtx.commercialState.salesStage = "pedido_confirmado";
-      toolCtx.intentTag = "pedido_confirmado";
-      checkoutReply = checkoutReply.replace(/✅ Pedido (registrado|listo)/, `✅ *Pedido #LP-${orderRec.id}* $1`);
+      const candidateItems =
+        checkoutEval.nextDraft.items.length > 0
+          ? checkoutEval.nextDraft.items
+          : [
+              {
+                sku: humanizerTurn.skusUsed[0] || "PEDIDO-MILO-V3",
+                name: formatVehicleLabel(toolCtx.activeVehicle) || "Pedido Milo V3",
+                qty: 1,
+                unitPriceIva: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
+              },
+            ];
+
+      // Bypass directo a Neon/Postgres (sin caché RAM serverless) + liberación de reservas vencidas antes de confirmar PAYMENT_PENDING
+      const freshDirect = await getLiveInventoryStockDirectForCheckout(candidateItems.map((i) => i.sku)).catch(() => null);
+      const stockCheck = verifyCheckoutItemsAgainstFreshStock(
+        candidateItems,
+        freshDirect?.stockMap ?? null,
+        SKU_EQUIVALENCE_FALLBACKS
+      );
+
+      if (stockCheck.unavailableSkus.length > 0 || stockCheck.substitutions.length > 0) {
+        toolCtx.commercialState.checkoutDraft.state = "ORDER_DRAFT";
+        if (stockCheck.substitutions.length > 0) {
+          const sub = stockCheck.substitutions[0];
+          const subRow = (privatePricing as CatalogPricingRow[]).find(
+            (r) => r.sku.toUpperCase() === sub.resolvedSku.toUpperCase()
+          );
+          const subName = subRow?.name || sub.resolvedSku;
+          checkoutReply =
+            `⚠️ Acabo de verificar bodega en vivo y el código ${sub.requestedSku} se agotó hace un momento. ` +
+            `Sí tenemos disponible de inmediato su equivalente directo: *${subName}* (${sub.resolvedSku}). ` +
+            `¿Te confirmo tu pedido con esta alternativa para pasarte el resumen final?`;
+        } else {
+          checkoutReply =
+            `⚠️ Acabo de verificar bodega en vivo y ${stockCheck.unavailableSkus.join(", ")} acaba de quedar agotado temporalmente. ` +
+            `¿Deseas que te cotice la alternativa equivalente en stock inmediato?`;
+        }
+        toolCtx.intentTag = "producto_sin_stock";
+      } else {
+        const orderRec = await upsertStructuredOrderV3({
+          sessionId,
+          customerName: checkoutEval.nextDraft.sriLegalName ?? toolCtx.customerName,
+          phone: toolCtx.customerPhone ?? (sessionId.startsWith("wa:") ? sessionId.slice(3).replace(/\D/g, "") : null),
+          vehicle: toolCtx.activeVehicle,
+          itemsJson: stockCheck.effectiveItems,
+          totalUsd: Number((checkoutEval.nextDraft.totalUsd ?? checkoutQuotedTotal ?? 0).toFixed(2)),
+          deliveryAddress: checkoutEval.orderDeliveryAddress,
+          paymentMethod: checkoutEval.orderPaymentMethod,
+          status: checkoutEval.readyForBankTransfer ? "awaiting_payment" : "pending_dispatch",
+          paymentStatus: checkoutEval.readyForBankTransfer ? "awaiting_receipt" : "not_applicable",
+          checkoutState: checkoutEval.nextDraft.state,
+          fulfillmentMode: checkoutEval.nextDraft.fulfillmentMode,
+          batteryTradeIn: checkoutEval.nextDraft.batteryTradeIn,
+          sriIdType: checkoutEval.nextDraft.sriIdType,
+          sriIdNumber: checkoutEval.nextDraft.sriIdNumber,
+          sriLegalName: checkoutEval.nextDraft.sriLegalName,
+          sriEmail: checkoutEval.nextDraft.sriEmail,
+          shippingCity: checkoutEval.nextDraft.shippingCity ?? toolCtx.city,
+          shippingReference: checkoutEval.nextDraft.shippingReference ?? checkoutEval.nextDraft.shippingAddress,
+          pickupEtaSlot: checkoutEval.nextDraft.pickupEtaSlot,
+          adId: effectiveAttribution.adId ?? null,
+          adTag: effectiveAttribution.adTag ?? null,
+          ctwaClid: effectiveAttribution.ctwaClid ?? null,
+        });
+        toolCtx.createdOrder = orderRec;
+        toolCtx.commercialState.checkoutDraft.orderId = orderRec.id;
+        toolCtx.commercialState.salesStage = "pedido_confirmado";
+        toolCtx.intentTag = "pedido_confirmado";
+        checkoutReply = checkoutReply.replace(/✅ Pedido (registrado|listo)/, `✅ *Pedido #LP-${orderRec.id}* $1`);
+      }
     }
     finalReply = checkoutReply;
     usedModel = "milo-v3-checkout-machine";

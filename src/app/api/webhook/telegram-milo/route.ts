@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   approveOrderPayment,
@@ -60,14 +61,22 @@ function isAuthorizedTelegramChat(chatId: number | string | undefined): boolean 
  *    - `lp:h:<phone>` -> Historial últimos 8 mensajes
  * 3. Reply humano directo a tarjetas -> envía por WhatsApp oficial + pausa 90 min (sin Zombie Lock).
  */
+function safeTokenEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export async function POST(req: NextRequest) {
   const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   if (expectedSecret) {
     const provided = (req.headers.get("x-telegram-bot-api-secret-token") || "").trim();
-    if (provided !== expectedSecret) {
+    if (!provided || !safeTokenEqual(provided, expectedSecret)) {
       return NextResponse.json({ ok: false, error: "forbidden" }, { status: 403 });
     }
   }
+  const smokeDryRun = req.headers.get("x-milo-smoke-dry-run") === "1" && Boolean(expectedSecret);
 
   let update: {
     message?: {
@@ -250,8 +259,16 @@ export async function POST(req: NextRequest) {
 
   const stockCmd = await handleTelegramStockCommand(text, getPgInventoryStockAdapter(), operator);
   if (stockCmd.handled) {
-    await sendTelegramAlert(stockCmd.replyText, { parseMode: "HTML" });
-    return NextResponse.json({ ok: stockCmd.ok, command: stockCmd.command, sku: stockCmd.sku, row: stockCmd.row });
+    if (!smokeDryRun) {
+      await sendTelegramAlert(stockCmd.replyText, { parseMode: "HTML" });
+    }
+    return NextResponse.json({
+      ok: stockCmd.ok,
+      command: stockCmd.command,
+      sku: stockCmd.sku,
+      row: stockCmd.row,
+      smokeDryRun,
+    });
   }
 
   // Reply humano directo a una tarjeta de cliente -> WhatsApp Oficial + pausa 90m (0 Zombie Lock)

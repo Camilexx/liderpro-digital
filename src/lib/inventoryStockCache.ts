@@ -71,6 +71,8 @@ export const DEFAULT_MIN_ALERT_QTY = 2;
 
 export interface InventoryStockDbAdapter {
   fetchAll(): Promise<InventoryStockRow[]>;
+  fetchBySkus?(skus: string[]): Promise<InventoryStockRow[]>;
+  releaseExpiredReservations?(now?: Date): Promise<number>;
   upsertMany(rows: Array<{
     sku: string;
     excelCode?: string | null;
@@ -374,6 +376,73 @@ export async function getStockMapCached60s(
   return g.__miloStockCache.map;
 }
 
+/**
+ * Bypass directo a Neon/Postgres para transiciones críticas de Checkout (`PAYMENT_PENDING`)
+ * y comandos `/agotado`:
+ * - Libera automáticamente reservas blandas vencidas (`stock_reserved_until < NOW()`).
+ * - Ejecuta lectura directa indexada (`WHERE sku = ANY($1::text[])`) evitando caché RAM obsoleta
+ *   entre lambdas serverless de Vercel, incluyendo SKUs equivalentes en una sola consulta.
+ */
+export async function fetchFreshStockBySkusDirect(
+  skus: string[],
+  adapter?: InventoryStockDbAdapter | null,
+  options?: { releaseExpired?: boolean; now?: Date }
+): Promise<{
+  stockMap: Map<string, InventoryStockRow>;
+  releasedExpiredCount: number;
+  bypassedRamCache: boolean;
+}> {
+  const expanded = new Set<string>();
+  for (const raw of skus || []) {
+    const clean = (raw || "").trim().toUpperCase();
+    if (!clean) continue;
+    expanded.add(clean);
+    for (const alt of SKU_EQUIVALENCE_FALLBACKS[clean] || []) {
+      expanded.add(alt.toUpperCase());
+    }
+  }
+  const targetList = Array.from(expanded);
+  let releasedExpiredCount = 0;
+
+  if (adapter && options?.releaseExpired !== false && typeof adapter.releaseExpiredReservations === "function") {
+    try {
+      releasedExpiredCount = await adapter.releaseExpiredReservations(options?.now ?? new Date());
+    } catch (err) {
+      console.warn(
+        "[InventoryStockCache] release_expired_reservations_nonfatal:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  if (adapter && targetList.length > 0 && typeof adapter.fetchBySkus === "function") {
+    try {
+      const rows = await adapter.fetchBySkus(targetList);
+      const freshMap = new Map<string, InventoryStockRow>();
+      for (const r of rows) {
+        const key = r.sku.toUpperCase();
+        freshMap.set(key, r);
+        if (g.__miloStockCache) {
+          g.__miloStockCache.map.set(key, r);
+        }
+      }
+      return { stockMap: freshMap, releasedExpiredCount, bypassedRamCache: true };
+    } catch (err) {
+      console.warn(
+        "[InventoryStockCache] direct_indexed_read_fallback:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  if (adapter) {
+    const fullMap = await getStockMapCached60s(adapter, { forceRefresh: true });
+    return { stockMap: fullMap, releasedExpiredCount, bypassedRamCache: true };
+  }
+
+  return { stockMap: new Map(getMemStore()), releasedExpiredCount, bypassedRamCache: false };
+}
+
 export interface TelegramStockCommandResult {
   handled: boolean;
   ok: boolean;
@@ -403,6 +472,15 @@ export async function handleTelegramStockCommand(
 
   const cmd = cmdMatch[1].toLowerCase() as "agotado" | "disponible" | "stock" | "stock-bajo";
   const argStr = (cmdMatch[2] || "").trim();
+
+  if (adapter && typeof adapter.releaseExpiredReservations === "function") {
+    await adapter.releaseExpiredReservations(new Date()).catch((err) => {
+      console.warn(
+        "[InventoryStockCache] tg_cmd_release_expired_nonfatal:",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }
 
   if (cmd === "stock-bajo") {
     const stockMap = await getStockMapCached60s(adapter, { forceRefresh: true });
@@ -451,7 +529,8 @@ export async function handleTelegramStockCommand(
     };
   }
 
-  const stockMap = await getStockMapCached60s(adapter, { forceRefresh: true });
+  const directBefore = await fetchFreshStockBySkusDirect([rawSku], adapter, { releaseExpired: false });
+  const stockMap = directBefore.stockMap;
   const existing = stockMap.get(rawSku);
 
   if (cmd === "stock" && parts.length === 1) {
@@ -525,8 +604,8 @@ export async function handleTelegramStockCommand(
   }
   invalidateInventoryStockCache();
 
-  const refreshedMap = await getStockMapCached60s(adapter, { forceRefresh: true });
-  const equiv = nextStatus === "OUT_OF_STOCK" ? resolveInStockEquivalentSku(rawSku, refreshedMap) : null;
+  const refreshedDirect = await fetchFreshStockBySkusDirect([rawSku], adapter, { releaseExpired: false });
+  const equiv = nextStatus === "OUT_OF_STOCK" ? resolveInStockEquivalentSku(rawSku, refreshedDirect.stockMap) : null;
   const equivNote = equiv?.substituted
     ? `\n🔁 Milo pivotará automáticamente a <code>${equiv.resolvedSku}</code> (disp: ${equiv.availableQty}).`
     : "";

@@ -166,6 +166,7 @@ export async function handleIncomingPaymentReceipt(
     });
   }
 
+  const dualJudge = params.visionAnalysis?.extracted?.dualJudge ?? null;
   const antifraud = evaluateReceiptAntifraud5Rules({
     bankOrigin: ocr.bankOrigin,
     bankDestination: ocr.bankDestination,
@@ -178,6 +179,9 @@ export async function handleIncomingPaymentReceipt(
     ocrConfidence: ocr.confidence,
     tamperWarning: ocr.tamperWarning,
     isDuplicateReference: alreadyExistsRef,
+    dualJudgeAgreed: dualJudge?.triggered ? dualJudge.agreed : undefined,
+    dualJudgeProvider: dualJudge?.secondaryProvider ?? null,
+    dualJudgeDiscrepancies: dualJudge?.discrepancies ?? [],
   });
 
   // Persistir registro en payment_receipts (UNIQUE bloquea doble gasto a nivel Postgres)
@@ -374,6 +378,11 @@ export async function handleIncomingPaymentReceipt(
     referenceNumber: ocr.referenceNumber,
     txDatetimeRaw: ocr.txDatetimeRaw,
     destinationAcctLast4: ocr.destinationAcctLast4,
+    dualJudgeSummary: dualJudge?.triggered
+      ? dualJudge.agreed
+        ? `✅ Consenso (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
+        : `⚠️ Discrepancia (${dualJudge.discrepancies.join(", ")})`
+      : null,
     antifraud,
   });
   const cajaKb = buildCajaExecutiveInlineKeyboard({

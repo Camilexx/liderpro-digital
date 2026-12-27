@@ -109,6 +109,9 @@ export interface ReceiptAntifraudInput {
   ocrConfidence: number;
   tamperWarning?: boolean;
   isDuplicateReference: boolean;
+  dualJudgeAgreed?: boolean;
+  dualJudgeProvider?: string | null;
+  dualJudgeDiscrepancies?: string[];
   now?: Date;
 }
 
@@ -714,9 +717,18 @@ export function evaluateReceiptAntifraud5Rules(input: ReceiptAntifraudInput): Re
     flags.push(Number.isFinite(ageHours) ? `fecha_fuera_rango_${Math.round(ageHours)}h` : "fecha_no_legible");
   }
 
-  const ocrClarityOk = Number(input.ocrConfidence || 0) >= 0.8 && !input.tamperWarning;
+  const dualJudgeFailed = input.dualJudgeAgreed === false;
+  const ocrClarityOk = Number(input.ocrConfidence || 0) >= 0.8 && !input.tamperWarning && !dualJudgeFailed;
   if (!ocrClarityOk) {
-    flags.push(input.tamperWarning ? "ALERTA_POSIBLE_EDICION_IMAGEN" : `confianza_ocr_baja_${input.ocrConfidence.toFixed(2)}`);
+    if (dualJudgeFailed) {
+      flags.push(
+        `DOBLE_JUEZ_DISCREPANCIA${
+          input.dualJudgeDiscrepancies?.length ? `:${input.dualJudgeDiscrepancies.join(",")}` : ""
+        }`
+      );
+    } else {
+      flags.push(input.tamperWarning ? "ALERTA_POSIBLE_EDICION_IMAGEN" : `confianza_ocr_baja_${input.ocrConfidence.toFixed(2)}`);
+    }
   }
 
   const checks = {
@@ -776,6 +788,90 @@ export function buildCajaExecutiveInlineKeyboard(params: {
   return { inline_keyboard: rows };
 }
 
+export interface CheckoutFreshStockVerification {
+  allAvailable: boolean;
+  unavailableSkus: string[];
+  substitutions: Array<{ requestedSku: string; resolvedSku: string; availableQty: number }>;
+  effectiveItems: CheckoutDraftItem[];
+}
+
+/**
+ * Verifica los ítems del borrador de pedido contra una lectura directa fresca de `inventory_stock`
+ * (sin caché RAM serverless) justo al transicionar a `PAYMENT_PENDING` o `READY_FOR_DISPATCH_OR_PICKUP`.
+ */
+export function verifyCheckoutItemsAgainstFreshStock(
+  items: CheckoutDraftItem[],
+  freshStockMap: Map<
+    string,
+    { sku: string; stockQty: number; reservedQty: number; status: "IN_STOCK" | "LOW_STOCK" | "OUT_OF_STOCK" | "RETIRED" }
+  > | null | undefined,
+  equivalenceFallbacks?: Record<string, string[]>
+): CheckoutFreshStockVerification {
+  if (!freshStockMap || freshStockMap.size === 0 || !Array.isArray(items) || items.length === 0) {
+    return {
+      allAvailable: true,
+      unavailableSkus: [],
+      substitutions: [],
+      effectiveItems: items || [],
+    };
+  }
+
+  const unavailableSkus: string[] = [];
+  const substitutions: Array<{ requestedSku: string; resolvedSku: string; availableQty: number }> = [];
+  const effectiveItems: CheckoutDraftItem[] = [];
+
+  for (const item of items) {
+    const skuKey = (item.sku || "").trim().toUpperCase();
+    const qtyNeeded = Math.max(1, Math.floor(Number(item.qty || 1)));
+    const row = freshStockMap.get(skuKey);
+    if (!row) {
+      effectiveItems.push(item);
+      continue;
+    }
+    const avail =
+      row.status === "RETIRED" || row.status === "OUT_OF_STOCK"
+        ? 0
+        : Math.max(0, Number(row.stockQty || 0) - Number(row.reservedQty || 0));
+
+    if (avail >= qtyNeeded) {
+      effectiveItems.push(item);
+      continue;
+    }
+
+    // Buscar equivalente fresco en stock si está configurado
+    let foundSub: { sku: string; avail: number } | null = null;
+    for (const altRaw of equivalenceFallbacks?.[skuKey] || []) {
+      const altKey = altRaw.toUpperCase();
+      const altRow = freshStockMap.get(altKey);
+      if (!altRow || altRow.status === "RETIRED" || altRow.status === "OUT_OF_STOCK") continue;
+      const altAvail = Math.max(0, Number(altRow.stockQty || 0) - Number(altRow.reservedQty || 0));
+      if (altAvail >= qtyNeeded) {
+        foundSub = { sku: altKey, avail: altAvail };
+        break;
+      }
+    }
+
+    if (foundSub) {
+      substitutions.push({
+        requestedSku: skuKey,
+        resolvedSku: foundSub.sku,
+        availableQty: foundSub.avail,
+      });
+      effectiveItems.push({ ...item, sku: foundSub.sku });
+    } else {
+      unavailableSkus.push(skuKey);
+      effectiveItems.push(item);
+    }
+  }
+
+  return {
+    allAvailable: unavailableSkus.length === 0 && substitutions.length === 0,
+    unavailableSkus,
+    substitutions,
+    effectiveItems,
+  };
+}
+
 /**
  * Ficha Ejecutiva de Caja HTML para Telegram (verificación HITL 1-click).
  */
@@ -794,12 +890,13 @@ export function buildCajaExecutiveCardHtml(params: {
   referenceNumber: string | null;
   txDatetimeRaw: string | null;
   destinationAcctLast4: string | null;
+  dualJudgeSummary?: string | null;
   antifraud: ReceiptAntifraudVerdict;
 }): string {
   const chk = params.antifraud.checks;
   const mark = (ok: boolean) => (ok ? "✅" : "❌");
   const cleanPhone = params.phoneDigits.replace(/\D/g, "");
-  return [
+  const lines = [
     `🏦 <b>FICHA EJECUTIVA DE CAJA — PEDIDO #LP-${params.orderId}</b>`,
     `${params.antifraud.semaphoreLabel}`,
     `👤 <b>Cliente:</b> ${escapeTelegramHtml(params.customerName || "Por confirmar")} | <code>+${escapeTelegramHtml(cleanPhone)}</code> | ${escapeTelegramHtml(params.city || "Ciudad por confirmar")}`,
@@ -807,8 +904,14 @@ export function buildCajaExecutiveCardHtml(params: {
     `🧾 <b>SRI:</b> ${escapeTelegramHtml(params.sriIdNumber || "Pendiente")} · ${escapeTelegramHtml(params.sriEmail || "Sin correo")} | 📍 ${escapeTelegramHtml(params.deliveryAddress || "Por confirmar")}`,
     `💳 <b>OCR Comprobante:</b> ${escapeTelegramHtml(params.bankOrigin || "Banco N/D")} · <b>${params.ocrAmountUsd !== null ? `$${params.ocrAmountUsd.toFixed(2)}` : "Monto N/D"}</b> · Ref: <code>${escapeTelegramHtml(params.referenceNumber || "N/D")}</code> · Dest: *${escapeTelegramHtml(params.destinationAcctLast4 || "????")} · ${escapeTelegramHtml(params.txDatetimeRaw || "Fecha N/D")}`,
     `🛡️ <b>5 Checks:</b> ${mark(chk.account_ok)}Cta0525 ${mark(chk.amount_ok)}Monto ${mark(chk.unique_ref_ok)}Único ${mark(chk.fresh_date_ok)}&lt;72h ${mark(chk.ocr_clarity_ok)}OCR`,
+  ];
+  if (params.dualJudgeSummary) {
+    lines.push(`⚖️ <b>Doble Juez Pagos:</b> ${escapeTelegramHtml(params.dualJudgeSummary)}`);
+  }
+  lines.push(
     params.antifraud.flags.length > 0
       ? `⚠️ <b>Alertas:</b> <code>${escapeTelegramHtml(params.antifraud.flags.join(" | "))}</code>`
-      : `<i>Pulsa ✅ Confirmar Acreditación solo tras verificar fondos reales en Banco Pichincha.</i>`,
-  ].join("\n");
+      : `<i>Pulsa ✅ Confirmar Acreditación solo tras verificar fondos reales en Banco Pichincha.</i>`
+  );
+  return lines.join("\n");
 }

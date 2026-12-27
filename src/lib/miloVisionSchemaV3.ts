@@ -11,9 +11,16 @@ import type {
   VisionExtractedFields,
 } from "@/lib/miloVisionEngine";
 
-export type BatteryTerminalType = "STD" | "THIN_JIS" | "STUD" | null;
+export type BatteryTerminalType = "STD" | "STD_SAE" | "THIN_JIS" | "DIN_LN_RECESSED" | "STUD" | null;
 export type BatteryPhysicalState = "OK" | "SULFATED" | "SWOLLEN" | "LEAKING" | "UNKNOWN";
 export type BatteryVoltageSystem = "12V" | "24V_PAIR";
+export type BatteryTechnologyV31 = "AGM" | "EFB" | "CALCIUM_HP" | "SHD" | "UNKNOWN";
+export type BatteryCameraOrientationV31 =
+  | "0_DEG_FRONT_LABEL"
+  | "180_DEG_BUMPER_INVERTED"
+  | "TOP_DOWN"
+  | "SIDE_ANGLE"
+  | "UNKNOWN";
 
 export interface VisionReceiptFieldsV3 {
   bankOrigin: string | null;
@@ -143,8 +150,12 @@ export function mergeMultiImageAnalyses(
     receiptReference: pickBestString(...orderedExtracted.map((e) => e.receiptReference)),
     tamperWarning: orderedExtracted.some((e) => e.tamperWarning === true),
     terminalType: (pickBestString(...orderedExtracted.map((e) => e.terminalType)) as BatteryTerminalType) ?? null,
+    batteryTechnology: (pickBestString(...orderedExtracted.map((e) => e.batteryTechnology)) as BatteryTechnologyV31) ?? undefined,
+    cameraOrientation: (pickBestString(...orderedExtracted.map((e) => e.cameraOrientation)) as BatteryCameraOrientationV31) ?? undefined,
+    spatialReasoningNote: pickBestString(...orderedExtracted.map((e) => e.spatialReasoningNote)),
     physicalState: (pickBestString(...orderedExtracted.map((e) => e.physicalState)) as BatteryPhysicalState) ?? undefined,
     voltageSystem: (pickBestString(...orderedExtracted.map((e) => e.voltageSystem)) as BatteryVoltageSystem) ?? undefined,
+    dualJudge: ranked.find((r) => Boolean(r.a.extracted?.dualJudge))?.a.extracted?.dualJudge ?? null,
     blurrySubjectHint: pickBestString(...orderedExtracted.map((e) => e.blurrySubjectHint)),
     missingVisualDetail: pickBestString(...orderedExtracted.map((e) => e.missingVisualDetail)),
   };

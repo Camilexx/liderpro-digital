@@ -1108,9 +1108,14 @@ export async function POST(req: NextRequest) {
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_aud:${from}:${audioId}`;
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
+            // UX Instantánea V3.1 (<300ms): marcar leído + "escribiendo..." antes de descargar/transcribir audio
+            const instantTypingAck = sendWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken);
             const sessionId = `wa:${from}`;
-            await cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED");
-            const existingCust = await getCustomer(sessionId);
+            const [, , existingCust] = await Promise.all([
+              Promise.race([instantTypingAck, sleepMs(260)]),
+              cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED"),
+              getCustomer(sessionId),
+            ]);
             const muteVerdict = evaluateHumanEscalationMuteLock({
               needsHuman: existingCust?.needsHuman,
               escalatedAt: existingCust?.escalatedAt,
@@ -1226,9 +1231,14 @@ export async function POST(req: NextRequest) {
             const dedupKey = msg.id ? `wa:${msg.id}` : `wa_doc:${from}:${mediaId}`;
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
+            // UX Instantánea V3.1 (<300ms): marcar leído + "escribiendo..." antes del debounce y Vision HIGH
+            const instantTypingAck = sendWhatsAppTypingIndicator(targetPhoneId, msg.id, waToken);
             const sessionId = `wa:${from}`;
-            await cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED");
-            const existingCust = await getCustomer(sessionId);
+            const [, , existingCust] = await Promise.all([
+              Promise.race([instantTypingAck, sleepMs(260)]),
+              cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED"),
+              getCustomer(sessionId),
+            ]);
             const muteVerdict = evaluateHumanEscalationMuteLock({
               needsHuman: existingCust?.needsHuman,
               escalatedAt: existingCust?.escalatedAt,

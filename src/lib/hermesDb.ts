@@ -31,6 +31,7 @@ import type { CheckoutDraftState, CheckoutStateV3, FulfillmentModeV3, SriIdType 
 import {
   buildCatalogSeedRows,
   deriveStockStatus,
+  fetchFreshStockBySkusDirect,
   getStockMapCached60s,
   invalidateInventoryStockCache,
   type InventoryStockDbAdapter,
@@ -6209,6 +6210,33 @@ export function getPgInventoryStockAdapter(): InventoryStockDbAdapter | null {
         source: String(r.source || "catalog_seed"),
       }));
     },
+    async fetchBySkus(skus: string[]): Promise<InventoryStockRow[]> {
+      const pool = await getPool();
+      const normalized = Array.from(
+        new Set((skus || []).map((s) => (s || "").trim().toUpperCase()).filter(Boolean))
+      );
+      if (!pool || normalized.length === 0) return [];
+      const res = await pool.query<Record<string, unknown>>(
+        `SELECT sku, excel_code, stock_qty, reserved_qty, min_alert_qty, status, updated_at, updated_by, source
+           FROM inventory_stock
+          WHERE sku = ANY($1::text[])`,
+        [normalized]
+      );
+      return res.rows.map((r) => ({
+        sku: String(r.sku || "").toUpperCase(),
+        excelCode: typeof r.excel_code === "string" ? r.excel_code : null,
+        stockQty: Number(r.stock_qty || 0),
+        reservedQty: Number(r.reserved_qty || 0),
+        minAlertQty: Number(r.min_alert_qty ?? 2),
+        status: String(r.status || "IN_STOCK") as InventoryStockStatus,
+        updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
+        updatedBy: String(r.updated_by || "seed_sync"),
+        source: String(r.source || "catalog_seed"),
+      }));
+    },
+    async releaseExpiredReservations(now?: Date): Promise<number> {
+      return releaseExpiredInventoryReservations(now ?? new Date());
+    },
     async upsertMany(rows): Promise<number> {
       const pool = await getPool();
       if (!pool || rows.length === 0) return 0;
@@ -6286,6 +6314,14 @@ export function getPgInventoryStockAdapter(): InventoryStockDbAdapter | null {
 
 export async function getLiveInventoryStockMap60s(forceRefresh = false): Promise<Map<string, InventoryStockRow>> {
   return getStockMapCached60s(getPgInventoryStockAdapter(), { forceRefresh });
+}
+
+export async function getLiveInventoryStockDirectForCheckout(skus: string[]): Promise<{
+  stockMap: Map<string, InventoryStockRow>;
+  releasedExpiredCount: number;
+  bypassedRamCache: boolean;
+}> {
+  return fetchFreshStockBySkusDirect(skus, getPgInventoryStockAdapter(), { releaseExpired: true });
 }
 
 export async function seedInventoryStockFromCatalog(updatedBy = "milo_v3_seed"): Promise<{

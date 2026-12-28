@@ -1,20 +1,23 @@
 /**
- * MILO VISION ENGINE V3.1 — Motor Multimodal Automotriz Frontier (WhatsApp Cloud API).
+ * MILO VISION ENGINE V3.3 — Motor Multimodal Automotriz Frontier + OpenRouter Quota Shield (WhatsApp Cloud API).
  *
  * - Descarga binaria íntegra en alta resolución desde Meta Graph API (`GET /{media_id}` -> `GET {url}` Bearer)
- *   con soporte `image/jpeg`, `image/png`, `image/webp` y `application/pdf` nativo.
- * - Cerebro Primario Frontier Vision: Google Gemini (`gemini-3-flash-preview` verificado live, override vía
- *   `MILO_VISION_PRIMARY_MODEL` -> respaldo `gemini-2.5-flash`) con `mediaResolution: "MEDIA_RESOLUTION_HIGH"`
- *   y razonamiento visual dinámico (`thinkingBudget: 1024` en repuestos/PDFs, `2048` en comprobantes/etiquetas difíciles).
+ *   con soporte `image/jpeg`, `image/png`, `image/webp` y `application/pdf` (texto/JPEG embebido + PDF nativo).
+ * - Quota Shield Tier-0 vía OpenRouter (`OPENROUTER_API_KEY`): ejecuta Frontier Pro real
+ *   (`google/gemini-3.1-pro-preview`) con respaldo cruzado multi-familia (`anthropic/claude-sonnet-4.5` ->
+ *   `google/gemini-3-flash-preview` -> `openai/gpt-4.1`) ANTES de tocar los `20 RPD` gratuitos de `GEMINI_API_KEY`.
+ * - Cerebro Google Directo con Circuit-Breaker Auto-Pro 15m (`gemini-3.1-pro-preview` -> `gemini-3-flash-preview` ->
+ *   `gemini-2.5-flash`), `mediaResolution: "MEDIA_RESOLUTION_HIGH"` y `thinkingBudget: 1024/2048`.
  *   Retirados definitivamente: `thinkingBudget: 0`, `gemini-2.5-flash-lite`, `gpt-4o-mini` y `nemotron-vl`.
- * - Respaldo Flagship + Doble Juez en Pagos (`>$80` USD o `confidence < 0.88` o `tamperWarning`):
- *   Anthropic (`claude-sonnet-4-5` / `claude-opus-4-5`) -> OpenAI (`gpt-4.1` / `gpt-4o`) -> juez cruzado Gemini 2.5 Flash.
+ * - Doble Juez Paralelo Cross-Family (`Promise.all`, `< 4.5s`) en Pagos (`>$80` USD o `confidence < 0.88` o `tamperWarning`):
+ *   dos familias independientes reales (`Google Gemini 3.1 Pro / 3 Flash` || `Anthropic Claude Sonnet 4.5 / OpenAI GPT-4.1`).
  * - Protocolo de Razonamiento Espacial Automotriz (orientación de cámara 0° vs 180° desde el parachoques antes de
  *   deducir polaridad +D/+I, borne JIS/SAE/DIN-LN, tecnología AGM/EFB/Calcio HP/SHD y cruce real contra `inventory_stock`).
  *
  * Sin dependencias de Next.js: 100% testeable directamente con `node --test`.
  */
 
+import zlib from "node:zlib";
 import type { VehicleMake, VehicleModelItem } from "@/data/vehicles";
 import type { InventoryStockRow } from "@/lib/inventoryStockCache";
 
@@ -98,7 +101,14 @@ export interface VisionCatalogRow {
 }
 
 export const MILO_VISION_V31_CONFIG = {
-  version: "MILO_VISION_V3_2",
+  version: "MILO_VISION_V3_3",
+  quotaShieldEnabled: true,
+  openrouterBaseUrl: "https://openrouter.ai/api/v1",
+  openrouterTier0ProModel: "google/gemini-3.1-pro-preview",
+  openrouterCrossFamilyModel: "anthropic/claude-sonnet-4.5",
+  openrouterFastFallbackModel: "google/gemini-3-flash-preview",
+  openrouterOpenAiModel: "openai/gpt-4.1",
+  openrouterProCircuitBreakerTtlMs: 15 * 60 * 1000, // 15 min TTL
   tier0AutoProModel: "gemini-3.1-pro-preview",
   autoProCircuitBreakerTtlMs: 15 * 60 * 1000, // 15 min TTL
   defaultPrimaryModel: "gemini-3-flash-preview",
@@ -119,6 +129,18 @@ export const MILO_VISION_V31_CONFIG = {
   ] as const,
 };
 
+export const MILO_VISION_V33_CONFIG = MILO_VISION_V31_CONFIG;
+
+export type VisionModelFamily = "google" | "anthropic" | "openai" | "other";
+
+export function getVisionModelFamily(provider: string | null | undefined): VisionModelFamily {
+  const p = (provider || "").toLowerCase();
+  if (/gemini|google\//.test(p)) return "google";
+  if (/claude|anthropic/.test(p)) return "anthropic";
+  if (/gpt-|openai/.test(p)) return "openai";
+  return "other";
+}
+
 export interface AutoProCircuitBreakerState {
   model: string;
   state: "CLOSED" | "OPEN";
@@ -137,6 +159,10 @@ export interface VisionDualJudgeVerdict {
   executionMode?: "parallel_promise_all" | "sequential_fallback";
   primaryProvider: string;
   secondaryProvider: string | null;
+  primaryFamily?: VisionModelFamily;
+  secondaryFamily?: VisionModelFamily | null;
+  crossFamilyIndependent?: boolean;
+  elapsedMs?: number | null;
   agreed: boolean;
   discrepancies: string[];
   secondaryAmountUsd?: number | null;
@@ -599,6 +625,7 @@ function isUsableVisionApiKey(val: string | undefined, requiredPrefix?: string):
 
 const gVision = globalThis as unknown as {
   __miloAutoProBreaker?: AutoProCircuitBreakerState;
+  __miloOpenRouterProBreaker?: AutoProCircuitBreakerState;
 };
 
 function getOrInitAutoProBreaker(): AutoProCircuitBreakerState {
@@ -618,8 +645,33 @@ function getOrInitAutoProBreaker(): AutoProCircuitBreakerState {
   return gVision.__miloAutoProBreaker;
 }
 
+function getOrInitOpenRouterProBreaker(): AutoProCircuitBreakerState {
+  if (!gVision.__miloOpenRouterProBreaker) {
+    gVision.__miloOpenRouterProBreaker = {
+      model: (
+        process.env.MILO_VISION_OPENROUTER_PRO_MODEL || MILO_VISION_V31_CONFIG.openrouterTier0ProModel
+      ).trim(),
+      state: "CLOSED",
+      openedAtMs: null,
+      nextProbeAtMs: null,
+      lastStatus: null,
+      lastReason: null,
+      consecutiveFailures: 0,
+      lastSuccessAtMs: null,
+      ttlMs: MILO_VISION_V31_CONFIG.openrouterProCircuitBreakerTtlMs,
+    };
+  }
+  return gVision.__miloOpenRouterProBreaker;
+}
+
+export function resetOpenRouterProCircuitBreakerForTests(): AutoProCircuitBreakerState {
+  gVision.__miloOpenRouterProBreaker = undefined;
+  return getOrInitOpenRouterProBreaker();
+}
+
 export function resetAutoProCircuitBreakerForTests(): AutoProCircuitBreakerState {
   gVision.__miloAutoProBreaker = undefined;
+  gVision.__miloOpenRouterProBreaker = undefined;
   return getOrInitAutoProBreaker();
 }
 
@@ -628,6 +680,15 @@ export function isAutoProCircuitOpen(nowMs: number = Date.now()): boolean {
   if (b.state !== "OPEN" || b.nextProbeAtMs === null) return false;
   if (nowMs >= b.nextProbeAtMs) {
     // TTL de 15 min vencido -> permite re-sondeo automático a gemini-3.1-pro-preview
+    return false;
+  }
+  return true;
+}
+
+export function isOpenRouterProCircuitOpen(nowMs: number = Date.now()): boolean {
+  const b = getOrInitOpenRouterProBreaker();
+  if (b.state !== "OPEN" || b.nextProbeAtMs === null) return false;
+  if (nowMs >= b.nextProbeAtMs) {
     return false;
   }
   return true;
@@ -662,6 +723,35 @@ export function recordAutoProCircuitOutcome(params: {
   return { ...b };
 }
 
+export function recordOpenRouterProCircuitOutcome(params: {
+  ok: boolean;
+  httpStatus?: number | null;
+  reason?: string | null;
+  nowMs?: number;
+}): AutoProCircuitBreakerState {
+  const nowMs = params.nowMs ?? Date.now();
+  const b = getOrInitOpenRouterProBreaker();
+  if (params.ok) {
+    b.state = "CLOSED";
+    b.openedAtMs = null;
+    b.nextProbeAtMs = null;
+    b.lastStatus = params.httpStatus ?? 200;
+    b.lastReason = null;
+    b.consecutiveFailures = 0;
+    b.lastSuccessAtMs = nowMs;
+    return { ...b };
+  }
+  if (params.httpStatus === 429 || params.httpStatus === 402 || params.httpStatus === 403) {
+    b.state = "OPEN";
+    b.openedAtMs = nowMs;
+    b.nextProbeAtMs = nowMs + b.ttlMs;
+    b.lastStatus = params.httpStatus;
+    b.lastReason = params.reason || `http_${params.httpStatus}`;
+    b.consecutiveFailures += 1;
+  }
+  return { ...b };
+}
+
 export function getAutoProCircuitBreakerSnapshot(nowMs: number = Date.now()) {
   const b = getOrInitAutoProBreaker();
   const openNow = isAutoProCircuitOpen(nowMs);
@@ -678,6 +768,55 @@ export function getAutoProCircuitBreakerSnapshot(nowMs: number = Date.now()) {
     lastSuccessAtIso: b.lastSuccessAtMs ? new Date(b.lastSuccessAtMs).toISOString() : null,
     nextProbeAtIso: b.nextProbeAtMs ? new Date(b.nextProbeAtMs).toISOString() : null,
   };
+}
+
+export function getOpenRouterProCircuitBreakerSnapshot(nowMs: number = Date.now()) {
+  const b = getOrInitOpenRouterProBreaker();
+  const openNow = isOpenRouterProCircuitOpen(nowMs);
+  const remainingCooldownSec =
+    openNow && b.nextProbeAtMs !== null ? Math.max(0, Math.ceil((b.nextProbeAtMs - nowMs) / 1000)) : 0;
+  return {
+    model: b.model,
+    state: openNow ? ("OPEN" as const) : b.state === "OPEN" ? ("HALF_OPEN_PROBE_READY" as const) : ("CLOSED" as const),
+    ttlMs: b.ttlMs,
+    remainingCooldownSec,
+    lastStatus: b.lastStatus,
+    lastReason: b.lastReason,
+    consecutiveFailures: b.consecutiveFailures,
+    lastSuccessAtIso: b.lastSuccessAtMs ? new Date(b.lastSuccessAtMs).toISOString() : null,
+    nextProbeAtIso: b.nextProbeAtMs ? new Date(b.nextProbeAtMs).toISOString() : null,
+  };
+}
+
+export function resolveOrderedOpenRouterVisionModels(
+  nowMs: number = Date.now(),
+  options?: { preferGoogleFirst?: boolean }
+): string[] {
+  const proModel = (
+    process.env.MILO_VISION_OPENROUTER_PRO_MODEL || MILO_VISION_V31_CONFIG.openrouterTier0ProModel
+  ).trim();
+  const claudeModel = (
+    process.env.MILO_VISION_OPENROUTER_CLAUDE_MODEL || MILO_VISION_V31_CONFIG.openrouterCrossFamilyModel
+  ).trim();
+  const flashModel = (
+    process.env.MILO_VISION_OPENROUTER_FLASH_MODEL || MILO_VISION_V31_CONFIG.openrouterFastFallbackModel
+  ).trim();
+  const openaiModel = (
+    process.env.MILO_VISION_OPENROUTER_OPENAI_MODEL || MILO_VISION_V31_CONFIG.openrouterOpenAiModel
+  ).trim();
+
+  const proOpen = isOpenRouterProCircuitOpen(nowMs);
+  const rawList = options?.preferGoogleFirst
+    ? proOpen
+      ? [flashModel, claudeModel, openaiModel]
+      : [proModel, flashModel, claudeModel, openaiModel]
+    : proOpen
+    ? [claudeModel, flashModel, openaiModel]
+    : [proModel, claudeModel, flashModel, openaiModel];
+
+  return Array.from(
+    new Set(rawList.filter((m) => Boolean(m) && !/(?:^|[-/])mini(?:$|[-/])|nemotron|flash-lite/i.test(m)))
+  );
 }
 
 export function resolveOrderedGeminiVisionModels(nowMs: number = Date.now()): string[] {
@@ -712,9 +851,27 @@ export function isLikelyPaymentReceiptInput(params: {
 }
 
 export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
+  const openrouterConfigured = isUsableVisionApiKey(process.env.OPENROUTER_API_KEY, "sk-or-");
   const geminiConfigured = isUsableVisionApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
   const anthropicConfigured = isUsableVisionApiKey(process.env.ANTHROPIC_API_KEY, "sk-ant-");
   const openaiConfigured = isUsableVisionApiKey(process.env.OPENAI_API_KEY, "sk-");
+
+  const preferOpenRouter =
+    openrouterConfigured &&
+    (process.env.MILO_VISION_PREFER_OPENROUTER || "").trim().toLowerCase() !== "false";
+
+  const openrouterProModel = (
+    process.env.MILO_VISION_OPENROUTER_PRO_MODEL || MILO_VISION_V31_CONFIG.openrouterTier0ProModel
+  ).trim();
+  const openrouterClaudeModel = (
+    process.env.MILO_VISION_OPENROUTER_CLAUDE_MODEL || MILO_VISION_V31_CONFIG.openrouterCrossFamilyModel
+  ).trim();
+  const openrouterFlashModel = (
+    process.env.MILO_VISION_OPENROUTER_FLASH_MODEL || MILO_VISION_V31_CONFIG.openrouterFastFallbackModel
+  ).trim();
+  const openrouterOpenAiModel = (
+    process.env.MILO_VISION_OPENROUTER_OPENAI_MODEL || MILO_VISION_V31_CONFIG.openrouterOpenAiModel
+  ).trim();
 
   const tier0AutoProModel = (
     process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel
@@ -734,10 +891,20 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
   const openaiModel = /mini/i.test(openaiModelRaw) ? MILO_VISION_V31_CONFIG.defaultOpenAiModel : openaiModelRaw;
 
   const autoProCircuitBreaker = getAutoProCircuitBreakerSnapshot(nowMs);
-  const effectiveActivePrimaryModel =
-    autoProCircuitBreaker.state === "OPEN" ? primaryModel : tier0AutoProModel;
+  const openrouterProCircuitBreaker = getOpenRouterProCircuitBreakerSnapshot(nowMs);
+  const openrouterCascade = resolveOrderedOpenRouterVisionModels(nowMs);
 
-  const secondaryJudgeProvider = anthropicConfigured
+  const effectiveActivePrimaryModel = preferOpenRouter
+    ? `openrouter:${openrouterCascade[0] || openrouterProModel}`
+    : autoProCircuitBreaker.state === "OPEN"
+    ? openrouterConfigured
+      ? `openrouter:${openrouterCascade[0] || openrouterProModel}`
+      : primaryModel
+    : tier0AutoProModel;
+
+  const secondaryJudgeProvider = openrouterConfigured
+    ? `openrouter:${openrouterClaudeModel}`
+    : anthropicConfigured
     ? `anthropic:${anthropicModel}`
     : openaiConfigured
     ? `openai:${openaiModel}`
@@ -745,12 +912,24 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
     ? `gemini:${fallbackModel}`
     : "none";
 
+  const primaryFamily = getVisionModelFamily(effectiveActivePrimaryModel);
+  const secondaryFamily = getVisionModelFamily(secondaryJudgeProvider);
+  const dualJudgeCrossFamilyIndependent =
+    primaryFamily !== "other" && secondaryFamily !== "other" && primaryFamily !== secondaryFamily;
+
   return {
     version: MILO_VISION_V31_CONFIG.version,
+    quotaShieldActive: preferOpenRouter,
+    quotaShieldProvider: preferOpenRouter ? ("openrouter" as const) : ("none" as const),
     tier0AutoProModel,
     effectiveActivePrimaryModel,
     primaryModel,
     fallbackModel,
+    openrouterProModel,
+    openrouterClaudeModel,
+    openrouterFlashModel,
+    openrouterOpenAiModel,
+    openrouterCascade,
     anthropicModel,
     openaiModel,
     mediaResolution: MILO_VISION_V31_CONFIG.mediaResolution,
@@ -759,10 +938,13 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
     dualJudgeAmountThresholdUsd: MILO_VISION_V31_CONFIG.dualJudgeAmountThresholdUsd,
     dualJudgeConfidenceFloor: MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor,
     dualJudgeExecutionMode: MILO_VISION_V31_CONFIG.dualJudgeExecutionMode,
+    dualJudgeCrossFamilyIndependent,
     secondaryJudgeProvider,
     autoProCircuitBreaker,
+    openrouterProCircuitBreaker,
     retiredModelsRemoved: [...MILO_VISION_V31_CONFIG.retiredModelsRemoved],
     providersConfigured: {
+      openrouter: openrouterConfigured,
       gemini: geminiConfigured,
       anthropic: anthropicConfigured,
       openai: openaiConfigured,
@@ -818,10 +1000,12 @@ export function reconcilePaymentDualJudge(params: {
   secondary: RawVisionModelPayload | null;
   triggerReason: string;
   executionMode?: "parallel_promise_all" | "sequential_fallback";
+  elapsedMs?: number | null;
 }): RawVisionModelPayload {
   const { primary, secondary, triggerReason } = params;
   const executionMode = params.executionMode || "parallel_promise_all";
-  const primaryProvider = primary.provider || "gemini:primary";
+  const primaryProvider = primary.provider || "openrouter:google/gemini-3.1-pro-preview";
+  const primaryFamily = getVisionModelFamily(primaryProvider);
   if (!secondary) {
     return {
       ...primary,
@@ -833,6 +1017,10 @@ export function reconcilePaymentDualJudge(params: {
           executionMode,
           primaryProvider,
           secondaryProvider: null,
+          primaryFamily,
+          secondaryFamily: null,
+          crossFamilyIndependent: false,
+          elapsedMs: params.elapsedMs ?? null,
           agreed: false,
           discrepancies: ["secondary_judge_unavailable"],
         },
@@ -870,6 +1058,10 @@ export function reconcilePaymentDualJudge(params: {
   }
 
   const agreed = discrepancies.length === 0;
+  const secondaryProvider = secondary.provider || "secondary_judge";
+  const secondaryFamily = getVisionModelFamily(secondaryProvider);
+  const crossFamilyIndependent =
+    primaryFamily !== "other" && secondaryFamily !== "other" && primaryFamily !== secondaryFamily;
   const mergedExtracted: VisionExtractedFields = {
     ...pExt,
     bankName: pExt.bankName || sExt.bankName || null,
@@ -885,7 +1077,11 @@ export function reconcilePaymentDualJudge(params: {
       triggerReason,
       executionMode,
       primaryProvider,
-      secondaryProvider: secondary.provider || "secondary_judge",
+      secondaryProvider,
+      primaryFamily,
+      secondaryFamily,
+      crossFamilyIndependent,
+      elapsedMs: params.elapsedMs ?? null,
       agreed,
       discrepancies,
       secondaryAmountUsd: sExt.receiptAmountUsd ?? null,
@@ -902,6 +1098,335 @@ export function reconcilePaymentDualJudge(params: {
       : Math.min(primary.confidence, 0.72),
     extracted: mergedExtracted,
   };
+}
+
+function decodePdfLiteralString(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === "n") {
+        out += "\n";
+        i++;
+      } else if (next === "r") {
+        out += "\r";
+        i++;
+      } else if (next === "t") {
+        out += "\t";
+        i++;
+      } else if (next === "(" || next === ")" || next === "\\") {
+        out += next;
+        i++;
+      } else if (/[0-7]/.test(next)) {
+        const oct = raw.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] || "";
+        if (oct) {
+          out += String.fromCharCode(parseInt(oct, 8));
+          i += oct.length;
+        }
+      } else {
+        i++;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function decodePdfHexString(hexRaw: string): string {
+  const clean = hexRaw.replace(/[^0-9a-fA-F]/g, "");
+  if (clean.length < 2) return "";
+  const padded = clean.length % 2 === 1 ? `${clean}0` : clean;
+  const bytes = Buffer.from(padded, "hex");
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let utf16 = "";
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      const code = (bytes[i] << 8) | bytes[i + 1];
+      if (code >= 32 || code === 10 || code === 9) utf16 += String.fromCharCode(code);
+    }
+    return utf16;
+  }
+  return bytes.toString("latin1");
+}
+
+function extractTextOperatorsFromPdfStream(streamText: string): string[] {
+  const chunks: string[] = [];
+  // Parenthesized strings followed by Tj / ' / "
+  const litRe = /\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")/g;
+  let m: RegExpExecArray | null;
+  while ((m = litRe.exec(streamText)) !== null) {
+    const decoded = decodePdfLiteralString(m[1]).trim();
+    if (decoded) chunks.push(decoded);
+  }
+  // TJ arrays: [(TEXT) -20 (MORE)] TJ
+  const tjArrRe = /\[([^\]]{1,4000})\]\s*TJ/g;
+  while ((m = tjArrRe.exec(streamText)) !== null) {
+    const inner = m[1];
+    let joined = "";
+    const partRe = /\(((?:\\.|[^\\()])*)\)|<([0-9a-fA-F\s]+)>/g;
+    let p: RegExpExecArray | null;
+    while ((p = partRe.exec(inner)) !== null) {
+      if (p[1] !== undefined) joined += decodePdfLiteralString(p[1]);
+      else if (p[2] !== undefined) joined += decodePdfHexString(p[2]);
+    }
+    if (joined.trim()) chunks.push(joined.trim());
+  }
+  // Hex strings followed by Tj
+  const hexRe = /<([0-9a-fA-F\s]{4,2000})>\s*Tj/g;
+  while ((m = hexRe.exec(streamText)) !== null) {
+    const decoded = decodePdfHexString(m[1]).trim();
+    if (decoded) chunks.push(decoded);
+  }
+  return chunks;
+}
+
+/**
+ * Extractor puro Node.js (0 dependencias nativas, 100% Vercel Serverless) para comprobantes PDF:
+ * 1) Detecta imagen JPEG raster embebida de alta resolución (capturas/escaneos guardados como PDF).
+ * 2) Extrae texto estructurado de streams PDF (sin compresión o FlateDecode vía `node:zlib`),
+ *    permitiendo auditoría Frontier Pro + Doble Juez Cross-Family vía OpenRouter sin bloqueo HTTP 402.
+ */
+export function extractPdfVisualAndTextFallback(buffer: Buffer): {
+  embeddedJpegBase64: string | null;
+  extractedText: string;
+} {
+  if (!buffer || buffer.length < 16) {
+    return { embeddedJpegBase64: null, extractedText: "" };
+  }
+
+  // 1. Buscar la imagen JPEG embebida más grande dentro del PDF (>= 2 KB)
+  let bestJpeg: Buffer | null = null;
+  let searchPos = 0;
+  while (searchPos < buffer.length - 4) {
+    const soi = buffer.indexOf(Buffer.from([0xff, 0xd8, 0xff]), searchPos);
+    if (soi < 0) break;
+    const eoi = buffer.indexOf(Buffer.from([0xff, 0xd9]), soi + 4);
+    if (eoi < 0) break;
+    const len = eoi + 2 - soi;
+    if (len >= 2048 && len <= 8 * 1024 * 1024) {
+      if (!bestJpeg || len > bestJpeg.length) {
+        bestJpeg = buffer.subarray(soi, eoi + 2);
+      }
+    }
+    searchPos = eoi + 2;
+  }
+
+  // 2. Extraer streams de texto PDF (raw o FlateDecode)
+  const textFragments: string[] = [];
+  const streamToken = Buffer.from("stream");
+  const endStreamToken = Buffer.from("endstream");
+  let offset = 0;
+  let streamsInspected = 0;
+
+  while (offset < buffer.length && streamsInspected < 80) {
+    const sIdx = buffer.indexOf(streamToken, offset);
+    if (sIdx < 0) break;
+    // Asegurar que "stream" no sea parte de "endstream"
+    if (sIdx >= 3 && buffer.subarray(sIdx - 3, sIdx).toString("ascii") === "end") {
+      offset = sIdx + 6;
+      continue;
+    }
+    let dataStart = sIdx + 6;
+    if (buffer[dataStart] === 0x0d && buffer[dataStart + 1] === 0x0a) dataStart += 2;
+    else if (buffer[dataStart] === 0x0a || buffer[dataStart] === 0x0d) dataStart += 1;
+    else {
+      offset = sIdx + 6;
+      continue;
+    }
+
+    const eIdx = buffer.indexOf(endStreamToken, dataStart);
+    if (eIdx < 0) break;
+    streamsInspected += 1;
+    offset = eIdx + 9;
+
+    let dataEnd = eIdx;
+    while (dataEnd > dataStart && (buffer[dataEnd - 1] === 0x0a || buffer[dataEnd - 1] === 0x0d)) {
+      dataEnd--;
+    }
+    if (dataEnd <= dataStart || dataEnd - dataStart > 4 * 1024 * 1024) continue;
+
+    const rawSlice = buffer.subarray(dataStart, dataEnd);
+    // Ignorar streams binarios JPEG directamente
+    if (rawSlice.length >= 3 && rawSlice[0] === 0xff && rawSlice[1] === 0xd8 && rawSlice[2] === 0xff) {
+      continue;
+    }
+
+    let decodedBuf: Buffer = rawSlice;
+    const looksZlib =
+      rawSlice.length >= 2 &&
+      rawSlice[0] === 0x78 &&
+      (rawSlice[1] === 0x01 || rawSlice[1] === 0x5e || rawSlice[1] === 0x9c || rawSlice[1] === 0xda);
+    if (looksZlib) {
+      try {
+        decodedBuf = zlib.inflateSync(rawSlice);
+      } catch (inflateErr) {
+        console.warn("[MiloVision] pdf_stream_inflate_skipped", {
+          streamIndex: streamsInspected,
+          error: inflateErr instanceof Error ? inflateErr.message : String(inflateErr),
+        });
+        continue;
+      }
+    }
+
+    const asText = decodedBuf.toString("latin1");
+    if (asText.includes("Tj") || asText.includes("TJ") || asText.includes("BT")) {
+      const extracted = extractTextOperatorsFromPdfStream(asText);
+      if (extracted.length > 0) textFragments.push(...extracted);
+    }
+  }
+
+  const cleanedText = textFragments
+    .join(" \n ")
+    .replace(/[^\x20-\x7E\xA0-\xFF\n\t]/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 4000);
+
+  return {
+    embeddedJpegBase64: bestJpeg ? bestJpeg.toString("base64") : null,
+    extractedText: cleanedText,
+  };
+}
+
+async function callOpenRouterVisionExtractorDetailed(params: {
+  apiKey: string;
+  model: string;
+  buffer: Buffer;
+  base64: string;
+  mimeType: string;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+}): Promise<{ payload: RawVisionModelPayload | null; httpStatus: number | null; errorReason: string | null }> {
+  const baseUrl = (process.env.OPENROUTER_BASE_URL || MILO_VISION_V31_CONFIG.openrouterBaseUrl)
+    .trim()
+    .replace(/\/+$/, "");
+  const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
+  const promptText = params.caption?.trim()
+    ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
+    : basePrompt;
+
+  const isPdf = params.mimeType === "application/pdf";
+  const contentBlocks: Array<Record<string, unknown>> = [];
+  let useNativePdfPlugin = false;
+
+  if (isPdf) {
+    const pdfFallback = extractPdfVisualAndTextFallback(params.buffer);
+    if (pdfFallback.embeddedJpegBase64 || pdfFallback.extractedText.length >= 20) {
+      const pdfPrompt = pdfFallback.extractedText
+        ? `${promptText}\n\n[CONTENIDO TEXTUAL EXTRAÍDO DE COMPROBANTE PDF (${params.filename || "comprobante.pdf"})]:\n${pdfFallback.extractedText}`
+        : `${promptText}\n\n[IMAGEN DE PÁGINA EXTRAÍDA DE PDF (${params.filename || "comprobante.pdf"})]`;
+      contentBlocks.push({ type: "text", text: pdfPrompt });
+      if (pdfFallback.embeddedJpegBase64) {
+        contentBlocks.push({
+          type: "image_url",
+          image_url: {
+            url: `data:image/jpeg;base64,${pdfFallback.embeddedJpegBase64}`,
+            detail: "high",
+          },
+        });
+      }
+    } else {
+      useNativePdfPlugin = true;
+      contentBlocks.push({ type: "text", text: promptText });
+      contentBlocks.push({
+        type: "file",
+        file: {
+          filename: params.filename || "comprobante.pdf",
+          file_data: `data:application/pdf;base64,${params.base64}`,
+        },
+      });
+    }
+  } else {
+    contentBlocks.push({ type: "text", text: promptText });
+    contentBlocks.push({
+      type: "image_url",
+      image_url: {
+        url: `data:${params.mimeType};base64,${params.base64}`,
+        detail: "high",
+      },
+    });
+  }
+
+  const isProThinkingModel = /gemini-3\.1-pro|gemini-2\.5-pro/i.test(params.model);
+  const initialMaxTokens = params.maxTokens ?? (isProThinkingModel ? 850 : 650);
+
+  const sendOpenRouterRequest = async (maxTokensToUse: number) => {
+    const reqBody: Record<string, unknown> = {
+      model: params.model,
+      temperature: 0,
+      max_tokens: maxTokensToUse,
+      response_format: { type: "json_object" },
+      messages: [{ role: "user", content: contentBlocks }],
+    };
+    if (isProThinkingModel) {
+      reqBody.reasoning = { effort: "low" };
+    }
+    if (useNativePdfPlugin) {
+      reqBody.plugins = [{ id: "file-parser", pdf: { engine: "native" } }];
+    }
+    return fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.apiKey}`,
+        "HTTP-Referer": "https://www.liderpropedernales.com",
+        "X-Title": "LiderPro Milo Vision V3.3",
+      },
+      body: JSON.stringify(reqBody),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 14000),
+    });
+  };
+
+  try {
+    let res = await sendOpenRouterRequest(initialMaxTokens);
+    // Si OpenRouter reporta 402 por pre-reserva de max_tokens con saldo acotado, reintentar 1 vez con 450 tokens
+    if (res.status === 402 && !useNativePdfPlugin && initialMaxTokens > 450) {
+      res = await sendOpenRouterRequest(450);
+    }
+
+    if (!res.ok) {
+      console.warn("[MiloVision] openrouter_http_error", {
+        model: params.model,
+        status: res.status,
+        isPdf,
+        useNativePdfPlugin,
+      });
+      return { payload: null, httpStatus: res.status, errorReason: `http_${res.status}` };
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }>;
+        };
+      }>;
+    };
+    const rawContent = data.choices?.[0]?.message?.content;
+    const text =
+      typeof rawContent === "string"
+        ? rawContent
+        : Array.isArray(rawContent)
+        ? rawContent
+            .filter((part) => typeof part?.text === "string")
+            .map((part) => part.text || "")
+            .join("")
+        : "";
+    const parsed = parseStructuredVisionJson(text, `openrouter:${params.model}`);
+    return {
+      payload: parsed,
+      httpStatus: res.status,
+      errorReason: parsed ? null : "invalid_json_output",
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[MiloVision] openrouter_call_exception", { model: params.model, error: msg });
+    return { payload: null, httpStatus: null, errorReason: msg };
+  }
 }
 
 async function callGeminiVisionExtractorDetailed(params: {
@@ -1106,14 +1631,49 @@ async function callOpenAiFlagshipVisionExtractor(params: {
 
 async function runPaymentDualJudgeExtractor(params: {
   primaryProvider: string;
+  buffer: Buffer;
   base64: string;
   mimeType: string;
   caption?: string;
+  filename?: string;
 }): Promise<RawVisionModelPayload | null> {
   const cfg = getMiloVisionRuntimeConfig();
+  const primaryFamily = getVisionModelFamily(params.primaryProvider);
 
+  // 1. V3.3 Cross-Family Dual-Judge vía OpenRouter (dos familias independientes reales, 0 RPD gratis consumidos):
+  //    Si primario es Google (Gemini 3.1 Pro / 3 Flash) -> Juez #2 corre Anthropic Claude Sonnet 4.5 -> OpenAI GPT-4.1.
+  //    Si primario es Anthropic -> Juez #2 corre OpenAI GPT-4.1 -> Google Gemini 3 Flash.
+  const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
+  if (isUsableVisionApiKey(openrouterKey, "sk-or-")) {
+    const crossFamilyCandidates =
+      primaryFamily === "google"
+        ? [cfg.openrouterClaudeModel, cfg.openrouterOpenAiModel]
+        : primaryFamily === "anthropic"
+        ? [cfg.openrouterOpenAiModel, cfg.openrouterFlashModel]
+        : primaryFamily === "openai"
+        ? [cfg.openrouterClaudeModel, cfg.openrouterFlashModel]
+        : [cfg.openrouterClaudeModel, cfg.openrouterOpenAiModel];
+
+    for (const model of Array.from(new Set(crossFamilyCandidates.filter(Boolean)))) {
+      const detailed = await callOpenRouterVisionExtractorDetailed({
+        apiKey: openrouterKey,
+        model,
+        buffer: params.buffer,
+        base64: params.base64,
+        mimeType: params.mimeType,
+        caption: params.caption,
+        filename: params.filename,
+        systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+        timeoutMs: 10000,
+        maxTokens: 480,
+      });
+      if (detailed.payload) return detailed.payload;
+    }
+  }
+
+  // 2. Respaldo directo Anthropic / OpenAI si sus llaves dedicadas existen
   const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
-  if (isUsableVisionApiKey(anthropicKey, "sk-ant-") && !params.primaryProvider.startsWith("anthropic:")) {
+  if (isUsableVisionApiKey(anthropicKey, "sk-ant-") && primaryFamily !== "anthropic") {
     try {
       const res = await callAnthropicVisionExtractor({
         apiKey: anthropicKey,
@@ -1135,7 +1695,7 @@ async function runPaymentDualJudgeExtractor(params: {
   if (
     params.mimeType !== "application/pdf" &&
     isUsableVisionApiKey(openaiKey, "sk-") &&
-    !params.primaryProvider.startsWith("openai:")
+    primaryFamily !== "openai"
   ) {
     try {
       const res = await callOpenAiFlagshipVisionExtractor({
@@ -1154,9 +1714,7 @@ async function runPaymentDualJudgeExtractor(params: {
     }
   }
 
-  // Respaldo cruzado de segunda generación distinto al primario:
-  // Siempre usa `fallbackModel` (`gemini-2.5-flash`) frente a Gemini 3 (`3.1-pro` o `3-flash`),
-  // y solo pivota a `primaryModel` si el primario ya corrió en `fallbackModel`.
+  // 3. Último recurso: Gemini Directo (solo si OpenRouter/Anthropic/OpenAI no están disponibles)
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
   if (isUsableVisionApiKey(geminiKey)) {
     const secondaryGeminiModel =
@@ -1183,19 +1741,89 @@ async function runPaymentDualJudgeExtractor(params: {
   return null;
 }
 
-async function runPrimaryVisionExtractionPass(params: {
+async function runOpenRouterVisionCascadePass(params: {
+  apiKey: string;
+  buffer: Buffer;
   base64: string;
   safeMime: string;
   caption?: string;
+  filename?: string;
+  preferGoogleFirst?: boolean;
+}): Promise<RawVisionModelPayload | null> {
+  const cfg = getMiloVisionRuntimeConfig();
+  const proModel = cfg.openrouterProModel;
+  const models = resolveOrderedOpenRouterVisionModels(Date.now(), {
+    preferGoogleFirst: params.preferGoogleFirst,
+  });
+
+  for (const model of models) {
+    const detailed = await callOpenRouterVisionExtractorDetailed({
+      apiKey: params.apiKey,
+      model,
+      buffer: params.buffer,
+      base64: params.base64,
+      mimeType: params.safeMime,
+      caption: params.caption,
+      filename: params.filename,
+      timeoutMs: model === proModel ? 12000 : 10000,
+      maxTokens: model === proModel ? 850 : 650,
+    });
+    if (model === proModel) {
+      if (detailed.payload) {
+        recordOpenRouterProCircuitOutcome({ ok: true, httpStatus: detailed.httpStatus ?? 200 });
+      } else if (detailed.httpStatus === 429 || detailed.httpStatus === 402 || detailed.httpStatus === 403) {
+        recordOpenRouterProCircuitOutcome({
+          ok: false,
+          httpStatus: detailed.httpStatus,
+          reason: detailed.errorReason,
+        });
+      }
+    }
+    if (detailed.payload) {
+      return detailed.payload;
+    }
+  }
+  return null;
+}
+
+async function runPrimaryVisionExtractionPass(params: {
+  buffer: Buffer;
+  base64: string;
+  safeMime: string;
+  caption?: string;
+  filename?: string;
   initialBudget: number;
+  preferGoogleFirst?: boolean;
 }): Promise<RawVisionModelPayload | null> {
   const cfg = getMiloVisionRuntimeConfig();
   const tier0Model = cfg.tier0AutoProModel;
   let primaryResult: RawVisionModelPayload | null = null;
+  let openrouterAttempted = false;
 
-  // 1. Cerebro Primario Frontier Vision Google AI con Circuit-Breaker Auto-Pro (15 min TTL)
-  //    Si `gemini-3.1-pro-preview` responde 200 OK opera como Tier-0; si responde 429/403 abre circuito 15 min
-  //    y despacha con 0 ms desperdiciados a `gemini-3-flash-preview` -> `gemini-2.5-flash`.
+  const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
+  const openrouterUsable = isUsableVisionApiKey(openrouterKey, "sk-or-");
+
+  // 0. V3.3 QUOTA SHIELD TIER-0 (OpenRouter Frontier Pro ANTES de tocar los 20 RPD de GEMINI_API_KEY directa):
+  //    Opera inmediatamente si `OPENROUTER_API_KEY` está activa (default) o si el circuit-breaker Auto-Pro de
+  //    Google Directo está abierto por 429.
+  if (openrouterUsable && (cfg.quotaShieldActive || isAutoProCircuitOpen())) {
+    openrouterAttempted = true;
+    primaryResult = await runOpenRouterVisionCascadePass({
+      apiKey: openrouterKey,
+      buffer: params.buffer,
+      base64: params.base64,
+      safeMime: params.safeMime,
+      caption: params.caption,
+      filename: params.filename,
+      preferGoogleFirst: params.preferGoogleFirst,
+    });
+    if (primaryResult) {
+      return primaryResult;
+    }
+  }
+
+  // 1. Cerebro Google AI Directo con Circuit-Breaker Auto-Pro (15 min TTL)
+  //    Solo se toca si OpenRouter no está configurado o falló completamente.
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
   if (isUsableVisionApiKey(geminiKey)) {
     const geminiModels = resolveOrderedGeminiVisionModels();
@@ -1217,6 +1845,20 @@ async function runPrimaryVisionExtractionPass(params: {
             httpStatus: detailed.httpStatus,
             reason: detailed.errorReason,
           });
+          // Si Google Directo abrió circuito por 429 y aún no intentamos OpenRouter, pivotar a OpenRouter Pro antes de gastar Flash gratis
+          if (openrouterUsable && !openrouterAttempted) {
+            openrouterAttempted = true;
+            const orFallback = await runOpenRouterVisionCascadePass({
+              apiKey: openrouterKey,
+              buffer: params.buffer,
+              base64: params.base64,
+              safeMime: params.safeMime,
+              caption: params.caption,
+              filename: params.filename,
+              preferGoogleFirst: params.preferGoogleFirst,
+            });
+            if (orFallback) return orFallback;
+          }
         }
       }
       if (detailed.payload) {
@@ -1308,7 +1950,8 @@ async function runLiveMultimodalVisionCascade(params: {
   });
 
   // 1. Si el adjunto perfila como comprobante de pago (PDF, orden pendiente o keywords de pago),
-  //    ejecutamos Juez Primario y Segundo Juez Forense EN PARALELO con `Promise.all` (<5.0s total).
+  //    ejecutamos Juez Primario (Google Gemini Pro/Flash) y Segundo Juez Forense Independiente
+  //    (Anthropic Claude Sonnet 4.5 / OpenAI GPT-4.1) EN PARALELO con `Promise.all` (<4.5s total).
   const runParallelReceiptDualJudge = isLikelyPaymentReceiptInput({
     mimeType: safeMime,
     caption: params.caption,
@@ -1318,30 +1961,40 @@ async function runLiveMultimodalVisionCascade(params: {
 
   let primaryResult: RawVisionModelPayload | null = null;
   let precomputedSecondary: RawVisionModelPayload | null = null;
+  const dualJudgeStartedAt = Date.now();
 
   if (runParallelReceiptDualJudge) {
-    const expectedPrimaryProvider = `gemini:${cfg.effectiveActivePrimaryModel}`;
+    const expectedPrimaryProvider = cfg.quotaShieldActive
+      ? `openrouter:${cfg.openrouterProModel}`
+      : `gemini:${cfg.effectiveActivePrimaryModel}`;
     const [prim, sec] = await Promise.all([
       runPrimaryVisionExtractionPass({
+        buffer: params.buffer,
         base64,
         safeMime,
         caption: params.caption,
+        filename: params.filename,
         initialBudget,
+        preferGoogleFirst: true,
       }),
       runPaymentDualJudgeExtractor({
         primaryProvider: expectedPrimaryProvider,
+        buffer: params.buffer,
         base64,
         mimeType: safeMime,
         caption: params.caption,
+        filename: params.filename,
       }),
     ]);
     primaryResult = prim || sec;
     precomputedSecondary = prim ? sec : null;
   } else {
     primaryResult = await runPrimaryVisionExtractionPass({
+      buffer: params.buffer,
       base64,
       safeMime,
       caption: params.caption,
+      filename: params.filename,
       initialBudget,
     });
   }
@@ -1350,32 +2003,62 @@ async function runLiveMultimodalVisionCascade(params: {
     return null;
   }
 
-  // 2. Doble Juez Forense en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
+  // 2. Doble Juez Forense Cross-Family en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
   const judgeDecision = shouldTriggerPaymentDualJudge(primaryResult);
   if (judgeDecision.trigger && judgeDecision.reason) {
     if (precomputedSecondary) {
+      const pFam = getVisionModelFamily(primaryResult.provider);
+      const sFam = getVisionModelFamily(precomputedSecondary.provider);
+      // Si el primario tuvo fallback a la misma familia que el secundario, buscar 1 juez de familia distinta
+      if (pFam !== "other" && pFam === sFam) {
+        const distinctSec = await runPaymentDualJudgeExtractor({
+          primaryProvider: primaryResult.provider || expectedProviderFallback(cfg),
+          buffer: params.buffer,
+          base64,
+          mimeType: safeMime,
+          caption: params.caption,
+          filename: params.filename,
+        });
+        if (distinctSec) {
+          return reconcilePaymentDualJudge({
+            primary: primaryResult,
+            secondary: distinctSec,
+            triggerReason: judgeDecision.reason,
+            executionMode: "parallel_promise_all",
+            elapsedMs: Date.now() - dualJudgeStartedAt,
+          });
+        }
+      }
       return reconcilePaymentDualJudge({
         primary: primaryResult,
         secondary: precomputedSecondary,
         triggerReason: judgeDecision.reason,
         executionMode: "parallel_promise_all",
+        elapsedMs: Date.now() - dualJudgeStartedAt,
       });
     }
     const secondary = await runPaymentDualJudgeExtractor({
-      primaryProvider: primaryResult.provider || `gemini:${cfg.primaryModel}`,
+      primaryProvider: primaryResult.provider || expectedProviderFallback(cfg),
+      buffer: params.buffer,
       base64,
       mimeType: safeMime,
       caption: params.caption,
+      filename: params.filename,
     });
     return reconcilePaymentDualJudge({
       primary: primaryResult,
       secondary,
       triggerReason: judgeDecision.reason,
       executionMode: "sequential_fallback",
+      elapsedMs: Date.now() - dualJudgeStartedAt,
     });
   }
 
   return primaryResult;
+}
+
+function expectedProviderFallback(cfg: ReturnType<typeof getMiloVisionRuntimeConfig>): string {
+  return cfg.quotaShieldActive ? `openrouter:${cfg.openrouterProModel}` : `gemini:${cfg.primaryModel}`;
 }
 
 /**

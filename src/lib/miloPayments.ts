@@ -196,7 +196,25 @@ export async function handleIncomingPaymentReceipt(
     referenceNumber: ocr.referenceNumber,
     txDatetimeRaw: ocr.txDatetimeRaw,
     ocrConfidence: ocr.confidence,
-    antifraudChecksJson: { checks: antifraud.checks, flags: antifraud.flags },
+    antifraudChecksJson: {
+      checks: antifraud.checks,
+      flags: antifraud.flags,
+      visionProvider: params.visionAnalysis?.provider ?? null,
+      dualJudge: dualJudge
+        ? {
+            triggered: dualJudge.triggered,
+            executionMode: dualJudge.executionMode ?? null,
+            primaryProvider: dualJudge.primaryProvider,
+            secondaryProvider: dualJudge.secondaryProvider,
+            primaryFamily: dualJudge.primaryFamily ?? null,
+            secondaryFamily: dualJudge.secondaryFamily ?? null,
+            crossFamilyIndependent: Boolean(dualJudge.crossFamilyIndependent),
+            agreed: dualJudge.agreed,
+            discrepancies: dualJudge.discrepancies,
+            elapsedMs: dualJudge.elapsedMs ?? null,
+          }
+        : null,
+    },
     antifraudScore: antifraud.score,
     verificationStatus: alreadyExistsRef ? "DUPLICATE_BLOCKED" : "PENDING_CAJA",
   });
@@ -380,7 +398,9 @@ export async function handleIncomingPaymentReceipt(
     destinationAcctLast4: ocr.destinationAcctLast4,
     dualJudgeSummary: dualJudge?.triggered
       ? dualJudge.agreed
-        ? `✅ Consenso${dualJudge.executionMode === "parallel_promise_all" ? " ⚡Paralelo" : ""} (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
+        ? `✅ Consenso${dualJudge.executionMode === "parallel_promise_all" ? " ⚡Paralelo" : ""}${
+            dualJudge.crossFamilyIndependent ? " Cross-Family" : ""
+          } (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
         : `⚠️ Discrepancia (${dualJudge.discrepancies.join(", ")})`
       : null,
     antifraud,

@@ -5,18 +5,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import zlib from "node:zlib";
 import {
   MILO_VISION_V31_CONFIG,
   STRUCTURED_VISION_PROMPT,
   analyzeAutomotiveImageWithVision,
+  extractPdfVisualAndTextFallback,
   getAutoProCircuitBreakerSnapshot,
   getMiloVisionRuntimeConfig,
+  getOpenRouterProCircuitBreakerSnapshot,
+  getVisionModelFamily,
   isAutoProCircuitOpen,
   isLikelyPaymentReceiptInput,
+  isOpenRouterProCircuitOpen,
   reconcilePaymentDualJudge,
   recordAutoProCircuitOutcome,
+  recordOpenRouterProCircuitOutcome,
   resetAutoProCircuitBreakerForTests,
+  resetOpenRouterProCircuitBreakerForTests,
   resolveOrderedGeminiVisionModels,
+  resolveOrderedOpenRouterVisionModels,
   resolveVisionThinkingBudget,
   shouldTriggerPaymentDualJudge,
 } from "../src/lib/miloVisionEngine.ts";
@@ -385,7 +393,7 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
   assert.match(hermesEngineSrc, /getLiveInventoryStockDirectForCheckout\(/);
   assert.match(hermesEngineSrc, /verifyCheckoutItemsAgainstFreshStock\(/);
   assert.match(tgWebhookSrc, /timingSafeEqual/);
-  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_2"/);
+  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_3"/);
   assert.match(hermesAuditSrc, /getMiloVisionRuntimeConfig\(/);
 });
 
@@ -394,45 +402,50 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
 // ============================================================================
 
 test("V3.2-01: Circuit-Breaker Auto-Pro (15 min TTL) promueve gemini-3.1-pro-preview en 200 OK y salta con 0ms tras 429/403", () => {
-  resetAutoProCircuitBreakerForTests();
-  const t0 = 1_766_850_000_000;
+  const prevOrKey = process.env.OPENROUTER_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  try {
+    resetAutoProCircuitBreakerForTests();
+    const t0 = 1_766_850_000_000;
 
-  // Estado inicial CLOSED -> Tier-0 es gemini-3.1-pro-preview
-  assert.equal(isAutoProCircuitOpen(t0), false);
-  const initialModels = resolveOrderedGeminiVisionModels(t0);
-  assert.equal(initialModels[0], "gemini-3.1-pro-preview");
-  assert.equal(initialModels[1], "gemini-3-flash-preview");
+    // Estado inicial CLOSED -> Tier-0 es gemini-3.1-pro-preview
+    assert.equal(isAutoProCircuitOpen(t0), false);
+    const initialModels = resolveOrderedGeminiVisionModels(t0);
+    assert.equal(initialModels[0], "gemini-3.1-pro-preview");
+    assert.equal(initialModels[1], "gemini-3-flash-preview");
 
-  // 503 transitorio NO abre el breaker de facturación de 15 min
-  recordAutoProCircuitOutcome({ ok: false, httpStatus: 503, reason: "http_503", nowMs: t0 });
-  assert.equal(isAutoProCircuitOpen(t0 + 1000), false);
+    // 503 transitorio NO abre el breaker de facturación de 15 min
+    recordAutoProCircuitOutcome({ ok: false, httpStatus: 503, reason: "http_503", nowMs: t0 });
+    assert.equal(isAutoProCircuitOpen(t0 + 1000), false);
 
-  // 429 (cuota Free Tier) abre circuito exactamente 15 min (900,000 ms)
-  recordAutoProCircuitOutcome({ ok: false, httpStatus: 429, reason: "http_429", nowMs: t0 });
-  assert.equal(isAutoProCircuitOpen(t0 + 1000), true);
-  assert.equal(isAutoProCircuitOpen(t0 + 14 * 60_000), true);
-  const openModels = resolveOrderedGeminiVisionModels(t0 + 5 * 60_000);
-  assert.equal(openModels[0], "gemini-3-flash-preview", "Con circuito abierto debe saltar 3.1-pro con 0ms");
-  assert.ok(!openModels.includes("gemini-3.1-pro-preview"));
+    // 429 (cuota Free Tier) abre circuito exactamente 15 min (900,000 ms)
+    recordAutoProCircuitOutcome({ ok: false, httpStatus: 429, reason: "http_429", nowMs: t0 });
+    assert.equal(isAutoProCircuitOpen(t0 + 1000), true);
+    assert.equal(isAutoProCircuitOpen(t0 + 14 * 60_000), true);
+    const openModels = resolveOrderedGeminiVisionModels(t0 + 5 * 60_000);
+    assert.equal(openModels[0], "gemini-3-flash-preview", "Con circuito abierto debe saltar 3.1-pro con 0ms");
+    assert.ok(!openModels.includes("gemini-3.1-pro-preview"));
 
-  const snapOpen = getAutoProCircuitBreakerSnapshot(t0 + 5 * 60_000);
-  assert.equal(snapOpen.state, "OPEN");
-  assert.equal(snapOpen.remainingCooldownSec, 600);
+    const snapOpen = getAutoProCircuitBreakerSnapshot(t0 + 5 * 60_000);
+    assert.equal(snapOpen.state, "OPEN");
+    assert.equal(snapOpen.remainingCooldownSec, 600);
 
-  // Al vencer los 15 min -> re-sondea gemini-3.1-pro-preview automáticamente sin redeploy
-  const tAfter15m = t0 + 15 * 60_000 + 1;
-  assert.equal(isAutoProCircuitOpen(tAfter15m), false);
-  assert.equal(getAutoProCircuitBreakerSnapshot(tAfter15m).state, "HALF_OPEN_PROBE_READY");
-  assert.equal(resolveOrderedGeminiVisionModels(tAfter15m)[0], "gemini-3.1-pro-preview");
+    // Al vencer los 15 min -> re-sondea gemini-3.1-pro-preview automáticamente sin redeploy
+    const tAfter15m = t0 + 15 * 60_000 + 1;
+    assert.equal(isAutoProCircuitOpen(tAfter15m), false);
+    assert.equal(getAutoProCircuitBreakerSnapshot(tAfter15m).state, "HALF_OPEN_PROBE_READY");
+    assert.equal(resolveOrderedGeminiVisionModels(tAfter15m)[0], "gemini-3.1-pro-preview");
 
-  // Al responder 200 OK -> cierra circuito y queda operando como Tier-0
-  recordAutoProCircuitOutcome({ ok: true, httpStatus: 200, nowMs: tAfter15m + 500 });
-  const snapClosed = getAutoProCircuitBreakerSnapshot(tAfter15m + 1000);
-  assert.equal(snapClosed.state, "CLOSED");
-  assert.equal(snapClosed.consecutiveFailures, 0);
-  assert.equal(getMiloVisionRuntimeConfig(tAfter15m + 1000).effectiveActivePrimaryModel, "gemini-3.1-pro-preview");
-
-  resetAutoProCircuitBreakerForTests();
+    // Al responder 200 OK -> cierra circuito y queda operando como Tier-0
+    recordAutoProCircuitOutcome({ ok: true, httpStatus: 200, nowMs: tAfter15m + 500 });
+    const snapClosed = getAutoProCircuitBreakerSnapshot(tAfter15m + 1000);
+    assert.equal(snapClosed.state, "CLOSED");
+    assert.equal(snapClosed.consecutiveFailures, 0);
+    assert.equal(getMiloVisionRuntimeConfig(tAfter15m + 1000).effectiveActivePrimaryModel, "gemini-3.1-pro-preview");
+  } finally {
+    if (prevOrKey !== undefined) process.env.OPENROUTER_API_KEY = prevOrKey;
+    resetAutoProCircuitBreakerForTests();
+  }
 });
 
 test("V3.2-02: Doble Juez Paralelo en Comprobantes usa Promise.all y clasifica adjuntos de pago correctamente", () => {
@@ -443,4 +456,139 @@ test("V3.2-02: Doble Juez Paralelo en Comprobantes usa Promise.all y clasifica a
   assert.match(visionSrc, /const \[prim, sec\] = await Promise\.all\(\[/);
   assert.match(visionSrc, /executionMode:\s*"parallel_promise_all"/);
   assert.match(hermesAuditSrc, /mode:\s*"signed_pm2_forwarder_case_b"/);
+});
+
+// ============================================================================
+// BLOQUE 4 (V3.3): OPENROUTER FRONTIER PRO QUOTA SHIELD + CROSS-FAMILY DUAL-JUDGE
+// ============================================================================
+
+test("V3.3-01: OpenRouter Quota Shield opera como Tier-0 Pro y activa Cross-Family Dual-Judge antes de tocar 20 RPD gratuitos", () => {
+  const prevOrKey = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "sk-or-v1-test-quota-shield-key-1234567890";
+  try {
+    resetAutoProCircuitBreakerForTests();
+    resetOpenRouterProCircuitBreakerForTests();
+    const t0 = 1_766_900_000_000;
+
+    const cfg = getMiloVisionRuntimeConfig(t0);
+    assert.equal(cfg.version, "MILO_VISION_V3_3");
+    assert.equal(cfg.quotaShieldActive, true);
+    assert.equal(cfg.quotaShieldProvider, "openrouter");
+    assert.equal(cfg.providersConfigured.openrouter, true);
+    assert.equal(cfg.effectiveActivePrimaryModel, "openrouter:google/gemini-3.1-pro-preview");
+    assert.equal(cfg.secondaryJudgeProvider, "openrouter:anthropic/claude-sonnet-4.5");
+    assert.equal(cfg.dualJudgeCrossFamilyIndependent, true);
+    assert.deepEqual(resolveOrderedOpenRouterVisionModels(t0), [
+      "google/gemini-3.1-pro-preview",
+      "anthropic/claude-sonnet-4.5",
+      "google/gemini-3-flash-preview",
+      "openai/gpt-4.1",
+    ]);
+
+    // Si OpenRouter Pro recibe 429/402 -> abre breaker 15m y pivota a Claude Sonnet 4.5 -> Gemini 3 Flash -> GPT-4.1
+    recordOpenRouterProCircuitOutcome({ ok: false, httpStatus: 429, reason: "http_429", nowMs: t0 });
+    assert.equal(isOpenRouterProCircuitOpen(t0 + 1000), true);
+    assert.equal(getOpenRouterProCircuitBreakerSnapshot(t0 + 1000).state, "OPEN");
+    assert.deepEqual(resolveOrderedOpenRouterVisionModels(t0 + 1000), [
+      "anthropic/claude-sonnet-4.5",
+      "google/gemini-3-flash-preview",
+      "openai/gpt-4.1",
+    ]);
+    assert.equal(
+      getMiloVisionRuntimeConfig(t0 + 1000).effectiveActivePrimaryModel,
+      "openrouter:anthropic/claude-sonnet-4.5"
+    );
+
+    // Recupera tras 15 min
+    const tAfter = t0 + 15 * 60_000 + 5;
+    assert.equal(isOpenRouterProCircuitOpen(tAfter), false);
+    assert.equal(resolveOrderedOpenRouterVisionModels(tAfter)[0], "google/gemini-3.1-pro-preview");
+  } finally {
+    if (prevOrKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOrKey;
+    resetAutoProCircuitBreakerForTests();
+  }
+});
+
+test("V3.3-02: Doble Juez Cross-Family distingue familias reales (google vs anthropic/openai) y persiste auditoría en miloPayments", () => {
+  assert.equal(getVisionModelFamily("openrouter:google/gemini-3.1-pro-preview"), "google");
+  assert.equal(getVisionModelFamily("openrouter:anthropic/claude-sonnet-4.5"), "anthropic");
+  assert.equal(getVisionModelFamily("openrouter:openai/gpt-4.1"), "openai");
+
+  const cross = reconcilePaymentDualJudge({
+    primary: {
+      category: "PAYMENT_RECEIPT",
+      confidence: 0.96,
+      summary: "Comprobante Pichincha $118.50",
+      provider: "openrouter:google/gemini-3.1-pro-preview",
+      extracted: {
+        bankName: "Banco Pichincha",
+        destinationAcctLast4: "0525",
+        receiptAmountUsd: 118.5,
+        receiptReference: "88941275",
+        tamperWarning: false,
+      },
+    },
+    secondary: {
+      category: "PAYMENT_RECEIPT",
+      confidence: 0.95,
+      summary: "Consenso forense Claude Sonnet 4.5",
+      provider: "openrouter:anthropic/claude-sonnet-4.5",
+      extracted: {
+        destinationAcctLast4: "0525",
+        receiptAmountUsd: 118.5,
+        receiptReference: "88941275",
+        tamperWarning: false,
+      },
+    },
+    triggerReason: "high_value_gt_80_usd",
+    executionMode: "parallel_promise_all",
+    elapsedMs: 2850,
+  });
+
+  assert.equal(cross.extracted.dualJudge?.agreed, true);
+  assert.equal(cross.extracted.dualJudge?.primaryFamily, "google");
+  assert.equal(cross.extracted.dualJudge?.secondaryFamily, "anthropic");
+  assert.equal(cross.extracted.dualJudge?.crossFamilyIndependent, true);
+  assert.equal(cross.extracted.dualJudge?.elapsedMs, 2850);
+
+  const sameFamily = reconcilePaymentDualJudge({
+    primary: {
+      category: "PAYMENT_RECEIPT",
+      confidence: 0.94,
+      summary: "Comprobante",
+      provider: "gemini:gemini-3-flash-preview",
+      extracted: { receiptAmountUsd: 118.5, destinationAcctLast4: "0525", receiptReference: "88941275" },
+    },
+    secondary: {
+      category: "PAYMENT_RECEIPT",
+      confidence: 0.94,
+      summary: "Comprobante",
+      provider: "gemini:gemini-2.5-flash",
+      extracted: { receiptAmountUsd: 118.5, destinationAcctLast4: "0525", receiptReference: "88941275" },
+    },
+    triggerReason: "high_value_gt_80_usd",
+  });
+  assert.equal(sameFamily.extracted.dualJudge?.crossFamilyIndependent, false);
+
+  const paymentsSrc = fs.readFileSync(path.join(__dirname, "../src/lib/miloPayments.ts"), "utf8");
+  assert.match(paymentsSrc, /crossFamilyIndependent/);
+  assert.match(paymentsSrc, /Cross-Family/);
+});
+
+test("V3.3-03: Extractor PDF puro Node decodifica FlateDecode y texto de comprobantes bancarios para OpenRouter", () => {
+  const flateStream = zlib.deflateSync(
+    Buffer.from("BT /F1 12 Tf (BANCO PICHINCHA CTA 0525 ADRIAN MOSQUERA) Tj (MONTO $118.50 REF 88941275) Tj ET", "latin1")
+  );
+  const pdfBuf = Buffer.concat([
+    Buffer.from("%PDF-1.4\n1 0 obj << /Filter /FlateDecode /Length " + flateStream.length + " >>\nstream\n", "latin1"),
+    flateStream,
+    Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+  ]);
+
+  const parsed = extractPdfVisualAndTextFallback(pdfBuf);
+  assert.match(parsed.extractedText, /BANCO PICHINCHA/);
+  assert.match(parsed.extractedText, /0525/);
+  assert.match(parsed.extractedText, /118\.50/);
+  assert.match(parsed.extractedText, /88941275/);
 });

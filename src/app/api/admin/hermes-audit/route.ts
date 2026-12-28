@@ -111,7 +111,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_2",
+          version: "MILO_V3_3",
           visionEngine,
           audioEngine,
           telegramCashier: {

@@ -1,16 +1,23 @@
 /**
- * MILO VISION ENGINE V3.3 — Motor Multimodal Automotriz Frontier + OpenRouter Quota Shield (WhatsApp Cloud API).
+ * MILO VISION ENGINE V3.4 — Motor Multimodal Automotriz Flagship $0 (NVIDIA NIM + Groq Vision + Auto-Pro Standby).
  *
  * - Descarga binaria íntegra en alta resolución desde Meta Graph API (`GET /{media_id}` -> `GET {url}` Bearer)
  *   con soporte `image/jpeg`, `image/png`, `image/webp` y `application/pdf` (texto/JPEG embebido + PDF nativo).
- * - Quota Shield Tier-0 vía OpenRouter (`OPENROUTER_API_KEY`): ejecuta Frontier Pro real
- *   (`google/gemini-3.1-pro-preview`) con respaldo cruzado multi-familia (`anthropic/claude-sonnet-4.5` ->
- *   `google/gemini-3-flash-preview` -> `openai/gpt-4.1`) ANTES de tocar los `20 RPD` gratuitos de `GEMINI_API_KEY`.
- * - Cerebro Google Directo con Circuit-Breaker Auto-Pro 15m (`gemini-3.1-pro-preview` -> `gemini-3-flash-preview` ->
- *   `gemini-2.5-flash`), `mediaResolution: "MEDIA_RESOLUTION_HIGH"` y `thinkingBudget: 1024/2048`.
- *   Retirados definitivamente: `thinkingBudget: 0`, `gemini-2.5-flash-lite`, `gpt-4o-mini` y `nemotron-vl`.
- * - Doble Juez Paralelo Cross-Family (`Promise.all`, `< 4.5s`) en Pagos (`>$80` USD o `confidence < 0.88` o `tamperWarning`):
- *   dos familias independientes reales (`Google Gemini 3.1 Pro / 3 Flash` || `Anthropic Claude Sonnet 4.5 / OpenAI GPT-4.1`).
+ * - Normalizador Óptico NIM/Groq (`sharp`): normaliza imágenes raster y páginas JPEG embebidas de PDF a JPEG
+ *   nítido `<= 1536px` y `<= 750 KB` antes de enviarlas a NVIDIA NIM / Groq, eliminando `HTTP 400/413`.
+ * - OpenRouter SUSPENDIDO POR DEFECTO (`0` llamadas HTTP 402 y `0ms` latencia en frío); solo se activa bajo
+ *   `MILO_ENABLE_OPENROUTER=true`.
+ * - Cascada Gratuita High-Capacity (`$0`) + Auto-Pro Standby (15 min TTL):
+ *   * Probe `Auto-Pro` (`GEMINI_API_KEY` -> `gemini-3.1-pro-preview`, breaker 15m) se activa solo cuando se
+ *     vincule facturación en Google Cloud; en standby (o breaker abierto) opera 100% gratis con:
+ *     **NVIDIA NIM Flagship** (`nvidia/nemotron-3.5-super-vl-120b-a12b` 120B + `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`,
+ *     rotación de 4 llaves `nvapi-` + breaker 5m si el filtro de imagen NIM devuelve 503) ->
+ *     **Groq Flagship Multimodal** (`qwen/qwen3.8-27b` 27B visión+PDF + `openai/gpt-oss-120b` 120B auditor PDF) ->
+ *     respaldo protegido final `GEMINI_API_KEY` (`gemini-3-flash-preview` / `gemini-2.5-flash` con
+ *     `MEDIA_RESOLUTION_HIGH` y `thinkingBudget: 1024/2048`). Cero modelos `<=8B` / `gpt-4o-mini` / `flash-lite`.
+ * - Doble Juez Paralelo Cross-Provider & Cross-Family (`Promise.all`) en Comprobantes (`>$80` USD o
+ *   `confidence < 0.88` o `tamperWarning`) cruzando dos proveedores gratuitos distintos
+ *   (`NVIDIA NIM` || `Groq` / `Gemini Direct`).
  * - Protocolo de Razonamiento Espacial Automotriz (orientación de cámara 0° vs 180° desde el parachoques antes de
  *   deducir polaridad +D/+I, borne JIS/SAE/DIN-LN, tecnología AGM/EFB/Calcio HP/SHD y cruce real contra `inventory_stock`).
  *
@@ -101,14 +108,25 @@ export interface VisionCatalogRow {
 }
 
 export const MILO_VISION_V31_CONFIG = {
-  version: "MILO_VISION_V3_3",
+  version: "MILO_VISION_V3_4",
   quotaShieldEnabled: true,
+  openrouterEnabledByDefault: false,
   openrouterBaseUrl: "https://openrouter.ai/api/v1",
   openrouterTier0ProModel: "google/gemini-3.1-pro-preview",
   openrouterCrossFamilyModel: "anthropic/claude-sonnet-4.5",
   openrouterFastFallbackModel: "google/gemini-3-flash-preview",
   openrouterOpenAiModel: "openai/gpt-4.1",
   openrouterProCircuitBreakerTtlMs: 15 * 60 * 1000, // 15 min TTL
+  nvidiaNimBaseUrl: "https://integrate.api.nvidia.com/v1",
+  nvidiaNimPrimaryVlmModel: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  nvidiaNimSecondaryOmniModel: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  nvidiaNimPdfTextFallbackModel: "nvidia/nemotron-3.5-lightning-30b-a3b",
+  nvidiaNimImageBreakerTtlMs: 5 * 60 * 1000, // 5 min TTL cuando safety screening NIM devuelva 503
+  groqBaseUrl: "https://api.groq.com/openai/v1",
+  groqPrimaryVisionModel: "qwen/qwen3.8-27b",
+  groqSecondaryPdfModel: "openai/gpt-oss-120b",
+  opticalNormalizerMaxDimensionPx: 1536,
+  opticalNormalizerMaxBytes: 750 * 1024, // <= 750 KB JPEG nítido para NIM/Groq
   tier0AutoProModel: "gemini-3.1-pro-preview",
   autoProCircuitBreakerTtlMs: 15 * 60 * 1000, // 15 min TTL
   defaultPrimaryModel: "gemini-3-flash-preview",
@@ -124,21 +142,159 @@ export const MILO_VISION_V31_CONFIG = {
   retiredModelsRemoved: [
     "thinkingBudget:0",
     "gpt-4o-mini",
-    "nemotron-vl",
+    "nemotron-nano-vl-8b",
+    "cosmos-reason2-8b",
+    "gemma-3-4b-it",
     "gemini-2.5-flash-lite",
   ] as const,
 };
 
 export const MILO_VISION_V33_CONFIG = MILO_VISION_V31_CONFIG;
+export const MILO_VISION_V34_CONFIG = MILO_VISION_V31_CONFIG;
 
-export type VisionModelFamily = "google" | "anthropic" | "openai" | "other";
+export type VisionModelFamily =
+  | "google"
+  | "nvidia"
+  | "qwen"
+  | "meta"
+  | "anthropic"
+  | "openai"
+  | "other";
 
 export function getVisionModelFamily(provider: string | null | undefined): VisionModelFamily {
   const p = (provider || "").toLowerCase();
-  if (/gemini|google\//.test(p)) return "google";
+  if (/qwen/.test(p)) return "qwen";
+  if (/llama-4|llama-3\.2|meta\/|meta-llama\//.test(p)) return "meta";
+  if (/gemini|gemma|google\//.test(p)) return "google";
   if (/claude|anthropic/.test(p)) return "anthropic";
   if (/gpt-|openai/.test(p)) return "openai";
+  if (/nvidia:|nemotron/.test(p)) return "nvidia";
   return "other";
+}
+
+export function getVisionProviderVendor(provider: string | null | undefined): string {
+  const p = (provider || "").toLowerCase().trim();
+  const colon = p.indexOf(":");
+  if (colon > 0) return p.slice(0, colon);
+  if (/gemini/.test(p)) return "gemini";
+  if (/nemotron|nvidia/.test(p)) return "nvidia";
+  if (/groq/.test(p)) return "groq";
+  return "other";
+}
+
+export interface OpticalNormalizationResult {
+  buffer: Buffer;
+  mimeType: string;
+  base64: string;
+  originalBytes: number;
+  normalizedBytes: number;
+  width: number | null;
+  height: number | null;
+  qualityUsed: number | null;
+  normalized: boolean;
+}
+
+/**
+ * Normalizador Óptico NIM/Groq (V3.4):
+ * Convierte cualquier imagen raster (`image/jpeg`, `image/png`, `image/webp`) o página JPEG extraída de PDF
+ * a JPEG nítido `<= 1536px` y `<= 750 KB` antes de enviarla a NVIDIA NIM o Groq, previniendo errores `HTTP 400/413`
+ * por límite de payload base64 inline. Degrada de forma segura sobre fixtures sintéticos pequeños en tests.
+ */
+export async function normalizeImageBufferForNimGroq(
+  buffer: Buffer,
+  mimeType: string,
+  options?: { maxDimensionPx?: number; maxBytes?: number }
+): Promise<OpticalNormalizationResult> {
+  const safeMime = detectImageMimeFromMagicBytes(buffer, mimeType);
+  const originalBytes = buffer.length;
+  const maxDim = options?.maxDimensionPx ?? MILO_VISION_V31_CONFIG.opticalNormalizerMaxDimensionPx;
+  const maxBytes = options?.maxBytes ?? MILO_VISION_V31_CONFIG.opticalNormalizerMaxBytes;
+
+  if (!buffer || originalBytes < 64 || safeMime === "application/pdf") {
+    return {
+      buffer,
+      mimeType: safeMime,
+      base64: buffer.toString("base64"),
+      originalBytes,
+      normalizedBytes: originalBytes,
+      width: null,
+      height: null,
+      qualityUsed: null,
+      normalized: false,
+    };
+  }
+
+  try {
+    const sharpMod = await import("sharp");
+    const sharpFn = (sharpMod.default || sharpMod) as typeof import("sharp");
+    const dimSteps = Array.from(new Set([maxDim, Math.min(maxDim, 1280), Math.min(maxDim, 1024), 896]));
+    const qualitySteps = [88, 80, 72, 64, 56];
+
+    let bestBuf: Buffer | null = null;
+    let bestWidth: number | null = null;
+    let bestHeight: number | null = null;
+    let bestQuality: number | null = null;
+
+    for (const dim of dimSteps) {
+      for (const quality of qualitySteps) {
+        const rendered = await sharpFn(buffer, { failOn: "none" })
+          .rotate()
+          .resize({ width: dim, height: dim, fit: "inside", withoutEnlargement: true })
+          .jpeg({ quality, mozjpeg: true, chromaSubsampling: "4:2:0" })
+          .toBuffer({ resolveWithObject: true });
+
+        bestBuf = rendered.data;
+        bestWidth = rendered.info.width ?? null;
+        bestHeight = rendered.info.height ?? null;
+        bestQuality = quality;
+        if (rendered.data.length <= maxBytes) {
+          return {
+            buffer: rendered.data,
+            mimeType: "image/jpeg",
+            base64: rendered.data.toString("base64"),
+            originalBytes,
+            normalizedBytes: rendered.data.length,
+            width: bestWidth,
+            height: bestHeight,
+            qualityUsed: bestQuality,
+            normalized: true,
+          };
+        }
+      }
+    }
+
+    if (bestBuf) {
+      return {
+        buffer: bestBuf,
+        mimeType: "image/jpeg",
+        base64: bestBuf.toString("base64"),
+        originalBytes,
+        normalizedBytes: bestBuf.length,
+        width: bestWidth,
+        height: bestHeight,
+        qualityUsed: bestQuality,
+        normalized: true,
+      };
+    }
+  } catch (normErr) {
+    console.warn("[MiloVision] optical_normalizer_fallback", {
+      mimeType: safeMime,
+      bytes: originalBytes,
+      error: normErr instanceof Error ? normErr.message : String(normErr),
+    });
+  }
+
+  return {
+    buffer,
+    mimeType: safeMime,
+    base64: buffer.toString("base64"),
+    originalBytes,
+    normalizedBytes: originalBytes,
+    width: null,
+    height: null,
+    qualityUsed: null,
+    normalized: false,
+  };
 }
 
 export interface AutoProCircuitBreakerState {
@@ -162,6 +318,7 @@ export interface VisionDualJudgeVerdict {
   primaryFamily?: VisionModelFamily;
   secondaryFamily?: VisionModelFamily | null;
   crossFamilyIndependent?: boolean;
+  crossProviderIndependent?: boolean;
   elapsedMs?: number | null;
   agreed: boolean;
   discrepancies: string[];
@@ -446,11 +603,11 @@ Analiza la imagen o PDF en ALTA RESOLUCIÓN (junto con el caption del cliente si
     "batteryGroup": "24"|"27"|"31"|"34"|"42"|"48"|"65"|"N40"|"NS40"|"NS60"|"N100"|"LN2"|"LN3"|string|null,
     "batteryAh": number|null,
     "batteryCca": number|null,
+    "cameraOrientation": "0_DEG_FRONT_LABEL"|"180_DEG_BUMPER_INVERTED"|"TOP_DOWN"|"SIDE_ANGLE"|"UNKNOWN",
+    "spatialReasoningNote": string|null,
     "batteryPolarity": "I"|"D"|null,
     "terminalType": "STD_SAE"|"THIN_JIS"|"DIN_LN_RECESSED"|"STUD"|null,
     "batteryTechnology": "AGM"|"EFB"|"CALCIUM_HP"|"SHD"|"UNKNOWN",
-    "cameraOrientation": "0_DEG_FRONT_LABEL"|"180_DEG_BUMPER_INVERTED"|"TOP_DOWN"|"SIDE_ANGLE"|"UNKNOWN",
-    "spatialReasoningNote": string|null,
     "physicalState": "OK"|"SULFATED"|"SWOLLEN"|"LEAKING"|"UNKNOWN",
     "voltageSystem": "12V"|"24V_PAIR",
     "vehicleMake": string|null,
@@ -609,6 +766,29 @@ function parseStructuredVisionJson(rawText: string, provider: string): RawVision
       blurrySubjectHint: ext.blurrySubjectHint ? String(ext.blurrySubjectHint).trim() : null,
       missingVisualDetail: ext.missingVisualDetail ? String(ext.missingVisualDetail).trim() : null,
     };
+
+    // Reconciliación determinística espacial: si el modelo ya dedujo correctamente la rotación 180°
+    // en `spatialReasoningNote` (ej. "esquina inferior derecha" / "+ Derecho"), garantiza coherencia en `batteryPolarity`.
+    if (
+      extracted.cameraOrientation === "180_DEG_BUMPER_INVERTED" &&
+      extracted.spatialReasoningNote
+    ) {
+      const noteNorm = normalizeAscii(extracted.spatialReasoningNote);
+      const concludesRight =
+        /\b(esquina\s+inferior\s+derecha|inferior\s+derecha|lado\s+derecho|borne\s+derecho|\+\s*derecho|polaridad\s*["']?d\b|=>\s*\+?\s*d\b)\b/.test(
+          noteNorm
+        );
+      const concludesLeft =
+        /\b(esquina\s+inferior\s+izquierda|inferior\s+izquierda|lado\s+izquierdo|borne\s+izquierdo|\+\s*izquierdo|polaridad\s*["']?i\b|=>\s*\+?\s*i\b)\b/.test(
+          noteNorm
+        );
+      if (concludesRight && !concludesLeft) {
+        extracted.batteryPolarity = "D";
+      } else if (concludesLeft && !concludesRight) {
+        extracted.batteryPolarity = "I";
+      }
+    }
+
     return { category, confidence, summary, extracted, provider };
   } catch {
     return null;
@@ -623,23 +803,66 @@ function isUsableVisionApiKey(val: string | undefined, requiredPrefix?: string):
   return true;
 }
 
+export function getNvidiaNimVisionKeys(): string[] {
+  const raw = [
+    process.env.NVIDIA_API_KEY,
+    process.env.NVIDIA_API_KEY_2,
+    process.env.NVIDIA_API_KEY_3,
+    process.env.NVIDIA_API_KEY_4,
+    process.env.NIM_API_KEY,
+    process.env.NVIDIA_NIM_API_KEY,
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const k of raw) {
+    const clean = (k || "").trim();
+    if (isUsableVisionApiKey(clean, "nvapi-") && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export function isOpenRouterVisionEnabled(): boolean {
+  const flag = (process.env.MILO_ENABLE_OPENROUTER || "").trim().toLowerCase();
+  if (flag !== "true") return false;
+  return isUsableVisionApiKey(process.env.OPENROUTER_API_KEY, "sk-or-");
+}
+
 const gVision = globalThis as unknown as {
   __miloAutoProBreaker?: AutoProCircuitBreakerState;
   __miloOpenRouterProBreaker?: AutoProCircuitBreakerState;
+  __miloNimImageBreaker?: AutoProCircuitBreakerState;
+  __miloNimKeyCursor?: number;
 };
 
-function getOrInitAutoProBreaker(): AutoProCircuitBreakerState {
+function hasFreeFlagshipProvidersConfigured(): boolean {
+  return (
+    getNvidiaNimVisionKeys().length > 0 ||
+    isUsableVisionApiKey(process.env.GROQ_API_KEY, "gsk_")
+  );
+}
+
+function getOrInitAutoProBreaker(nowMs: number = Date.now()): AutoProCircuitBreakerState {
   if (!gVision.__miloAutoProBreaker) {
+    // V3.4: Cuando NVIDIA NIM o Groq gratuitos están activos y no se forzó probe inmediato,
+    // Auto-Pro arranca en Standby OPEN (15 min) para evitar HTTP 429 en frío mientras Google Cloud
+    // no tenga tarjeta vinculada; al vencer los 15 min re-sondea automáticamente `gemini-3.1-pro-preview`.
+    const forceImmediate =
+      (process.env.MILO_VISION_AUTO_PRO_IMMEDIATE || "").trim().toLowerCase() === "true";
+    const startInStandby = hasFreeFlagshipProvidersConfigured() && !forceImmediate;
+    const ttlMs = MILO_VISION_V31_CONFIG.autoProCircuitBreakerTtlMs;
     gVision.__miloAutoProBreaker = {
       model: (process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel).trim(),
-      state: "CLOSED",
-      openedAtMs: null,
-      nextProbeAtMs: null,
+      state: startInStandby ? "OPEN" : "CLOSED",
+      openedAtMs: startInStandby ? nowMs : null,
+      nextProbeAtMs: startInStandby ? nowMs + ttlMs : null,
       lastStatus: null,
-      lastReason: null,
+      lastReason: startInStandby ? "standby_free_flagship_active" : null,
       consecutiveFailures: 0,
       lastSuccessAtMs: null,
-      ttlMs: MILO_VISION_V31_CONFIG.autoProCircuitBreakerTtlMs,
+      ttlMs,
     };
   }
   return gVision.__miloAutoProBreaker;
@@ -664,19 +887,123 @@ function getOrInitOpenRouterProBreaker(): AutoProCircuitBreakerState {
   return gVision.__miloOpenRouterProBreaker;
 }
 
+function getOrInitNimImageBreaker(): AutoProCircuitBreakerState {
+  if (!gVision.__miloNimImageBreaker) {
+    gVision.__miloNimImageBreaker = {
+      model: (
+        process.env.MILO_VISION_NIM_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimPrimaryVlmModel
+      ).trim(),
+      state: "CLOSED",
+      openedAtMs: null,
+      nextProbeAtMs: null,
+      lastStatus: null,
+      lastReason: null,
+      consecutiveFailures: 0,
+      lastSuccessAtMs: null,
+      ttlMs: MILO_VISION_V31_CONFIG.nvidiaNimImageBreakerTtlMs,
+    };
+  }
+  return gVision.__miloNimImageBreaker;
+}
+
 export function resetOpenRouterProCircuitBreakerForTests(): AutoProCircuitBreakerState {
   gVision.__miloOpenRouterProBreaker = undefined;
   return getOrInitOpenRouterProBreaker();
 }
 
-export function resetAutoProCircuitBreakerForTests(): AutoProCircuitBreakerState {
+export function resetNimImageCircuitBreakerForTests(): AutoProCircuitBreakerState {
+  gVision.__miloNimImageBreaker = undefined;
+  return getOrInitNimImageBreaker();
+}
+
+export function resetAutoProCircuitBreakerForTests(options?: {
+  forceClosed?: boolean;
+  nowMs?: number;
+}): AutoProCircuitBreakerState {
   gVision.__miloAutoProBreaker = undefined;
   gVision.__miloOpenRouterProBreaker = undefined;
-  return getOrInitAutoProBreaker();
+  gVision.__miloNimImageBreaker = undefined;
+  if (options?.forceClosed === true) {
+    const ttlMs = MILO_VISION_V31_CONFIG.autoProCircuitBreakerTtlMs;
+    gVision.__miloAutoProBreaker = {
+      model: (process.env.MILO_VISION_TIER0_MODEL || MILO_VISION_V31_CONFIG.tier0AutoProModel).trim(),
+      state: "CLOSED",
+      openedAtMs: null,
+      nextProbeAtMs: null,
+      lastStatus: null,
+      lastReason: null,
+      consecutiveFailures: 0,
+      lastSuccessAtMs: null,
+      ttlMs,
+    };
+    return gVision.__miloAutoProBreaker;
+  }
+  return getOrInitAutoProBreaker(options?.nowMs ?? Date.now());
+}
+
+export function isNimImageCircuitOpen(nowMs: number = Date.now()): boolean {
+  const b = getOrInitNimImageBreaker();
+  if (b.state !== "OPEN" || b.nextProbeAtMs === null) return false;
+  if (nowMs >= b.nextProbeAtMs) return false;
+  return true;
+}
+
+export function recordNimImageCircuitOutcome(params: {
+  ok: boolean;
+  httpStatus?: number | null;
+  reason?: string | null;
+  nowMs?: number;
+}): AutoProCircuitBreakerState {
+  const nowMs = params.nowMs ?? Date.now();
+  const b = getOrInitNimImageBreaker();
+  if (params.ok) {
+    b.state = "CLOSED";
+    b.openedAtMs = null;
+    b.nextProbeAtMs = null;
+    b.lastStatus = params.httpStatus ?? 200;
+    b.lastReason = null;
+    b.consecutiveFailures = 0;
+    b.lastSuccessAtMs = nowMs;
+    return { ...b };
+  }
+  if (
+    params.httpStatus === 503 ||
+    params.httpStatus === 429 ||
+    params.httpStatus === 404 ||
+    params.httpStatus === 410 ||
+    params.reason?.includes("timeout") ||
+    params.reason?.includes("abort")
+  ) {
+    b.state = "OPEN";
+    b.openedAtMs = nowMs;
+    b.nextProbeAtMs = nowMs + b.ttlMs;
+    b.lastStatus = params.httpStatus ?? null;
+    b.lastReason = params.reason || `http_${params.httpStatus}`;
+    b.consecutiveFailures += 1;
+  }
+  return { ...b };
+}
+
+export function getNimImageCircuitBreakerSnapshot(nowMs: number = Date.now()) {
+  const b = getOrInitNimImageBreaker();
+  const openNow = isNimImageCircuitOpen(nowMs);
+  const remainingCooldownSec =
+    openNow && b.nextProbeAtMs !== null ? Math.max(0, Math.ceil((b.nextProbeAtMs - nowMs) / 1000)) : 0;
+  return {
+    model: b.model,
+    state: openNow ? ("OPEN" as const) : b.state === "OPEN" ? ("HALF_OPEN_PROBE_READY" as const) : ("CLOSED" as const),
+    ttlMs: b.ttlMs,
+    remainingCooldownSec,
+    lastStatus: b.lastStatus,
+    lastReason: b.lastReason,
+    consecutiveFailures: b.consecutiveFailures,
+    lastSuccessAtIso: b.lastSuccessAtMs ? new Date(b.lastSuccessAtMs).toISOString() : null,
+    nextProbeAtIso: b.nextProbeAtMs ? new Date(b.nextProbeAtMs).toISOString() : null,
+  };
 }
 
 export function isAutoProCircuitOpen(nowMs: number = Date.now()): boolean {
-  const b = getOrInitAutoProBreaker();
+  const b = getOrInitAutoProBreaker(nowMs);
   if (b.state !== "OPEN" || b.nextProbeAtMs === null) return false;
   if (nowMs >= b.nextProbeAtMs) {
     // TTL de 15 min vencido -> permite re-sondeo automático a gemini-3.1-pro-preview
@@ -753,7 +1080,7 @@ export function recordOpenRouterProCircuitOutcome(params: {
 }
 
 export function getAutoProCircuitBreakerSnapshot(nowMs: number = Date.now()) {
-  const b = getOrInitAutoProBreaker();
+  const b = getOrInitAutoProBreaker(nowMs);
   const openNow = isAutoProCircuitOpen(nowMs);
   const remainingCooldownSec =
     openNow && b.nextProbeAtMs !== null ? Math.max(0, Math.ceil((b.nextProbeAtMs - nowMs) / 1000)) : 0;
@@ -815,8 +1142,39 @@ export function resolveOrderedOpenRouterVisionModels(
     : [proModel, claudeModel, flashModel, openaiModel];
 
   return Array.from(
-    new Set(rawList.filter((m) => Boolean(m) && !/(?:^|[-/])mini(?:$|[-/])|nemotron|flash-lite/i.test(m)))
+    new Set(
+      rawList.filter(
+        (m) => Boolean(m) && !/(?:^|[-/])mini(?:$|[-/])|nemotron-nano-vl|flash-lite/i.test(m)
+      )
+    )
   );
+}
+
+export function resolveOrderedNvidiaNimVisionModels(options?: { pdfTextOnly?: boolean }): string[] {
+  const primaryVlm = (
+    process.env.MILO_VISION_NIM_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimPrimaryVlmModel
+  ).trim();
+  const secondaryOmni = (
+    process.env.MILO_VISION_NIM_OMNI_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimSecondaryOmniModel
+  ).trim();
+  const pdfFallback = (
+    process.env.MILO_VISION_NIM_PDF_FALLBACK_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimPdfTextFallbackModel
+  ).trim();
+  const raw = options?.pdfTextOnly ? [primaryVlm, secondaryOmni, pdfFallback] : [primaryVlm];
+  return Array.from(
+    new Set(raw.filter((m) => Boolean(m) && !/(?:^|[-/])(?:4b|8b)(?:$|[-/])|nano-vl|cosmos-reason2-8b/i.test(m)))
+  );
+}
+
+export function resolveOrderedGroqVisionModels(options?: { pdfTextOnly?: boolean }): string[] {
+  const primaryVision = (
+    process.env.MILO_VISION_GROQ_MODEL || MILO_VISION_V31_CONFIG.groqPrimaryVisionModel
+  ).trim();
+  const secondaryPdf = (
+    process.env.MILO_VISION_GROQ_PDF_MODEL || MILO_VISION_V31_CONFIG.groqSecondaryPdfModel
+  ).trim();
+  const raw = options?.pdfTextOnly ? [primaryVision, secondaryPdf] : [primaryVision];
+  return Array.from(new Set(raw.filter(Boolean)));
 }
 
 export function resolveOrderedGeminiVisionModels(nowMs: number = Date.now()): string[] {
@@ -851,14 +1209,31 @@ export function isLikelyPaymentReceiptInput(params: {
 }
 
 export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
-  const openrouterConfigured = isUsableVisionApiKey(process.env.OPENROUTER_API_KEY, "sk-or-");
+  const nvidiaKeys = getNvidiaNimVisionKeys();
+  const nvidiaNimConfigured = nvidiaKeys.length > 0;
+  const groqConfigured = isUsableVisionApiKey(process.env.GROQ_API_KEY, "gsk_");
+  const openrouterKeyPresent = isUsableVisionApiKey(process.env.OPENROUTER_API_KEY, "sk-or-");
+  const openrouterEnabled = isOpenRouterVisionEnabled();
   const geminiConfigured = isUsableVisionApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
   const anthropicConfigured = isUsableVisionApiKey(process.env.ANTHROPIC_API_KEY, "sk-ant-");
   const openaiConfigured = isUsableVisionApiKey(process.env.OPENAI_API_KEY, "sk-");
 
   const preferOpenRouter =
-    openrouterConfigured &&
+    openrouterEnabled &&
     (process.env.MILO_VISION_PREFER_OPENROUTER || "").trim().toLowerCase() !== "false";
+
+  const nvidiaNimPrimaryModel = (
+    process.env.MILO_VISION_NIM_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimPrimaryVlmModel
+  ).trim();
+  const nvidiaNimOmniModel = (
+    process.env.MILO_VISION_NIM_OMNI_MODEL || MILO_VISION_V31_CONFIG.nvidiaNimSecondaryOmniModel
+  ).trim();
+  const groqVisionModel = (
+    process.env.MILO_VISION_GROQ_MODEL || MILO_VISION_V31_CONFIG.groqPrimaryVisionModel
+  ).trim();
+  const groqPdfModel = (
+    process.env.MILO_VISION_GROQ_PDF_MODEL || MILO_VISION_V31_CONFIG.groqSecondaryPdfModel
+  ).trim();
 
   const openrouterProModel = (
     process.env.MILO_VISION_OPENROUTER_PRO_MODEL || MILO_VISION_V31_CONFIG.openrouterTier0ProModel
@@ -891,19 +1266,46 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
   const openaiModel = /mini/i.test(openaiModelRaw) ? MILO_VISION_V31_CONFIG.defaultOpenAiModel : openaiModelRaw;
 
   const autoProCircuitBreaker = getAutoProCircuitBreakerSnapshot(nowMs);
+  const nimImageCircuitBreaker = getNimImageCircuitBreakerSnapshot(nowMs);
   const openrouterProCircuitBreaker = getOpenRouterProCircuitBreakerSnapshot(nowMs);
-  const openrouterCascade = resolveOrderedOpenRouterVisionModels(nowMs);
+  const openrouterCascade = openrouterEnabled ? resolveOrderedOpenRouterVisionModels(nowMs) : [];
+
+  const freePrimaryCascade: string[] = [];
+  if (nvidiaNimConfigured) freePrimaryCascade.push(`nvidia:${nvidiaNimPrimaryModel}`);
+  if (groqConfigured) freePrimaryCascade.push(`groq:${groqVisionModel}`);
+  if (geminiConfigured) {
+    freePrimaryCascade.push(`gemini:${primaryModel}`);
+    freePrimaryCascade.push(`gemini:${fallbackModel}`);
+  }
 
   const effectiveActivePrimaryModel = preferOpenRouter
     ? `openrouter:${openrouterCascade[0] || openrouterProModel}`
-    : autoProCircuitBreaker.state === "OPEN"
-    ? openrouterConfigured
-      ? `openrouter:${openrouterCascade[0] || openrouterProModel}`
-      : primaryModel
-    : tier0AutoProModel;
+    : autoProCircuitBreaker.state !== "OPEN" && geminiConfigured
+    ? tier0AutoProModel
+    : nvidiaNimConfigured && nimImageCircuitBreaker.state !== "OPEN"
+    ? `nvidia:${nvidiaNimPrimaryModel}`
+    : groqConfigured
+    ? `groq:${groqVisionModel}`
+    : nvidiaNimConfigured
+    ? `nvidia:${nvidiaNimPrimaryModel}`
+    : geminiConfigured
+    ? primaryModel
+    : "none";
 
-  const secondaryJudgeProvider = openrouterConfigured
+  const secondaryJudgeProvider = preferOpenRouter
     ? `openrouter:${openrouterClaudeModel}`
+    : nvidiaNimConfigured && groqConfigured
+    ? effectiveActivePrimaryModel.startsWith("nvidia:")
+      ? `groq:${groqVisionModel}`
+      : `nvidia:${nvidiaNimPrimaryModel}`
+    : groqConfigured && geminiConfigured
+    ? effectiveActivePrimaryModel.startsWith("groq:")
+      ? `gemini:${primaryModel}`
+      : `groq:${groqVisionModel}`
+    : nvidiaNimConfigured && geminiConfigured
+    ? effectiveActivePrimaryModel.startsWith("nvidia:")
+      ? `gemini:${primaryModel}`
+      : `nvidia:${nvidiaNimPrimaryModel}`
     : anthropicConfigured
     ? `anthropic:${anthropicModel}`
     : openaiConfigured
@@ -914,15 +1316,36 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
 
   const primaryFamily = getVisionModelFamily(effectiveActivePrimaryModel);
   const secondaryFamily = getVisionModelFamily(secondaryJudgeProvider);
+  const primaryVendor = getVisionProviderVendor(effectiveActivePrimaryModel);
+  const secondaryVendor = getVisionProviderVendor(secondaryJudgeProvider);
   const dualJudgeCrossFamilyIndependent =
     primaryFamily !== "other" && secondaryFamily !== "other" && primaryFamily !== secondaryFamily;
+  const dualJudgeCrossProviderIndependent =
+    primaryVendor !== "other" && secondaryVendor !== "other" && primaryVendor !== secondaryVendor;
+
+  const freeShieldActive = !preferOpenRouter && (nvidiaNimConfigured || groqConfigured);
 
   return {
     version: MILO_VISION_V31_CONFIG.version,
-    quotaShieldActive: preferOpenRouter,
-    quotaShieldProvider: preferOpenRouter ? ("openrouter" as const) : ("none" as const),
+    quotaShieldActive: preferOpenRouter || freeShieldActive,
+    quotaShieldProvider: preferOpenRouter
+      ? ("openrouter" as const)
+      : freeShieldActive
+      ? ("nvidia_nim_groq_free" as const)
+      : ("none" as const),
+    openrouterEnabled,
     tier0AutoProModel,
     effectiveActivePrimaryModel,
+    freePrimaryCascade,
+    nvidiaNimPrimaryModel,
+    nvidiaNimOmniModel,
+    groqVisionModel,
+    groqPdfModel,
+    opticalNormalizer: {
+      maxDimensionPx: MILO_VISION_V31_CONFIG.opticalNormalizerMaxDimensionPx,
+      maxBytes: MILO_VISION_V31_CONFIG.opticalNormalizerMaxBytes,
+      format: "image/jpeg" as const,
+    },
     primaryModel,
     fallbackModel,
     openrouterProModel,
@@ -939,13 +1362,19 @@ export function getMiloVisionRuntimeConfig(nowMs: number = Date.now()) {
     dualJudgeConfidenceFloor: MILO_VISION_V31_CONFIG.dualJudgeConfidenceFloor,
     dualJudgeExecutionMode: MILO_VISION_V31_CONFIG.dualJudgeExecutionMode,
     dualJudgeCrossFamilyIndependent,
+    dualJudgeCrossProviderIndependent,
     secondaryJudgeProvider,
     autoProCircuitBreaker,
+    nimImageCircuitBreaker,
     openrouterProCircuitBreaker,
     retiredModelsRemoved: [...MILO_VISION_V31_CONFIG.retiredModelsRemoved],
     providersConfigured: {
-      openrouter: openrouterConfigured,
+      nvidiaNim: nvidiaNimConfigured,
+      nvidiaNimKeysCount: nvidiaKeys.length,
+      groq: groqConfigured,
       gemini: geminiConfigured,
+      openrouter: openrouterEnabled,
+      openrouterKeyPresent,
       anthropic: anthropicConfigured,
       openai: openaiConfigured,
     },
@@ -1004,8 +1433,9 @@ export function reconcilePaymentDualJudge(params: {
 }): RawVisionModelPayload {
   const { primary, secondary, triggerReason } = params;
   const executionMode = params.executionMode || "parallel_promise_all";
-  const primaryProvider = primary.provider || "openrouter:google/gemini-3.1-pro-preview";
+  const primaryProvider = primary.provider || "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
   const primaryFamily = getVisionModelFamily(primaryProvider);
+  const primaryVendor = getVisionProviderVendor(primaryProvider);
   if (!secondary) {
     return {
       ...primary,
@@ -1020,6 +1450,7 @@ export function reconcilePaymentDualJudge(params: {
           primaryFamily,
           secondaryFamily: null,
           crossFamilyIndependent: false,
+          crossProviderIndependent: false,
           elapsedMs: params.elapsedMs ?? null,
           agreed: false,
           discrepancies: ["secondary_judge_unavailable"],
@@ -1060,8 +1491,11 @@ export function reconcilePaymentDualJudge(params: {
   const agreed = discrepancies.length === 0;
   const secondaryProvider = secondary.provider || "secondary_judge";
   const secondaryFamily = getVisionModelFamily(secondaryProvider);
+  const secondaryVendor = getVisionProviderVendor(secondaryProvider);
   const crossFamilyIndependent =
     primaryFamily !== "other" && secondaryFamily !== "other" && primaryFamily !== secondaryFamily;
+  const crossProviderIndependent =
+    primaryVendor !== "other" && secondaryVendor !== "other" && primaryVendor !== secondaryVendor;
   const mergedExtracted: VisionExtractedFields = {
     ...pExt,
     bankName: pExt.bankName || sExt.bankName || null,
@@ -1081,6 +1515,7 @@ export function reconcilePaymentDualJudge(params: {
       primaryFamily,
       secondaryFamily,
       crossFamilyIndependent,
+      crossProviderIndependent,
       elapsedMs: params.elapsedMs ?? null,
       agreed,
       discrepancies,
@@ -1288,6 +1723,369 @@ export function extractPdfVisualAndTextFallback(buffer: Buffer): {
     embeddedJpegBase64: bestJpeg ? bestJpeg.toString("base64") : null,
     extractedText: cleanedText,
   };
+}
+
+interface PreparedFreeMediaPayload {
+  isPdf: boolean;
+  hasImage: boolean;
+  normalizedImageBase64: string | null;
+  normalizedImageMime: string;
+  extractedPdfText: string;
+  cannotUseTextOrImageOnly: boolean;
+}
+
+async function prepareNormalizedPayloadForNimGroq(params: {
+  buffer: Buffer;
+  safeMime: string;
+}): Promise<PreparedFreeMediaPayload> {
+  if (params.safeMime === "application/pdf") {
+    const pdfFallback = extractPdfVisualAndTextFallback(params.buffer);
+    let normImgB64: string | null = null;
+    if (pdfFallback.embeddedJpegBase64) {
+      const embeddedBuf = Buffer.from(pdfFallback.embeddedJpegBase64, "base64");
+      const norm = await normalizeImageBufferForNimGroq(embeddedBuf, "image/jpeg");
+      normImgB64 = norm.base64;
+    }
+    const hasText = pdfFallback.extractedText.length >= 20;
+    return {
+      isPdf: true,
+      hasImage: Boolean(normImgB64),
+      normalizedImageBase64: normImgB64,
+      normalizedImageMime: "image/jpeg",
+      extractedPdfText: pdfFallback.extractedText,
+      cannotUseTextOrImageOnly: !normImgB64 && !hasText,
+    };
+  }
+
+  const norm = await normalizeImageBufferForNimGroq(params.buffer, params.safeMime);
+  return {
+    isPdf: false,
+    hasImage: true,
+    normalizedImageBase64: norm.base64,
+    normalizedImageMime: norm.mimeType,
+    extractedPdfText: "",
+    cannotUseTextOrImageOnly: false,
+  };
+}
+
+function buildOpenAiCompatibleMultimodalContent(params: {
+  prepared: PreparedFreeMediaPayload;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  forceTextOnly?: boolean;
+}): string | Array<Record<string, unknown>> {
+  const basePrompt = params.systemPrompt || STRUCTURED_VISION_PROMPT;
+  const withCaption = params.caption?.trim()
+    ? `${basePrompt}\n\nCaption del cliente: "${params.caption.trim().slice(0, 260)}"`
+    : basePrompt;
+
+  if (params.prepared.isPdf) {
+    const pdfTextPrompt = params.prepared.extractedPdfText
+      ? `${withCaption}\n\n[CONTENIDO TEXTUAL EXTRAÍDO DE COMPROBANTE PDF (${params.filename || "comprobante.pdf"})]:\n${params.prepared.extractedPdfText}`
+      : `${withCaption}\n\n[IMAGEN DE PÁGINA EXTRAÍDA DE PDF (${params.filename || "comprobante.pdf"})]`;
+
+    if (params.prepared.hasImage && params.prepared.normalizedImageBase64 && !params.forceTextOnly) {
+      return [
+        { type: "text", text: pdfTextPrompt },
+        {
+          type: "image_url",
+          image_url: {
+            url: `data:${params.prepared.normalizedImageMime};base64,${params.prepared.normalizedImageBase64}`,
+          },
+        },
+      ];
+    }
+    return pdfTextPrompt;
+  }
+
+  return [
+    { type: "text", text: withCaption },
+    {
+      type: "image_url",
+      image_url: {
+        url: `data:${params.prepared.normalizedImageMime};base64,${params.prepared.normalizedImageBase64}`,
+      },
+    },
+  ];
+}
+
+async function callNvidiaNimVisionExtractorDetailed(params: {
+  apiKeys: string[];
+  model: string;
+  prepared: PreparedFreeMediaPayload;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+}): Promise<{ payload: RawVisionModelPayload | null; httpStatus: number | null; errorReason: string | null }> {
+  if (params.apiKeys.length === 0 || params.prepared.cannotUseTextOrImageOnly) {
+    return { payload: null, httpStatus: null, errorReason: "nim_unavailable_or_raw_pdf" };
+  }
+
+  const baseUrl = (process.env.NVIDIA_NIM_BASE_URL || MILO_VISION_V31_CONFIG.nvidiaNimBaseUrl)
+    .trim()
+    .replace(/\/+$/, "");
+  const sendsImage = params.prepared.hasImage;
+  const content = buildOpenAiCompatibleMultimodalContent({
+    prepared: params.prepared,
+    caption: params.caption,
+    filename: params.filename,
+    systemPrompt: params.systemPrompt,
+  });
+
+  const cursor = gVision.__miloNimKeyCursor ?? 0;
+  gVision.__miloNimKeyCursor = (cursor + 1) % params.apiKeys.length;
+  const maxKeyAttempts = Math.min(params.apiKeys.length, 2);
+
+  let lastStatus: number | null = null;
+  let lastReason: string | null = null;
+
+  for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
+    const apiKey = params.apiKeys[(cursor + attempt) % params.apiKeys.length];
+    try {
+      const body: Record<string, unknown> = {
+        model: params.model,
+        temperature: 0,
+        max_tokens: params.maxTokens ?? 750,
+        messages: [{ role: "user", content }],
+      };
+      if (/nemotron-3|qwen4|kimi|glm|step-5/i.test(params.model)) {
+        body.chat_template_kwargs = { enable_thinking: false };
+      }
+
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+          "User-Agent": "LiderPro-Milo-Vision/3.4",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(params.timeoutMs ?? 12000),
+      });
+      lastStatus = res.status;
+
+      if (!res.ok) {
+        lastReason = `http_${res.status}`;
+        console.warn("[MiloVision] nvidia_nim_http_error", {
+          model: params.model,
+          status: res.status,
+          sendsImage,
+          attempt: attempt + 1,
+        });
+        // 503 de safety screening en imagen aplica a todo NIM; no reintentar otra llave en vano
+        if (res.status === 503 && sendsImage) {
+          return { payload: null, httpStatus: res.status, errorReason: "nim_image_safety_503" };
+        }
+        if (res.status === 429 || res.status >= 500) {
+          continue;
+        }
+        return { payload: null, httpStatus: res.status, errorReason: lastReason };
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string | Array<{ type?: string; text?: string }>;
+          };
+        }>;
+      };
+      const rawContent = data.choices?.[0]?.message?.content;
+      const text =
+        typeof rawContent === "string"
+          ? rawContent
+          : Array.isArray(rawContent)
+          ? rawContent
+              .filter((part) => typeof part?.text === "string")
+              .map((part) => part.text || "")
+              .join("")
+          : "";
+      const parsed = parseStructuredVisionJson(text, `nvidia:${params.model}`);
+      return {
+        payload: parsed,
+        httpStatus: res.status,
+        errorReason: parsed ? null : "invalid_json_output",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastReason = msg;
+      console.warn("[MiloVision] nvidia_nim_call_exception", {
+        model: params.model,
+        sendsImage,
+        error: msg,
+      });
+    }
+  }
+
+  return { payload: null, httpStatus: lastStatus, errorReason: lastReason };
+}
+
+async function callGroqVisionExtractorDetailed(params: {
+  apiKey: string;
+  model: string;
+  prepared: PreparedFreeMediaPayload;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+}): Promise<{ payload: RawVisionModelPayload | null; httpStatus: number | null; errorReason: string | null }> {
+  if (!isUsableVisionApiKey(params.apiKey, "gsk_") || params.prepared.cannotUseTextOrImageOnly) {
+    return { payload: null, httpStatus: null, errorReason: "groq_unavailable_or_raw_pdf" };
+  }
+
+  const baseUrl = (process.env.GROQ_BASE_URL || MILO_VISION_V31_CONFIG.groqBaseUrl)
+    .trim()
+    .replace(/\/+$/, "");
+  const isTextOnlyModel = /gpt-oss/i.test(params.model);
+  if (isTextOnlyModel && (!params.prepared.isPdf || params.prepared.extractedPdfText.length < 20)) {
+    return { payload: null, httpStatus: null, errorReason: "groq_model_text_only" };
+  }
+
+  const content = buildOpenAiCompatibleMultimodalContent({
+    prepared: params.prepared,
+    caption: params.caption,
+    filename: params.filename,
+    systemPrompt: params.systemPrompt,
+    forceTextOnly: isTextOnlyModel,
+  });
+
+  try {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.apiKey}`,
+        "User-Agent": "LiderPro-Milo-Vision/3.4",
+      },
+      body: JSON.stringify({
+        model: params.model,
+        temperature: 0,
+        max_tokens: params.maxTokens ?? 750,
+        messages: [{ role: "user", content }],
+      }),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 12000),
+    });
+
+    if (!res.ok) {
+      console.warn("[MiloVision] groq_vision_http_error", {
+        model: params.model,
+        status: res.status,
+        isPdf: params.prepared.isPdf,
+      });
+      return { payload: null, httpStatus: res.status, errorReason: `http_${res.status}` };
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }>;
+        };
+      }>;
+    };
+    const rawContent = data.choices?.[0]?.message?.content;
+    const text =
+      typeof rawContent === "string"
+        ? rawContent
+        : Array.isArray(rawContent)
+        ? rawContent
+            .filter((part) => typeof part?.text === "string")
+            .map((part) => part.text || "")
+            .join("")
+        : "";
+    const parsed = parseStructuredVisionJson(text, `groq:${params.model}`);
+    return {
+      payload: parsed,
+      httpStatus: res.status,
+      errorReason: parsed ? null : "invalid_json_output",
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[MiloVision] groq_vision_call_exception", { model: params.model, error: msg });
+    return { payload: null, httpStatus: null, errorReason: msg };
+  }
+}
+
+async function runNvidiaNimCascadePass(params: {
+  prepared: PreparedFreeMediaPayload;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+}): Promise<RawVisionModelPayload | null> {
+  const keys = getNvidiaNimVisionKeys();
+  if (keys.length === 0 || params.prepared.cannotUseTextOrImageOnly) return null;
+
+  const sendsImage = params.prepared.hasImage;
+  if (sendsImage && isNimImageCircuitOpen()) {
+    return null;
+  }
+
+  const pdfTextOnly = params.prepared.isPdf && !params.prepared.hasImage;
+  const models = resolveOrderedNvidiaNimVisionModels({ pdfTextOnly });
+
+  for (const model of models) {
+    const res = await callNvidiaNimVisionExtractorDetailed({
+      apiKeys: keys,
+      model,
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+      systemPrompt: params.systemPrompt,
+      timeoutMs: params.timeoutMs ?? (sendsImage ? 10000 : 10000),
+      maxTokens: params.maxTokens,
+    });
+    if (sendsImage) {
+      if (res.payload) {
+        recordNimImageCircuitOutcome({ ok: true, httpStatus: res.httpStatus ?? 200 });
+      } else {
+        recordNimImageCircuitOutcome({
+          ok: false,
+          httpStatus: res.httpStatus,
+          reason: res.errorReason,
+        });
+      }
+    }
+    if (res.payload) return res.payload;
+  }
+  return null;
+}
+
+async function runGroqVisionCascadePass(params: {
+  prepared: PreparedFreeMediaPayload;
+  caption?: string;
+  filename?: string;
+  systemPrompt?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+  preferTextFlagship?: boolean;
+}): Promise<RawVisionModelPayload | null> {
+  const groqKey = (process.env.GROQ_API_KEY || "").trim();
+  if (!isUsableVisionApiKey(groqKey, "gsk_") || params.prepared.cannotUseTextOrImageOnly) return null;
+
+  const pdfTextOnly = params.prepared.isPdf && !params.prepared.hasImage;
+  let models = resolveOrderedGroqVisionModels({ pdfTextOnly });
+  if (params.preferTextFlagship && pdfTextOnly && models.length > 1) {
+    models = [...models].reverse();
+  }
+
+  for (const model of models) {
+    const res = await callGroqVisionExtractorDetailed({
+      apiKey: groqKey,
+      model,
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+      systemPrompt: params.systemPrompt,
+      timeoutMs: params.timeoutMs ?? 10000,
+      maxTokens: params.maxTokens,
+    });
+    if (res.payload) return res.payload;
+  }
+  return null;
 }
 
 async function callOpenRouterVisionExtractorDetailed(params: {
@@ -1634,17 +2432,44 @@ async function runPaymentDualJudgeExtractor(params: {
   buffer: Buffer;
   base64: string;
   mimeType: string;
+  prepared: PreparedFreeMediaPayload;
   caption?: string;
   filename?: string;
 }): Promise<RawVisionModelPayload | null> {
   const cfg = getMiloVisionRuntimeConfig();
   const primaryFamily = getVisionModelFamily(params.primaryProvider);
+  const primaryVendor = getVisionProviderVendor(params.primaryProvider);
 
-  // 1. V3.3 Cross-Family Dual-Judge vía OpenRouter (dos familias independientes reales, 0 RPD gratis consumidos):
-  //    Si primario es Google (Gemini 3.1 Pro / 3 Flash) -> Juez #2 corre Anthropic Claude Sonnet 4.5 -> OpenAI GPT-4.1.
-  //    Si primario es Anthropic -> Juez #2 corre OpenAI GPT-4.1 -> Google Gemini 3 Flash.
-  const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
-  if (isUsableVisionApiKey(openrouterKey, "sk-or-")) {
+  // 1. V3.4 Cross-Provider Free Dual-Judge ($0): cruza DOS proveedores gratuitos distintos (`NVIDIA NIM` || `Groq` / `Gemini Direct`).
+  //    - Si el primario esperado es NVIDIA NIM -> Juez #2 corre Groq (`qwen/qwen3.8-27b` / `openai/gpt-oss-120b`).
+  //    - Si el primario esperado es Groq (o Gemini) -> Juez #2 intenta NVIDIA NIM (si apto) -> Groq -> Gemini Directo.
+  if (primaryVendor !== "groq" && !params.prepared.cannotUseTextOrImageOnly) {
+    const groqJudge = await runGroqVisionCascadePass({
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+      systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+      timeoutMs: 10000,
+      maxTokens: 520,
+    });
+    if (groqJudge) return groqJudge;
+  }
+
+  if (primaryVendor !== "nvidia" && !params.prepared.cannotUseTextOrImageOnly) {
+    const nimJudge = await runNvidiaNimCascadePass({
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+      systemPrompt: DUAL_JUDGE_PAYMENT_PROMPT,
+      timeoutMs: 10000,
+      maxTokens: 520,
+    });
+    if (nimJudge) return nimJudge;
+  }
+
+  // 2. OpenRouter SOLO si se habilitó explícitamente `MILO_ENABLE_OPENROUTER=true`
+  if (isOpenRouterVisionEnabled()) {
+    const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
     const crossFamilyCandidates =
       primaryFamily === "google"
         ? [cfg.openrouterClaudeModel, cfg.openrouterOpenAiModel]
@@ -1671,7 +2496,7 @@ async function runPaymentDualJudgeExtractor(params: {
     }
   }
 
-  // 2. Respaldo directo Anthropic / OpenAI si sus llaves dedicadas existen
+  // 3. Respaldo directo Anthropic / OpenAI si sus llaves dedicadas existen
   const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
   if (isUsableVisionApiKey(anthropicKey, "sk-ant-") && primaryFamily !== "anthropic") {
     try {
@@ -1714,7 +2539,7 @@ async function runPaymentDualJudgeExtractor(params: {
     }
   }
 
-  // 3. Último recurso: Gemini Directo (solo si OpenRouter/Anthropic/OpenAI no están disponibles)
+  // 4. Respaldo gratuito protegido: Gemini Directo (ideal cuando primario fue Groq en imagen durante NIM 503)
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
   if (isUsableVisionApiKey(geminiKey)) {
     const secondaryGeminiModel =
@@ -1790,6 +2615,7 @@ async function runPrimaryVisionExtractionPass(params: {
   buffer: Buffer;
   base64: string;
   safeMime: string;
+  prepared: PreparedFreeMediaPayload;
   caption?: string;
   filename?: string;
   initialBudget: number;
@@ -1798,16 +2624,10 @@ async function runPrimaryVisionExtractionPass(params: {
   const cfg = getMiloVisionRuntimeConfig();
   const tier0Model = cfg.tier0AutoProModel;
   let primaryResult: RawVisionModelPayload | null = null;
-  let openrouterAttempted = false;
 
-  const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
-  const openrouterUsable = isUsableVisionApiKey(openrouterKey, "sk-or-");
-
-  // 0. V3.3 QUOTA SHIELD TIER-0 (OpenRouter Frontier Pro ANTES de tocar los 20 RPD de GEMINI_API_KEY directa):
-  //    Opera inmediatamente si `OPENROUTER_API_KEY` está activa (default) o si el circuit-breaker Auto-Pro de
-  //    Google Directo está abierto por 429.
-  if (openrouterUsable && (cfg.quotaShieldActive || isAutoProCircuitOpen())) {
-    openrouterAttempted = true;
+  // 0. OpenRouter SUSPENDIDO POR DEFECTO (solo activo si `MILO_ENABLE_OPENROUTER=true`)
+  if (isOpenRouterVisionEnabled() && (process.env.MILO_VISION_PREFER_OPENROUTER || "").trim().toLowerCase() !== "false") {
+    const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
     primaryResult = await runOpenRouterVisionCascadePass({
       apiKey: openrouterKey,
       buffer: params.buffer,
@@ -1822,12 +2642,58 @@ async function runPrimaryVisionExtractionPass(params: {
     }
   }
 
-  // 1. Cerebro Google AI Directo con Circuit-Breaker Auto-Pro (15 min TTL)
-  //    Solo se toca si OpenRouter no está configurado o falló completamente.
+  // 1. Auto-Pro Standby Probe (`GEMINI_API_KEY` -> `gemini-3.1-pro-preview`, breaker 15m):
+  //    Si el breaker NO está abierto (ej. vencieron 15 min o Google Cloud ya tiene facturación), sondea Auto-Pro.
+  //    Si devuelve 429/403, abre el breaker por 15m y cae de inmediato a la cascada gratuita NIM -> Groq.
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
-  if (isUsableVisionApiKey(geminiKey)) {
-    const geminiModels = resolveOrderedGeminiVisionModels();
-    for (const model of geminiModels) {
+  const geminiUsable = isUsableVisionApiKey(geminiKey);
+  if (geminiUsable && !isAutoProCircuitOpen()) {
+    const detailed = await callGeminiVisionExtractorDetailed({
+      apiKey: geminiKey,
+      model: tier0Model,
+      base64: params.base64,
+      mimeType: params.safeMime,
+      caption: params.caption,
+      thinkingBudget: params.initialBudget,
+    });
+    if (detailed.payload) {
+      recordAutoProCircuitOutcome({ ok: true, httpStatus: detailed.httpStatus ?? 200 });
+      return detailed.payload;
+    }
+    if (detailed.httpStatus === 429 || detailed.httpStatus === 403) {
+      recordAutoProCircuitOutcome({
+        ok: false,
+        httpStatus: detailed.httpStatus,
+        reason: detailed.errorReason,
+      });
+    }
+  }
+
+  // 2. CEREBRO PRIMARIO GRATUITO HIGH-CAPACITY ($0): NVIDIA NIM Flagship -> Groq Multimodal Flagship
+  if (!params.prepared.cannotUseTextOrImageOnly) {
+    primaryResult = await runNvidiaNimCascadePass({
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+    });
+    if (primaryResult) {
+      return primaryResult;
+    }
+
+    primaryResult = await runGroqVisionCascadePass({
+      prepared: params.prepared,
+      caption: params.caption,
+      filename: params.filename,
+    });
+    if (primaryResult) {
+      return primaryResult;
+    }
+  }
+
+  // 3. Respaldo final protegido `GEMINI_API_KEY` (`gemini-3-flash-preview` -> `gemini-2.5-flash`)
+  if (geminiUsable) {
+    const geminiFallbackModels = Array.from(new Set([cfg.primaryModel, cfg.fallbackModel].filter(Boolean)));
+    for (const model of geminiFallbackModels) {
       const detailed = await callGeminiVisionExtractorDetailed({
         apiKey: geminiKey,
         model,
@@ -1836,31 +2702,6 @@ async function runPrimaryVisionExtractionPass(params: {
         caption: params.caption,
         thinkingBudget: params.initialBudget,
       });
-      if (model === tier0Model) {
-        if (detailed.payload) {
-          recordAutoProCircuitOutcome({ ok: true, httpStatus: detailed.httpStatus ?? 200 });
-        } else if (detailed.httpStatus === 429 || detailed.httpStatus === 403) {
-          recordAutoProCircuitOutcome({
-            ok: false,
-            httpStatus: detailed.httpStatus,
-            reason: detailed.errorReason,
-          });
-          // Si Google Directo abrió circuito por 429 y aún no intentamos OpenRouter, pivotar a OpenRouter Pro antes de gastar Flash gratis
-          if (openrouterUsable && !openrouterAttempted) {
-            openrouterAttempted = true;
-            const orFallback = await runOpenRouterVisionCascadePass({
-              apiKey: openrouterKey,
-              buffer: params.buffer,
-              base64: params.base64,
-              safeMime: params.safeMime,
-              caption: params.caption,
-              filename: params.filename,
-              preferGoogleFirst: params.preferGoogleFirst,
-            });
-            if (orFallback) return orFallback;
-          }
-        }
-      }
       if (detailed.payload) {
         primaryResult = detailed.payload;
         break;
@@ -1890,7 +2731,7 @@ async function runPrimaryVisionExtractionPass(params: {
     }
   }
 
-  // 2. Respaldo Flagship Proveedor Secundario (Anthropic Claude Sonnet/Opus 4.5 -> OpenAI GPT-4.1/4o)
+  // 4. Respaldo Flagship Proveedor Secundario dedicado (Anthropic Claude Sonnet/Opus 4.5 -> OpenAI GPT-4.1)
   if (!primaryResult) {
     const anthropicKey = (process.env.ANTHROPIC_API_KEY || "").trim();
     if (isUsableVisionApiKey(anthropicKey, "sk-ant-")) {
@@ -1941,6 +2782,10 @@ async function runLiveMultimodalVisionCascade(params: {
 }): Promise<RawVisionModelPayload | null> {
   const safeMime = detectImageMimeFromMagicBytes(params.buffer, params.mimeType);
   const base64 = params.buffer.toString("base64");
+  const prepared = await prepareNormalizedPayloadForNimGroq({
+    buffer: params.buffer,
+    safeMime,
+  });
   const cfg = getMiloVisionRuntimeConfig();
   const initialBudget = resolveVisionThinkingBudget({
     mimeType: safeMime,
@@ -1950,8 +2795,8 @@ async function runLiveMultimodalVisionCascade(params: {
   });
 
   // 1. Si el adjunto perfila como comprobante de pago (PDF, orden pendiente o keywords de pago),
-  //    ejecutamos Juez Primario (Google Gemini Pro/Flash) y Segundo Juez Forense Independiente
-  //    (Anthropic Claude Sonnet 4.5 / OpenAI GPT-4.1) EN PARALELO con `Promise.all` (<4.5s total).
+  //    ejecutamos Juez Primario (NVIDIA NIM / Groq / Auto-Pro) y Segundo Juez Forense Independiente
+  //    de otro proveedor gratuito (`Groq` || `NVIDIA NIM` / `Gemini Direct`) EN PARALELO con `Promise.all`.
   const runParallelReceiptDualJudge = isLikelyPaymentReceiptInput({
     mimeType: safeMime,
     caption: params.caption,
@@ -1964,14 +2809,26 @@ async function runLiveMultimodalVisionCascade(params: {
   const dualJudgeStartedAt = Date.now();
 
   if (runParallelReceiptDualJudge) {
-    const expectedPrimaryProvider = cfg.quotaShieldActive
+    const nimEligibleAsPrimary =
+      cfg.providersConfigured.nvidiaNim &&
+      !prepared.cannotUseTextOrImageOnly &&
+      (!prepared.hasImage || !isNimImageCircuitOpen());
+    const expectedPrimaryProvider = cfg.openrouterEnabled
       ? `openrouter:${cfg.openrouterProModel}`
-      : `gemini:${cfg.effectiveActivePrimaryModel}`;
+      : cfg.autoProCircuitBreaker.state !== "OPEN" && cfg.providersConfigured.gemini
+      ? `gemini:${cfg.tier0AutoProModel}`
+      : nimEligibleAsPrimary
+      ? `nvidia:${cfg.nvidiaNimPrimaryModel}`
+      : cfg.providersConfigured.groq
+      ? `groq:${cfg.groqVisionModel}`
+      : `gemini:${cfg.primaryModel}`;
+
     const [prim, sec] = await Promise.all([
       runPrimaryVisionExtractionPass({
         buffer: params.buffer,
         base64,
         safeMime,
+        prepared,
         caption: params.caption,
         filename: params.filename,
         initialBudget,
@@ -1982,6 +2839,7 @@ async function runLiveMultimodalVisionCascade(params: {
         buffer: params.buffer,
         base64,
         mimeType: safeMime,
+        prepared,
         caption: params.caption,
         filename: params.filename,
       }),
@@ -1993,6 +2851,7 @@ async function runLiveMultimodalVisionCascade(params: {
       buffer: params.buffer,
       base64,
       safeMime,
+      prepared,
       caption: params.caption,
       filename: params.filename,
       initialBudget,
@@ -2003,19 +2862,22 @@ async function runLiveMultimodalVisionCascade(params: {
     return null;
   }
 
-  // 2. Doble Juez Forense Cross-Family en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
+  // 2. Doble Juez Forense Cross-Provider/Cross-Family en Comprobantes (`>$80` USD o `confidence < 0.88` o `tamperWarning`)
   const judgeDecision = shouldTriggerPaymentDualJudge(primaryResult);
   if (judgeDecision.trigger && judgeDecision.reason) {
     if (precomputedSecondary) {
       const pFam = getVisionModelFamily(primaryResult.provider);
       const sFam = getVisionModelFamily(precomputedSecondary.provider);
-      // Si el primario tuvo fallback a la misma familia que el secundario, buscar 1 juez de familia distinta
-      if (pFam !== "other" && pFam === sFam) {
+      const pVen = getVisionProviderVendor(primaryResult.provider);
+      const sVen = getVisionProviderVendor(precomputedSecondary.provider);
+      // Si el primario tuvo fallback al mismo proveedor/familia que el secundario, buscar 1 juez independiente distinto
+      if ((pVen !== "other" && pVen === sVen) || (pFam !== "other" && pFam === sFam)) {
         const distinctSec = await runPaymentDualJudgeExtractor({
           primaryProvider: primaryResult.provider || expectedProviderFallback(cfg),
           buffer: params.buffer,
           base64,
           mimeType: safeMime,
+          prepared,
           caption: params.caption,
           filename: params.filename,
         });
@@ -2042,6 +2904,7 @@ async function runLiveMultimodalVisionCascade(params: {
       buffer: params.buffer,
       base64,
       mimeType: safeMime,
+      prepared,
       caption: params.caption,
       filename: params.filename,
     });
@@ -2058,7 +2921,10 @@ async function runLiveMultimodalVisionCascade(params: {
 }
 
 function expectedProviderFallback(cfg: ReturnType<typeof getMiloVisionRuntimeConfig>): string {
-  return cfg.quotaShieldActive ? `openrouter:${cfg.openrouterProModel}` : `gemini:${cfg.primaryModel}`;
+  if (cfg.openrouterEnabled) return `openrouter:${cfg.openrouterProModel}`;
+  if (cfg.providersConfigured.nvidiaNim) return `nvidia:${cfg.nvidiaNimPrimaryModel}`;
+  if (cfg.providersConfigured.groq) return `groq:${cfg.groqVisionModel}`;
+  return `gemini:${cfg.primaryModel}`;
 }
 
 /**

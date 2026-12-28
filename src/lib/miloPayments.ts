@@ -199,6 +199,7 @@ export async function handleIncomingPaymentReceipt(
     antifraudChecksJson: {
       checks: antifraud.checks,
       flags: antifraud.flags,
+      visionEngineVersion: "MILO_V3_4",
       visionProvider: params.visionAnalysis?.provider ?? null,
       dualJudge: dualJudge
         ? {
@@ -209,6 +210,7 @@ export async function handleIncomingPaymentReceipt(
             primaryFamily: dualJudge.primaryFamily ?? null,
             secondaryFamily: dualJudge.secondaryFamily ?? null,
             crossFamilyIndependent: Boolean(dualJudge.crossFamilyIndependent),
+            crossProviderIndependent: Boolean(dualJudge.crossProviderIndependent),
             agreed: dualJudge.agreed,
             discrepancies: dualJudge.discrepancies,
             elapsedMs: dualJudge.elapsedMs ?? null,
@@ -399,8 +401,10 @@ export async function handleIncomingPaymentReceipt(
     dualJudgeSummary: dualJudge?.triggered
       ? dualJudge.agreed
         ? `✅ Consenso${dualJudge.executionMode === "parallel_promise_all" ? " ⚡Paralelo" : ""}${
-            dualJudge.crossFamilyIndependent ? " Cross-Family" : ""
-          } (${dualJudge.primaryProvider} + ${dualJudge.secondaryProvider || "juez2"})`
+            dualJudge.crossProviderIndependent ? " Cross-Provider" : ""
+          }${dualJudge.crossFamilyIndependent ? " Cross-Family" : ""} (${dualJudge.primaryProvider} + ${
+            dualJudge.secondaryProvider || "juez2"
+          })`
         : `⚠️ Discrepancia (${dualJudge.discrepancies.join(", ")})`
       : null,
     antifraud,

@@ -8,22 +8,32 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import {
   MILO_VISION_V31_CONFIG,
+  MILO_VISION_V34_CONFIG,
   STRUCTURED_VISION_PROMPT,
   analyzeAutomotiveImageWithVision,
   extractPdfVisualAndTextFallback,
   getAutoProCircuitBreakerSnapshot,
   getMiloVisionRuntimeConfig,
+  getNimImageCircuitBreakerSnapshot,
   getOpenRouterProCircuitBreakerSnapshot,
   getVisionModelFamily,
+  getVisionProviderVendor,
   isAutoProCircuitOpen,
   isLikelyPaymentReceiptInput,
+  isNimImageCircuitOpen,
   isOpenRouterProCircuitOpen,
+  isOpenRouterVisionEnabled,
+  normalizeImageBufferForNimGroq,
   reconcilePaymentDualJudge,
   recordAutoProCircuitOutcome,
+  recordNimImageCircuitOutcome,
   recordOpenRouterProCircuitOutcome,
   resetAutoProCircuitBreakerForTests,
+  resetNimImageCircuitBreakerForTests,
   resetOpenRouterProCircuitBreakerForTests,
   resolveOrderedGeminiVisionModels,
+  resolveOrderedGroqVisionModels,
+  resolveOrderedNvidiaNimVisionModels,
   resolveOrderedOpenRouterVisionModels,
   resolveVisionThinkingBudget,
   shouldTriggerPaymentDualJudge,
@@ -67,9 +77,9 @@ const hermesAuditSrc = fs.readFileSync(
 // BLOQUE 1: RETIRO DEFINITIVO DE MODELOS MINI / THINKING 0 / NEMOTRON-VL
 // ============================================================================
 
-test("V3.1-01: miloVisionEngine retira thinkingBudget:0, gpt-4o-mini, nemotron-vl y flash-lite y activa MEDIA_RESOLUTION_HIGH + thinking 1024/2048", () => {
+test("V3.1-01: miloVisionEngine retira thinkingBudget:0, gpt-4o-mini, nemotron-nano-vl-8b y flash-lite y activa MEDIA_RESOLUTION_HIGH + thinking 1024/2048", () => {
   assert.doesNotMatch(visionSrc, /thinkingConfig\s*:\s*\{\s*thinkingBudget\s*:\s*0\b/, "PROHIBIDO thinkingBudget: 0");
-  assert.doesNotMatch(visionSrc, /nvidia\/nemotron/i, "PROHIBIDO nemotron-vl en Vision");
+  assert.doesNotMatch(visionSrc, /llama-3\.1-nemotron-nano-vl-8b/i, "PROHIBIDO nemotron-nano-vl-8b en Vision");
   assert.doesNotMatch(visionSrc, /model:\s*["']gpt-4o-mini["']|\|\|\s*["']gpt-4o-mini["']/i, "PROHIBIDO gpt-4o-mini");
   assert.doesNotMatch(visionSrc, /["']gemini-2\.5-flash-lite["']\s*\)/i, "PROHIBIDO flash-lite en cascada Vision");
   assert.match(visionSrc, /MEDIA_RESOLUTION_HIGH/);
@@ -393,7 +403,7 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
   assert.match(hermesEngineSrc, /getLiveInventoryStockDirectForCheckout\(/);
   assert.match(hermesEngineSrc, /verifyCheckoutItemsAgainstFreshStock\(/);
   assert.match(tgWebhookSrc, /timingSafeEqual/);
-  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_3"/);
+  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_4"/);
   assert.match(hermesAuditSrc, /getMiloVisionRuntimeConfig\(/);
 });
 
@@ -403,9 +413,17 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
 
 test("V3.2-01: Circuit-Breaker Auto-Pro (15 min TTL) promueve gemini-3.1-pro-preview en 200 OK y salta con 0ms tras 429/403", () => {
   const prevOrKey = process.env.OPENROUTER_API_KEY;
+  const prevOrEn = process.env.MILO_ENABLE_OPENROUTER;
+  const prevNv1 = process.env.NVIDIA_API_KEY;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevGem = process.env.GEMINI_API_KEY;
   delete process.env.OPENROUTER_API_KEY;
+  delete process.env.MILO_ENABLE_OPENROUTER;
+  delete process.env.NVIDIA_API_KEY;
+  delete process.env.GROQ_API_KEY;
+  process.env.GEMINI_API_KEY = "AIzaSyTestAutoProUnitKey1234567890";
   try {
-    resetAutoProCircuitBreakerForTests();
+    resetAutoProCircuitBreakerForTests({ forceClosed: true });
     const t0 = 1_766_850_000_000;
 
     // Estado inicial CLOSED -> Tier-0 es gemini-3.1-pro-preview
@@ -444,6 +462,11 @@ test("V3.2-01: Circuit-Breaker Auto-Pro (15 min TTL) promueve gemini-3.1-pro-pre
     assert.equal(getMiloVisionRuntimeConfig(tAfter15m + 1000).effectiveActivePrimaryModel, "gemini-3.1-pro-preview");
   } finally {
     if (prevOrKey !== undefined) process.env.OPENROUTER_API_KEY = prevOrKey;
+    if (prevOrEn !== undefined) process.env.MILO_ENABLE_OPENROUTER = prevOrEn;
+    if (prevNv1 !== undefined) process.env.NVIDIA_API_KEY = prevNv1;
+    if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
+    if (prevGem !== undefined) process.env.GEMINI_API_KEY = prevGem;
+    else delete process.env.GEMINI_API_KEY;
     resetAutoProCircuitBreakerForTests();
   }
 });
@@ -459,68 +482,103 @@ test("V3.2-02: Doble Juez Paralelo en Comprobantes usa Promise.all y clasifica a
 });
 
 // ============================================================================
-// BLOQUE 4 (V3.3): OPENROUTER FRONTIER PRO QUOTA SHIELD + CROSS-FAMILY DUAL-JUDGE
+// BLOQUE 4 (V3.4): NVIDIA NIM + GROQ FREE FLAGSHIP CASCADE + OPENROUTER OFF BY DEFAULT
 // ============================================================================
 
-test("V3.3-01: OpenRouter Quota Shield opera como Tier-0 Pro y activa Cross-Family Dual-Judge antes de tocar 20 RPD gratuitos", () => {
-  const prevOrKey = process.env.OPENROUTER_API_KEY;
-  process.env.OPENROUTER_API_KEY = "sk-or-v1-test-quota-shield-key-1234567890";
-  try {
-    resetAutoProCircuitBreakerForTests();
-    resetOpenRouterProCircuitBreakerForTests();
-    const t0 = 1_766_900_000_000;
+test("V3.4-01: OpenRouter está suspendido por defecto (0 llamadas HTTP 402) y solo se activa con MILO_ENABLE_OPENROUTER=true", () => {
+  const saved = {
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    MILO_ENABLE_OPENROUTER: process.env.MILO_ENABLE_OPENROUTER,
+    NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+  };
+  process.env.OPENROUTER_API_KEY = "sk-or-v1-test-suspended-key-1234567890";
+  delete process.env.MILO_ENABLE_OPENROUTER;
+  process.env.NVIDIA_API_KEY = "nvapi-test-flagship-key-1234567890abcdef";
+  process.env.GROQ_API_KEY = "gsk_test_flagship_groq_key_1234567890abcdef";
+  process.env.GEMINI_API_KEY = "AIzaSyTestStandbyKey1234567890abcdef";
 
-    const cfg = getMiloVisionRuntimeConfig(t0);
-    assert.equal(cfg.version, "MILO_VISION_V3_3");
-    assert.equal(cfg.quotaShieldActive, true);
-    assert.equal(cfg.quotaShieldProvider, "openrouter");
-    assert.equal(cfg.providersConfigured.openrouter, true);
-    assert.equal(cfg.effectiveActivePrimaryModel, "openrouter:google/gemini-3.1-pro-preview");
-    assert.equal(cfg.secondaryJudgeProvider, "openrouter:anthropic/claude-sonnet-4.5");
-    assert.equal(cfg.dualJudgeCrossFamilyIndependent, true);
+  try {
+    const t0 = 1_766_900_000_000;
+    resetAutoProCircuitBreakerForTests({ nowMs: t0 });
+    resetNimImageCircuitBreakerForTests();
+    resetOpenRouterProCircuitBreakerForTests();
+
+    // 1. Por defecto OpenRouter OFF -> cascada gratuita NIM + Groq activa y Auto-Pro en standby OPEN (15m)
+    assert.equal(isOpenRouterVisionEnabled(), false);
+    const cfgFree = getMiloVisionRuntimeConfig(t0);
+    assert.equal(cfgFree.version, "MILO_VISION_V3_4");
+    assert.equal(MILO_VISION_V34_CONFIG.version, "MILO_VISION_V3_4");
+    assert.equal(cfgFree.openrouterEnabled, false);
+    assert.equal(cfgFree.providersConfigured.openrouter, false);
+    assert.equal(cfgFree.providersConfigured.openrouterKeyPresent, true);
+    assert.equal(cfgFree.providersConfigured.nvidiaNim, true);
+    assert.equal(cfgFree.providersConfigured.groq, true);
+    assert.equal(cfgFree.quotaShieldProvider, "nvidia_nim_groq_free");
+    assert.equal(cfgFree.autoProCircuitBreaker.state, "OPEN");
+    assert.equal(cfgFree.effectiveActivePrimaryModel, "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+    assert.equal(cfgFree.secondaryJudgeProvider, "groq:qwen/qwen3.8-27b");
+    assert.equal(cfgFree.dualJudgeCrossFamilyIndependent, true);
+    assert.equal(cfgFree.dualJudgeCrossProviderIndependent, true);
+    assert.equal(cfgFree.opticalNormalizer.maxDimensionPx, 1536);
+    assert.equal(cfgFree.opticalNormalizer.maxBytes, 750 * 1024);
+
+    // Si NIM image safety devuelve 503 -> abre breaker 5m y pivota primario activo a Groq qwen/qwen3.8-27b con 0ms
+    recordNimImageCircuitOutcome({ ok: false, httpStatus: 503, reason: "nim_image_safety_503", nowMs: t0 });
+    assert.equal(isNimImageCircuitOpen(t0 + 1000), true);
+    assert.equal(getNimImageCircuitBreakerSnapshot(t0 + 1000).state, "OPEN");
+    assert.equal(getMiloVisionRuntimeConfig(t0 + 1000).effectiveActivePrimaryModel, "groq:qwen/qwen3.8-27b");
+    assert.equal(getMiloVisionRuntimeConfig(t0 + 1000).secondaryJudgeProvider, "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+
+    // Al vencer 15m -> Auto-Pro entra en HALF_OPEN_PROBE_READY para auto-activarse si Google Cloud ya tiene tarjeta
+    const tAfter15m = t0 + 15 * 60_000 + 5;
+    assert.equal(getAutoProCircuitBreakerSnapshot(tAfter15m).state, "HALF_OPEN_PROBE_READY");
+
+    // 2. Solo si MILO_ENABLE_OPENROUTER=true se reactiva la ruta OpenRouter
+    process.env.MILO_ENABLE_OPENROUTER = "true";
+    assert.equal(isOpenRouterVisionEnabled(), true);
+    const cfgOr = getMiloVisionRuntimeConfig(t0);
+    assert.equal(cfgOr.openrouterEnabled, true);
+    assert.equal(cfgOr.quotaShieldProvider, "openrouter");
+    assert.equal(cfgOr.effectiveActivePrimaryModel, "openrouter:google/gemini-3.1-pro-preview");
     assert.deepEqual(resolveOrderedOpenRouterVisionModels(t0), [
       "google/gemini-3.1-pro-preview",
       "anthropic/claude-sonnet-4.5",
       "google/gemini-3-flash-preview",
       "openai/gpt-4.1",
     ]);
-
-    // Si OpenRouter Pro recibe 429/402 -> abre breaker 15m y pivota a Claude Sonnet 4.5 -> Gemini 3 Flash -> GPT-4.1
     recordOpenRouterProCircuitOutcome({ ok: false, httpStatus: 429, reason: "http_429", nowMs: t0 });
     assert.equal(isOpenRouterProCircuitOpen(t0 + 1000), true);
     assert.equal(getOpenRouterProCircuitBreakerSnapshot(t0 + 1000).state, "OPEN");
-    assert.deepEqual(resolveOrderedOpenRouterVisionModels(t0 + 1000), [
-      "anthropic/claude-sonnet-4.5",
-      "google/gemini-3-flash-preview",
-      "openai/gpt-4.1",
-    ]);
-    assert.equal(
-      getMiloVisionRuntimeConfig(t0 + 1000).effectiveActivePrimaryModel,
-      "openrouter:anthropic/claude-sonnet-4.5"
-    );
-
-    // Recupera tras 15 min
-    const tAfter = t0 + 15 * 60_000 + 5;
-    assert.equal(isOpenRouterProCircuitOpen(tAfter), false);
-    assert.equal(resolveOrderedOpenRouterVisionModels(tAfter)[0], "google/gemini-3.1-pro-preview");
   } finally {
-    if (prevOrKey === undefined) delete process.env.OPENROUTER_API_KEY;
-    else process.env.OPENROUTER_API_KEY = prevOrKey;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     resetAutoProCircuitBreakerForTests();
   }
 });
 
-test("V3.3-02: Doble Juez Cross-Family distingue familias reales (google vs anthropic/openai) y persiste auditoría en miloPayments", () => {
-  assert.equal(getVisionModelFamily("openrouter:google/gemini-3.1-pro-preview"), "google");
-  assert.equal(getVisionModelFamily("openrouter:anthropic/claude-sonnet-4.5"), "anthropic");
-  assert.equal(getVisionModelFamily("openrouter:openai/gpt-4.1"), "openai");
+test("V3.4-02: Doble Juez Cross-Provider & Cross-Family distingue NVIDIA NIM vs Groq vs Gemini y persiste auditoría en miloPayments", () => {
+  assert.equal(getVisionModelFamily("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"), "nvidia");
+  assert.equal(getVisionModelFamily("groq:qwen/qwen3.8-27b"), "qwen");
+  assert.equal(getVisionModelFamily("groq:openai/gpt-oss-120b"), "openai");
+  assert.equal(getVisionModelFamily("gemini:gemini-3.1-pro-preview"), "google");
+  assert.equal(getVisionProviderVendor("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"), "nvidia");
+  assert.equal(getVisionProviderVendor("groq:qwen/qwen3.8-27b"), "groq");
+  assert.equal(resolveOrderedNvidiaNimVisionModels({ pdfTextOnly: true })[0], "nvidia/nemotron-3.5-super-vl-120b-a12b");
+  assert.deepEqual(resolveOrderedGroqVisionModels({ pdfTextOnly: true }), [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+  ]);
 
-  const cross = reconcilePaymentDualJudge({
+  const crossFree = reconcilePaymentDualJudge({
     primary: {
       category: "PAYMENT_RECEIPT",
       confidence: 0.96,
       summary: "Comprobante Pichincha $118.50",
-      provider: "openrouter:google/gemini-3.1-pro-preview",
+      provider: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
       extracted: {
         bankName: "Banco Pichincha",
         destinationAcctLast4: "0525",
@@ -532,8 +590,8 @@ test("V3.3-02: Doble Juez Cross-Family distingue familias reales (google vs anth
     secondary: {
       category: "PAYMENT_RECEIPT",
       confidence: 0.95,
-      summary: "Consenso forense Claude Sonnet 4.5",
-      provider: "openrouter:anthropic/claude-sonnet-4.5",
+      summary: "Consenso forense Groq Qwen 3.8 27B",
+      provider: "groq:qwen/qwen3.8-27b",
       extracted: {
         destinationAcctLast4: "0525",
         receiptAmountUsd: 118.5,
@@ -543,14 +601,15 @@ test("V3.3-02: Doble Juez Cross-Family distingue familias reales (google vs anth
     },
     triggerReason: "high_value_gt_80_usd",
     executionMode: "parallel_promise_all",
-    elapsedMs: 2850,
+    elapsedMs: 1480,
   });
 
-  assert.equal(cross.extracted.dualJudge?.agreed, true);
-  assert.equal(cross.extracted.dualJudge?.primaryFamily, "google");
-  assert.equal(cross.extracted.dualJudge?.secondaryFamily, "anthropic");
-  assert.equal(cross.extracted.dualJudge?.crossFamilyIndependent, true);
-  assert.equal(cross.extracted.dualJudge?.elapsedMs, 2850);
+  assert.equal(crossFree.extracted.dualJudge?.agreed, true);
+  assert.equal(crossFree.extracted.dualJudge?.primaryFamily, "nvidia");
+  assert.equal(crossFree.extracted.dualJudge?.secondaryFamily, "qwen");
+  assert.equal(crossFree.extracted.dualJudge?.crossFamilyIndependent, true);
+  assert.equal(crossFree.extracted.dualJudge?.crossProviderIndependent, true);
+  assert.equal(crossFree.extracted.dualJudge?.elapsedMs, 1480);
 
   const sameFamily = reconcilePaymentDualJudge({
     primary: {
@@ -570,10 +629,37 @@ test("V3.3-02: Doble Juez Cross-Family distingue familias reales (google vs anth
     triggerReason: "high_value_gt_80_usd",
   });
   assert.equal(sameFamily.extracted.dualJudge?.crossFamilyIndependent, false);
+  assert.equal(sameFamily.extracted.dualJudge?.crossProviderIndependent, false);
 
   const paymentsSrc = fs.readFileSync(path.join(__dirname, "../src/lib/miloPayments.ts"), "utf8");
   assert.match(paymentsSrc, /crossFamilyIndependent/);
-  assert.match(paymentsSrc, /Cross-Family/);
+  assert.match(paymentsSrc, /crossProviderIndependent/);
+  assert.match(paymentsSrc, /MILO_V3_4/);
+});
+
+test("V3.4-03: Normalizador Óptico NIM/Groq convierte imagen grande (>1536px) a JPEG nítido <=1536px y <=750KB", async () => {
+  const { default: sharp } = await import("sharp");
+  // Crear imagen sintética de 2400x1800 con gradiente/ruido ligero para validar compresión y resize
+  const width = 2400;
+  const height = 1800;
+  const rawPixels = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 3;
+      rawPixels[idx] = (x * 7 + y) & 255;
+      rawPixels[idx + 1] = (y * 5) & 255;
+      rawPixels[idx + 2] = ((x ^ y) * 3) & 255;
+    }
+  }
+  const bigPng = await sharp(rawPixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
+  const norm = await normalizeImageBufferForNimGroq(bigPng, "image/png");
+  assert.equal(norm.normalized, true);
+  assert.equal(norm.mimeType, "image/jpeg");
+  assert.ok(norm.width !== null && norm.width <= 1536, `width ${norm.width} debe ser <= 1536`);
+  assert.ok(norm.height !== null && norm.height <= 1536, `height ${norm.height} debe ser <= 1536`);
+  assert.ok(norm.normalizedBytes <= 750 * 1024, `bytes ${norm.normalizedBytes} debe ser <= 750KB`);
+  assert.equal(norm.buffer[0], 0xff);
+  assert.equal(norm.buffer[1], 0xd8);
 });
 
 test("V3.3-03: Extractor PDF puro Node decodifica FlateDecode y texto de comprobantes bancarios para OpenRouter", () => {

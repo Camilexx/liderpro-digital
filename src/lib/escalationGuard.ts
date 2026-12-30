@@ -48,6 +48,7 @@ export interface EscalationPolicyInput {
   unmappedVehicleDetected?: boolean;
   unmappedDiagnosticAttempts?: number;
   hasConfirmedOrder?: boolean;
+  isMotoBatteryCounterCheck?: boolean;
 }
 
 export interface EscalationPolicyVerdict {
@@ -108,7 +109,7 @@ export function detectLocationOrInstallQuestion(userText: string): boolean {
 
 export function detectPresencialReservationCommit(userText: string): boolean {
   const norm = normalizeAscii(userText);
-  return /\b(si\s+(?:dejame|separamelo|separame|apartame|por\s+favor\s+separ)|dejamelo\s+separado|separamelo|separame|apartamelo|apartame|paso\s+(?:hoy|manana|a\s+las\s+\d|en\s+\d+\s*(?:min|hora)|por\s+la\s+(?:tarde|manana))|voy\s+(?:hoy|manana|a\s+las\s+\d|enseguida|para\s+alla)|confirmo\s+(?:para\s+)?(?:hoy|manana|retiro|instalacion)|reservame|agendame|a\s+las\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h)?\s*(?:paso|voy|llego)?|paso\s+a\s+las\s+\d{1,2})\b/.test(
+  return /\b(retiro\s+(?:en\s+)?(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|retirar\s+en\s+(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|paso\s+a\s+retirar|voy\s+(?:para\s+)?(?:el\s+|al\s+)?(?:local|mostrador|tienda)|compro\s+alla|si\s+(?:dejame|separamelo|separame|apartame|por\s+favor\s+separ)|dejamelo\s+separado|separamelo|separame|apartamelo|apartame|paso\s+(?:hoy|manana|a\s+las\s+\d|en\s+\d+\s*(?:min|hora)|por\s+la\s+(?:tarde|manana))|voy\s+(?:hoy|manana|a\s+las\s+\d|enseguida|para\s+alla)|confirmo\s+(?:para\s+)?(?:hoy|manana|retiro|instalacion)|reservame|agendame|a\s+las\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h)?\s*(?:paso|voy|llego)?|paso\s+a\s+las\s+\d{1,2})\b/.test(
     norm
   );
 }
@@ -180,6 +181,21 @@ export function evaluateEscalationPolicy(input: EscalationPolicyInput): Escalati
     };
   }
 
+  // Compuerta (c2): Batería de moto sin SKU en catálogo -> SIEMPRE escalar a mostrador para confirmar medida de caja
+  if (input.isMotoBatteryCounterCheck) {
+    return {
+      allowEscalation: true,
+      blockedReason: null,
+      handoffKind: "UNMAPPED_DIAGNOSTIC_LIMIT",
+      closingState: "ESCALATED",
+      preOrderType: input.isPedernalesLocal ? "PRESENCIAL_RESERVATION" : null,
+      nextUnmappedDiagnosticAttempts: nextAttempts,
+      isLocationOrInstallQuery: isLocationOrInstall,
+      isClosingCommitted: true,
+      isExplicitHumanRequest: false,
+    };
+  }
+
   // Bloqueo duro: Preguntas de ubicación / instalación en local NUNCA escalan solas
   if (isLocationOrInstall && !isPresencialCommit && !isTransferCommit) {
     return {
@@ -197,11 +213,12 @@ export function evaluateEscalationPolicy(input: EscalationPolicyInput): Escalati
 
   // Bloqueo duro Turnos 1-2: impedir derivaciones prematuras mientras Milo califica y cotiza
   if (turnCount <= 2) {
-    // Excepción únicamente si en Turno 2 YA recibió cotización y confirma explícitamente cierre/reserva
+    // Excepción: reserva presencial explícita ("Retiro en el Local") o cierre en Turno 2 con cotización
     const hasQuoteAndCommitInTurn2 =
-      turnCount === 2 &&
-      isClosingCommitted &&
-      ((input.quotedTotalUsd !== null && input.quotedTotalUsd > 0) || input.matchedSkusCount > 0);
+      isPresencialCommit ||
+      (turnCount === 2 &&
+        isClosingCommitted &&
+        ((input.quotedTotalUsd !== null && input.quotedTotalUsd > 0) || input.matchedSkusCount > 0));
     if (!hasQuoteAndCommitInTurn2) {
       return {
         allowEscalation: false,

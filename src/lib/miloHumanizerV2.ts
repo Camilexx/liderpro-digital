@@ -60,7 +60,7 @@ function isStoreLocationInquiryLocal(rawText: string): boolean {
   ) {
     return false;
   }
-  return /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda|agencia|punto\s+de\s+venta|bodega)|hay\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados|queda\s+el\s+local|tienen\s+(?:el\s+)?local|esta\s+su\s+local)|en\s+donde\s+(?:quedan|estan\s+ubicados)|cual\s+es\s+(?:su|la)\s+direccion(?:\s+del\s+local)?|ubicacion\s+del\s+local|sucursal\s+en\s+[a-z]|tienda\s+fisica\s+en|direccion\s+en\s+(?:santo\s+domingo|quito|guayaquil|cuenca|ambato|manta|portoviejo|esmeraldas|machala|ibarra|riobamba|loja|quevedo|milagro|babahoyo|latacunga))\b/.test(
+  return /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda|agencia|punto\s+de\s+venta|bodega)|hay\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados|queda\s+el\s+local|tienen\s+(?:el\s+)?local|esta\s+su\s+local|es\s+en\s+[a-z])|en\s+donde\s+(?:quedan|estan\s+ubicados)|cual\s+es\s+(?:su|la)\s+direccion(?:\s+del\s+local)?|ubicacion\s+del\s+local|sucursal\s+en\s+[a-z]|tienda\s+fisica\s+en|(?:su\s+|la\s+)?direccion\s+en\s+(?:santo\s+domingo|quito|guayaquil|cuenca|ambato|manta|portoviejo|esmeraldas|machala|ibarra|riobamba|loja|quevedo|milagro|babahoyo|latacunga|chone|bahia|el\s+carmen)|envieme\s+(?:la\s+)?direccion\s+en\s+[a-z])\b/.test(
     norm
   );
 }
@@ -256,7 +256,8 @@ const VEHICLE_PATTERNS: Array<{
   defaultFuel: MotorFuelType | null;
   defaultLiters: number | null;
 }> = [
-  { rx: /\b(?:d[\s-]?max|dimax)\b/i, label: "Chevrolet D-Max", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\b(?:d[\s-]?max|dimax|dmx)\b/i, label: "Chevrolet D-Max", defaultFuel: null, defaultLiters: 7 },
+  { rx: /\bjac\s*s2\b/i, label: "JAC S2", defaultFuel: "gasolina", defaultLiters: 4 },
   { rx: /\bhilux\b/i, label: "Toyota Hilux", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bfortuner\b/i, label: "Toyota Fortuner", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bcorolla\s*cross\b/i, label: "Toyota Corolla Cross", defaultFuel: "hibrido", defaultLiters: 5 },
@@ -649,7 +650,7 @@ export function enforceSingleTrailingQuestion(rawText: string): string {
 }
 
 const FAKE_TRACKING_OR_DISPATCH_RX =
-  /\b(?:acabo\s+de\s+generar\s+(?:tu|la|su)\s+gu[ií]a|gu[ií]a\s+(?:ya\s+)?generada|(?:tu\s+|el\s+)?pedido\s+(?:ya\s+)?(?:fue\s+|est[aá]\s+|qued[oó]\s+)?despachado|ya\s+despachamos\s+tu\s+pedido|ya\s+sali[oó]\s+(?:tu\s+)?(?:pedido|env[ií]o)|tu\s+env[ií]o\s+ya\s+va\s+en\s+camino)\b/i;
+  /\b(?:acabo\s+de\s+generar\s+(?:tu|la|su)\s+gu[ií]a|ya\s+gener[eé]\s+(?:tu|la|su)\s+gu[ií]a|gu[ií]a\s+(?:ya\s+)?generada|n[uú]mero\s+de\s+gu[ií]a\s*(?:es|:)|tu\s+gu[ií]a\s+es|(?:tu\s+|el\s+)?pedido\s+(?:ya\s+)?(?:fue\s+|est[aá]\s+|qued[oó]\s+)?despachado|ya\s+despachamos\s+(?:tu\s+)?pedido|ya\s+sali[oó]\s+(?:tu\s+)?(?:pedido|env[ií]o)|tu\s+env[ií]o\s+ya\s+va\s+en\s+camino|despacho\s+confirmado|pago\s+(?:ya\s+)?(?:confirmado|verificado|acreditado)|transferencia\s+(?:ya\s+)?(?:confirmada|verificada|acreditada))\b/i;
 
 /**
  * Validador determinista de salida (Orden #165-B · Casos #19 y #52):
@@ -779,6 +780,7 @@ export function validateAndRepairClosingReply(params: {
   salesStage?: string | null;
   turnCount?: number;
   orderCreated?: boolean;
+  orderStatus?: string | null;
   comprobanteRecibido?: boolean;
   escalatedToHuman?: boolean;
   isPedernalesLocal?: boolean;
@@ -794,9 +796,13 @@ export function validateAndRepairClosingReply(params: {
   const uLow = String(params.userMessage || "").toLowerCase();
   const stage = String(params.funnelStage || params.salesStage || "").toLowerCase();
 
+  const verifiedOrderStatuses = new Set(["ready_for_dispatch", "dispatched", "completed"]);
+  const hasVerifiedOrderStatus =
+    Boolean(params.orderStatus) && verifiedOrderStatuses.has(String(params.orderStatus).toLowerCase());
   const hasConfirmedDispatchBasis =
     Boolean(params.orderCreated) &&
-    (Boolean(params.comprobanteRecibido) || Boolean(params.isPedernalesLocal));
+    (hasVerifiedOrderStatus ||
+      (params.orderStatus === undefined && (Boolean(params.comprobanteRecibido) || Boolean(params.isPedernalesLocal))));
 
   const isClosingOrAddressTurn =
     stage === "pedido_confirmado" ||
@@ -1342,14 +1348,24 @@ function extractEntitiesIntoState(
     );
 
   const hasBatteryPlatesCount = /\b\d{1,2}\s*placas\b/i.test(low);
+  const explicitBoschBatteryCue =
+    /\bbosch\b/i.test(low) && !/\b(buj[ií]a|plumilla|filtro|bomba\s+de\s+combustible)\b/i.test(low);
   if (
     /(bater[ií]a|bosch\s*s4|bater[ií]as\s+ecuador|alternador)/i.test(low) ||
+    explicitBoschBatteryCue ||
     hasBatteryPlatesCount ||
     isElectricalEmergency
   ) {
     state.wants_battery = true;
     if (low.includes("ecuador")) state.battery_brand = "ecuador";
     else if (low.includes("bosch")) state.battery_brand = "bosch";
+    // Candado estricto familia BATERIAS: al pedir "batería" o "la bosch" sin mencionar aceite/combo, limpiar dominio aceite previo
+    if (!/\b(aceite|lubricante|cambio\s+de\s+aceite|combo\s+mannol|5w-?30|10w-?40|15w-?40|5w-?40|20w-?50)\b/i.test(low)) {
+      if (state.product_domain !== "moto_4t") {
+        state.product_domain = null;
+      }
+      state.viscosidad = null;
+    }
   }
 
   const batQtyMatch = low.match(/\b(\d{1,2})\s*(?:unidades?\s+de\s+)?bater[ií]as?\b/i);
@@ -1488,19 +1504,19 @@ function extractEntitiesIntoState(
     else if (/dexron\s*(?:iii|3|diii)\b/i.test(low)) state.atf_spec = "dexron_iii";
   }
 
-  // Dominio Moto 4T (jamás mezclar con aceite de auto/diésel)
+  // Dominio Moto 4T / Motocicletas (jamás mezclar con aceite ni baterías de auto/diésel)
   if (
-    /\b(moto|motocicleta|4\s*t|4\s*tiempos|4-?takt|jaso\s*ma|pulsar|cb\s*190|fz\s*\d*|gixxer|xr\s*150|xtz|shineray|daytona|bajaj)\b/i.test(
+    /\b(moto|motocicleta|mototaxi|tuko|igm|ranger\s*150|125\s*cc|150\s*cc|200\s*cc|250\s*cc|4\s*t|4\s*tiempos|4-?takt|jaso\s*ma|pulsar|cb\s*190|fz\s*\d*|gixxer|xr\s*150|xtz|shineray|daytona|bajaj)\b/i.test(
       low
     )
   ) {
     state.product_domain = "moto_4t";
     state.tipo_motor_combustible = "moto_4t";
-    if (!state.vehiculo_modelo) {
-      const motoMatch = low.match(
-        /\b(pulsar\s*\w*|cb\s*190\w*|fz\s*\d*\w*|gixxer\s*\w*|xr\s*150\w*|xtz\s*\d*|shineray\s*\w*|daytona\s*\w*|bajaj\s*\w*|moto\s*4t|moto)\b/i
-      );
-      state.vehiculo_modelo = motoMatch ? motoMatch[0].replace(/\s+/g, " ").trim() : "tu moto 4T";
+    const motoMatch = low.match(
+      /\b(tuko\s*\w*|shineray\s*\w*|daytona\s*\w*|igm\s*\w*|ranger\s*150\w*|pulsar\s*\w*|cb\s*190\w*|fz\s*\d*\w*|gixxer\s*\w*|xr\s*150\w*|xtz\s*\d*|bajaj\s*\w*|mototaxi|moto\s*4t|motocicleta|moto)\b/i
+    );
+    if (motoMatch || !state.vehiculo_modelo) {
+      state.vehiculo_modelo = motoMatch ? motoMatch[0].replace(/\s+/g, " ").trim() : "tu moto";
     }
   }
 
@@ -1526,6 +1542,24 @@ function extractEntitiesIntoState(
       }
       if (vp.defaultLiters && !state.litros_totales) {
         state.litros_totales = vp.defaultLiters;
+      }
+      // Si el cliente cambia a un auto/SUV liviano (ej. JAC S2, Sail, Aveo, Spark, Sportage) sin pedir 105Ah/31-SHD/camión,
+      // purgar cualquier `G31_SHD`/`N100`/`>=100Ah` pegado de un anuncio previo ([AD-B14]) para evitar el bucle 105Ah!
+      const isLightPassengerModel =
+        /\b(jac\s*s2|sail|aveo|spark|onix|tracker|groove|yaris|corolla|rav4|sportage|kia|tucson|hyundai|suzuki|honda|tiggo|gol)\b/i.test(
+          vp.label
+        );
+      if (
+        isLightPassengerModel &&
+        explicitGroupInTurn === null &&
+        explicitAmpInTurn === null &&
+        (state.battery_group_code === "G31_SHD" ||
+          state.battery_group_code === "N100" ||
+          (state.battery_amp_requested ?? 0) >= 100)
+      ) {
+        state.battery_group_code = null;
+        state.battery_amp_requested = null;
+        state.battery_amp_updated_at_ms = null;
       }
       break;
     }
@@ -1849,6 +1883,51 @@ export function runMiloHumanizerTurn(params: {
             "y apenas se acredite coordinamos el despacho con foto de tu guía.";
       }
     }
+  }
+  // 1A-WebSku. Coincidencia exacta por código SKU desde carrito web (`[Cód: 078AO-1539]`) -> 0 desvío a Simoniz $4.95
+  else if (
+    normalizedUserText.match(/\[?\s*c[oó]d(?:igo)?\.?\s*:?\s*([A-Z0-9][A-Z0-9._-]{3,24})\s*\]?/i) &&
+    Array.from(
+      normalizedUserText.matchAll(/\[?\s*c[oó]d(?:igo)?\.?\s*:?\s*([A-Z0-9][A-Z0-9._-]{3,24})\s*\]?/gi)
+    ).some((m) => {
+      const code = (m[1] || "").trim().toUpperCase();
+      return (
+        Boolean(skuMap.get(code) && !skuMap.get(code)?.retail_hidden) ||
+        params.catalog.some(
+          (r) => !r.retail_hidden && String((r as { excel_code?: string }).excel_code || "").trim().toUpperCase() === code
+        )
+      );
+    })
+  ) {
+    const webSkuCodeMatches = Array.from(
+      normalizedUserText.matchAll(/\[?\s*c[oó]d(?:igo)?\.?\s*:?\s*([A-Z0-9][A-Z0-9._-]{3,24})\s*\]?/gi)
+    )
+      .map((m) => (m[1] || "").trim().toUpperCase())
+      .map((code) => {
+        const direct = skuMap.get(code);
+        if (direct && !direct.retail_hidden) return direct;
+        return params.catalog.find(
+          (r) => !r.retail_hidden && String((r as { excel_code?: string }).excel_code || "").trim().toUpperCase() === code
+        );
+      })
+      .filter((r): r is CatalogPricingRow => Boolean(r));
+    intentTag = "cotizacion_sku_exacto_web";
+    const uniqueRows = Array.from(new Map(webSkuCodeMatches.map((r) => [r.sku.toUpperCase(), r])).values()).slice(0, 4);
+    const totalBase = Number(
+      (
+        uniqueRows.reduce((acc, r) => acc + Math.round(resolveExactSriCatalogPrice(r) * 100), 0) / 100
+      ).toFixed(2)
+    );
+    const priced = priceWithPolicy(totalBase, isNational, isPedernales);
+    skusUsed = uniqueRows.map((r) => r.sku);
+    state.quoted_total_usd = priced.finalUsd;
+    state.sku_o_kit = skusUsed.join("+");
+    const itemsListTxt = uniqueRows
+      .map((r) => `${r.name} (${r.sku}) $${resolveExactSriCatalogPrice(r).toFixed(2)}`)
+      .join(" + ");
+    rawBubble =
+      `Confirmado en catálogo LíderPro: ${itemsListTxt} — total $${priced.finalUsd.toFixed(2)} c/IVA ` +
+      `${cityShipPhrase(priced.freeShipping)}. ¿Lo retiras en Pedernales o a qué ciudad lo despachamos?`;
   }
   // 1A-SoftDecline. Rechazo suave (`wa:****9641`: "No tiene gracias", "No gracias"):
   // Cierra con cortesía SIN repetir cotizaciones previas ni disparar bucle de baterías.
@@ -2199,7 +2278,7 @@ export function runMiloHumanizerTurn(params: {
     intentTag = "cotizacion_dual_aceite_bateria";
     const rawVehDual = (state.vehiculo_modelo || "").replace(/^tu\s+/i, "").trim();
     const vehDual = rawVehDual ? `tu ${rawVehDual}` : "tu vehículo";
-    const isPickupDual = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|ranger|frontier|l200|fortuner|prado|montero)\b/i.test(
+    const isPickupDual = /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|ranger|frontier|l200|fortuner|prado|montero)\b/i.test(
       rawVehDual
     );
     const isDieselDual = state.tipo_motor_combustible === "diesel";
@@ -2242,6 +2321,53 @@ export function runMiloHumanizerTurn(params: {
     /^\s*(42|45|55|62|64|65)\s*$/.test(low) ||
     /\b(amper(?:i?[ao]s?|aje))\b/i.test(low)
   ) {
+    // Candado duro Baterías de Moto (Caso Agustín Intriago / Tuko 150 / Shineray / Daytona / IGM / mototaxi):
+    // PROHIBIDO cotizar baterías de auto (42Ah-105Ah) a motos; buscar solo SKUs de moto en stock o escalar a mostrador.
+    const isMotoBatteryContext =
+      state.product_domain === "moto_4t" ||
+      state.tipo_motor_combustible === "moto_4t" ||
+      /\b(moto|motocicleta|mototaxi|tuko|shineray|daytona|igm|ranger\s*150|125\s*cc|150\s*cc|200\s*cc|250\s*cc|ytx\d|12n\d)\b/i.test(
+        `${state.vehiculo_modelo || ""} ${low}`
+      );
+    if (isMotoBatteryContext) {
+      const motoBatterySkus = params.catalog.filter(
+        (r) =>
+          !r.retail_hidden &&
+          String(r.category || "").toLowerCase() === "baterias" &&
+          /\b(moto|motocicleta|ytx|yb\d|12n\d|5\s*ah|7\s*ah|9\s*ah)\b/i.test(`${r.name} ${r.presentation || ""}`)
+      );
+      if (motoBatterySkus.length > 0) {
+        const mb = motoBatterySkus[0];
+        const mbUsd = resolveExactSriCatalogPrice(mb);
+        intentTag = "cotizacion_bateria_moto";
+        skusUsed = [mb.sku];
+        state.quoted_total_usd = mbUsd;
+        rawBubble = `Para tu moto tenemos ${mb.name} en $${mbUsd.toFixed(2)} c/IVA. ¿Me confirmas el código o medida de tu batería actual para validarla?`;
+      } else {
+        intentTag = "bateria_moto_escalar_mostrador";
+        skusUsed = [];
+        state.quoted_total_usd = null;
+        state.escalated = true;
+        state.sales_close_status = "ESCALATED_UNCONFIRMED";
+        const motoLbl = (state.vehiculo_modelo || "tu moto").replace(/^tu\s+/i, "").trim();
+        escalationPacket = {
+          sessionId: params.sessionId,
+          motivo: `Batería de moto (${motoLbl}): confirmar medida de caja/código en mostrador (0 SKUs de moto en catálogo auto)`,
+          ciudad: state.ciudad_entrega || "Pedernales",
+          vehiculoOFlota: `Moto ${motoLbl}`,
+          kitResumen: `Consulta batería de moto (${motoLbl}) — verificar medida de caja en mostrador`,
+          skus: [],
+          totalCotizadoUsd: null,
+          ctwaClidPresent: Boolean(state.ctwa_clid),
+          adId: state.ad_id,
+          adTag: state.ad_tag,
+          salesCloseStatus: "ESCALATED_UNCONFIRMED",
+        };
+        rawBubble =
+          `Para moto no usamos baterías de auto porque la caja y amperaje son distintos. ` +
+          `Ya pasé tu consulta al mostrador de Vía al Carmen para confirmar medida y stock; directo mostrador: https://wa.me/593983893231`;
+      }
+    } else {
     const isEmergencyNow =
       /\b(no\s+prende|no\s+arranca|se\s+apag[oó]|qued[eé]\s+varad[oa]|estoy\s+varad[oa]|varad[oa]|sin\s+bater[ií]a|bater[ií]a\s+muerta)\b/i.test(
         low
@@ -2250,7 +2376,7 @@ export function runMiloHumanizerTurn(params: {
     const rawVeh = (state.vehiculo_modelo || "").replace(/^tu\s+/i, "").trim();
     const veh = rawVeh ? `tu ${rawVeh}` : "tu vehículo";
     const vNormBat = rawVeh.toLowerCase();
-    const isPickupBat = /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
+    const isPickupBat = /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
       vNormBat
     );
     const isTruck24vSeries = /\b(24\s*v(?:oltios?)?|hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo|tracto(?:camion|mula)?|cabezal)\b/.test(
@@ -2520,6 +2646,7 @@ export function runMiloHumanizerTurn(params: {
       const pBoMin = priceWithPolicy(112.34, isNational, isPedernales).finalUsd;
       rawBubble =
         `Baterías Ecuador HP desde $${pEcMin.toFixed(2)} y Bosch S4 HP desde $${pBoMin.toFixed(2)} c/IVA, ${batServiceNote}. ¿Para qué modelo y año la buscas?`;
+    }
     }
   }
   // 6B. Pedidos mixtos generales (canecas + cuartos/litros/galones resueltos dinámicamente sobre 426 SKUs)
@@ -2875,7 +3002,7 @@ export function runMiloHumanizerTurn(params: {
         state.tipo_motor_combustible === "diesel" &&
         Boolean(
           state.vehiculo_modelo &&
-            /\b(d[-\s]?max|dimax|hilux|bt[-\s]?50|amarok|h[-\s]?1|montero|ranger|frontier|l\s*200|fortuner|wingle)\b/i.test(
+            /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|amarok|h[-\s]?1|montero|ranger|frontier|l\s*200|fortuner|wingle)\b/i.test(
               state.vehiculo_modelo
             )
         );

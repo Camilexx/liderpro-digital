@@ -394,7 +394,7 @@ interface VehicleAliasRule {
 }
 
 const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
-  { make: "Chevrolet", modelKeyword: "D-Max", regex: /\b(d[-\s]?max|di[-\s]?max|dimax|luv\s*d[-\s]?max)\b/i },
+  { make: "Chevrolet", modelKeyword: "D-Max", regex: /\b(d[-\s]?max|di[-\s]?max|dimax|dmx|luv\s*d[-\s]?max)\b/i },
   { make: "Chevrolet", modelKeyword: "Sail", regex: /\bsail\b/i, defaultFuel: "gasolina" },
   { make: "Chevrolet", modelKeyword: "Spark", regex: /\b(spark|beat)\b/i, defaultFuel: "gasolina" },
   { make: "Chevrolet", modelKeyword: "Aveo", regex: /\baveo\b/i, defaultFuel: "gasolina" },
@@ -416,6 +416,7 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
   { make: "Great Wall / Haval", modelKeyword: "Wingle", regex: /\bwingle\b/i },
   { make: "Great Wall / Haval", modelKeyword: "Poer", regex: /\bpoer\b/i, defaultFuel: "diésel" },
   { make: "Great Wall / Haval", modelKeyword: "Haval", regex: /\b(haval|tank\s*300)\b/i },
+  { make: "JAC", modelKeyword: "S2", regex: /\bjac\s*s2\b/i, defaultFuel: "gasolina" },
   { make: "JAC", modelKeyword: "T6", regex: /\bjac\s*t6|\bt6\b/i },
   { make: "JAC", modelKeyword: "T8", regex: /\b(t8|t9)\b/i, defaultFuel: "diésel" },
   { make: "JAC", modelKeyword: "Camiones HFC", regex: /\bhfc\b/i, defaultFuel: "diésel" },
@@ -447,8 +448,8 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
   { make: "Hino", modelKeyword: "Dutro", regex: /\b(hino|dutro|serie\s*300)\b/i, defaultFuel: "diésel" },
   { make: "Hino", modelKeyword: "Serie 500", regex: /\b(serie\s*500)\b/i, defaultFuel: "diésel" },
   { make: "Motos Multimarca", modelKeyword: "Pulsar", regex: /\bpulsar\b/i, defaultFuel: "moto" },
-  { make: "Motos Multimarca", modelKeyword: "Shineray", regex: /\b(shineray|daytona)\b/i, defaultFuel: "moto" },
-  { make: "Motos Multimarca", modelKeyword: "Honda", regex: /\b(cb190|wave|cg125|fz16|ybr|moto)\b/i, defaultFuel: "moto" },
+  { make: "Motos Multimarca", modelKeyword: "Shineray", regex: /\b(shineray|daytona|tuko|igm|mototaxi)\b/i, defaultFuel: "moto" },
+  { make: "Motos Multimarca", modelKeyword: "Honda", regex: /\b(cb190|wave|cg125|fz16|ybr|moto|motocicleta|150\s*cc|200\s*cc)\b/i, defaultFuel: "moto" },
   { make: "Sector Camaronero", modelKeyword: "Bombas", regex: /\b(camaronera|bomba fluvial|estacionario|caterpillar|cummins|perkins|yanmar)\b/i, defaultFuel: "diésel" },
 ];
 
@@ -729,7 +730,7 @@ export function pickMaxTwoLubricantCombos(
     !isExplicitGasoline &&
     (/\b5w-?40\b|ad-?b06|diesel\s*turbo/i.test(cleanNorm) || /^AD-B06$/i.test(adTag || ""));
   const isDualPickup =
-    /\b(d[-\s]?max|di[-\s]?max|dimax|hi[-\s]?lux|ranger|bt[-\s]?50|poer)\b/i.test(combinedText);
+    /\b(d[-\s]?max|di[-\s]?max|dimax|dmx|hi[-\s]?lux|ranger|bt[-\s]?50|poer)\b/i.test(combinedText);
   const adImpliesDiesel =
     /^(AD-B06|AD-B13)$/i.test(adTag || "") || /\b(ad-?b06|ad-?b13)\b/i.test(cleanNorm);
   const isPoer = /\bpoer\b/i.test(combinedText);
@@ -840,7 +841,7 @@ function classifyBatterySegment(
 
   if (
     vehicle?.fuel === "diésel" ||
-    /\b(d[-\s]?max|di[-\s]?max|dimax|hilux|fortuner|frontier|np300|navara|bt-?50|ranger|f-?150|l200|montero|prado|land\s*cruiser|sorento|santa\s*fe|wingle|poer|rich\s*6|amarok|h-?100|porter|4x4|pickup|camioneta|suv\s*grande|diesel|turbo\s*diesel)\b/.test(
+    /\b(d[-\s]?max|di[-\s]?max|dimax|dmx|hilux|fortuner|frontier|np300|navara|bt-?50|ranger|f-?150|l200|montero|prado|land\s*cruiser|sorento|santa\s*fe|wingle|poer|rich\s*6|amarok|h-?100|porter|4x4|pickup|camioneta|suv\s*grande|diesel|turbo\s*diesel)\b/.test(
       combined
     )
   ) {
@@ -857,6 +858,14 @@ export function pickMaxTwoBatteries(
   customerType: CustomerType,
   norm: string
 ): QuoteOption[] {
+  const combinedCheck = normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`);
+  if (
+    vehicle?.fuel === "moto" ||
+    /\b(moto|motocicleta|mototaxi|tuko|shineray|daytona|igm|ranger\s*150|150\s*cc|200\s*cc)\b/.test(combinedCheck)
+  ) {
+    // Prohibido cotizar baterías de auto (42Ah-105Ah) a motocicletas
+    return [];
+  }
   const isPedernales = !city || normalizeText(city) === "pedernales";
   const segment = classifyBatterySegment(vehicle, customerType, norm);
 
@@ -870,7 +879,7 @@ export function pickMaxTwoBatteries(
     const wantsGroup24Hp = /\bgrupo\s*24\b|\b24\s*hp\b/.test(norm);
     candidateSkus = wantsGroup24Hp ? ["03024-HP-I", "02727HPIS4"] : ["03027-HP", "02727HPS4"];
   } else {
-    const isCompact42 = /\b(spark|beat|aveo|sail|corsa|picanto|rio|accent|grand\s*i10|yaris|swift|onix|gol|polo|jetta|bora|virtus|tiggo\s*[2347]|groove|coolray|kicks|kwid|soluto)\b/.test(
+    const isCompact42 = /\b(jac\s*s2|spark|beat|aveo|sail|corsa|picanto|rio|accent|grand\s*i10|yaris|swift|onix|gol|polo|jetta|bora|virtus|tiggo\s*[2347]|groove|coolray|kicks|kwid|soluto)\b/.test(
       normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`)
     );
     if (isCompact42 && BY_SKU.has("03042-HP") && BY_SKU.has("02742HPIS4")) {

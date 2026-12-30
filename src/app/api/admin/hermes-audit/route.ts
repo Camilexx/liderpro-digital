@@ -111,9 +111,19 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_4",
+          version: "MILO_V3_5",
+          includesV34Vision: true,
           visionEngine,
           audioEngine,
+          counterBridge: {
+            staffTemplateName: (process.env.WHATSAPP_STAFF_ALERT_TEMPLATE || "liderpro_alerta_mostrador_v1").trim(),
+            operationsGroupConfigured: Boolean((process.env.TELEGRAM_OPERATIONS_GROUP_ID || "").trim()),
+            mostradorBoardConfigured: Boolean(
+              (process.env.MOSTRADOR_VIEW_TOKEN || process.env.HERMES_ADMIN_KEY || "").trim()
+            ),
+            statusWebhookAuditEnabled: true,
+            antiGhosting15mEnabled: true,
+          },
           telegramCashier: {
             webhookSecretConfigured: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || "").trim()),
             mode: "signed_pm2_forwarder_case_b",

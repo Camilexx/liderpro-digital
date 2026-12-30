@@ -23,6 +23,7 @@ export const SAME_DAY_DISPATCH_PHRASE = "despacharlo hoy mismo con foto de tu gu
 export const HUMAN_ESCALATION_MUTE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const HUMAN_NEEDS_HUMAN_TTL_MS = 12 * 60 * 60 * 1000; // TTL duro 12h para escalaciones sin cierre
 export const HUMAN_TAKEOVER_DEFAULT_MS = 90 * 60 * 1000; // TTL duro 90 min (desacoplado de needs_human)
+export const HUMAN_TAKEOVER_ANTIGHOST_MS = 15 * 60 * 1000; // 15 min sin respuesta humana en horario comercial -> recepción asistida
 
 const PEDERNALES_LOCAL_ZONES_RX =
   /\b(pedernales|cojim[ií]es|atahualpa|10\s+de\s+agosto|diez\s+de\s+agosto|v[ií]a\s+al\s+carmen|malec[oó]n|la\s+chorrera|pedernales\s+centro)\b/i;
@@ -169,6 +170,81 @@ export function getEcuadorClock(now: Date = new Date()): EcuadorClock {
   if (hour === 24) hour = 0;
   const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
   return { weekday, hour, minute, minutesOfDay: hour * 60 + minute };
+}
+
+/** True únicamente en horario comercial Pedernales (Lun–Sáb 08:00–18:00 EC). */
+export function isEcuadorCommercialHoursPolicy(now: Date = new Date()): boolean {
+  const clk = getEcuadorClock(now);
+  if (clk.weekday === "Sun") return false;
+  return clk.minutesOfDay >= 8 * 60 && clk.minutesOfDay < 18 * 60;
+}
+
+export interface AntiGhostingVerdict {
+  shouldReactivateAssistedReception: boolean;
+  reason: string;
+  unansweredMinutes: number;
+  assistedReceptionReply: string | null;
+}
+
+/**
+ * Guardia Anti-Ghosting en `human_takeover` (V3.5):
+ * Si un cliente en pausa humana escribió hace >= 15 min en horario comercial EC
+ * sin una respuesta humana posterior, reactiva a Milo en modo recepción asistida
+ * en vez de dejar al cliente en silencio absoluto.
+ */
+export function evaluateHumanTakeoverAntiGhosting(params: {
+  lastClientMsgAt?: string | Date | null;
+  lastHumanReplyAt?: string | Date | null;
+  isMedia?: boolean;
+  now?: Date;
+}): AntiGhostingVerdict {
+  const now = params.now ?? new Date();
+  const commercial = isEcuadorCommercialHoursPolicy(now);
+  if (!commercial) {
+    return {
+      shouldReactivateAssistedReception: false,
+      reason: "outside_commercial_hours_ec",
+      unansweredMinutes: 0,
+      assistedReceptionReply: null,
+    };
+  }
+  const clientMs = parseTimestampMs(params.lastClientMsgAt);
+  if (!Number.isFinite(clientMs)) {
+    return {
+      shouldReactivateAssistedReception: false,
+      reason: "first_unanswered_message_timer_started",
+      unansweredMinutes: 0,
+      assistedReceptionReply: null,
+    };
+  }
+  const humanMs = parseTimestampMs(params.lastHumanReplyAt);
+  if (Number.isFinite(humanMs) && humanMs >= clientMs) {
+    return {
+      shouldReactivateAssistedReception: false,
+      reason: "human_replied_after_client",
+      unansweredMinutes: 0,
+      assistedReceptionReply: null,
+    };
+  }
+  const elapsedMs = Math.max(0, now.getTime() - clientMs);
+  const unansweredMinutes = Math.floor(elapsedMs / 60_000);
+  if (elapsedMs >= HUMAN_TAKEOVER_ANTIGHOST_MS) {
+    const noun = params.isMedia ? "foto/archivo" : "mensaje";
+    return {
+      shouldReactivateAssistedReception: true,
+      reason: `unanswered_${unansweredMinutes}m_in_commercial_hours`,
+      unansweredMinutes,
+      assistedReceptionReply:
+        `Tomé nota de tu ${noun} para priorizarlo ahora mismo con nuestro mostrador en Vía al Carmen (Pedernales). ` +
+        `Enseguida te confirman por aquí; si estás cerca del local también puedes escribir directo al mostrador: https://wa.me/593983893231`,
+    };
+  }
+  return {
+    shouldReactivateAssistedReception: false,
+    reason: `waiting_human_${unansweredMinutes}m_under_15m`,
+    unansweredMinutes,
+    assistedReceptionReply: null,
+  };
 }
 
 /** True únicamente en Lun–Vie <= 16:30 EC o Sáb <= 12:00 EC. Domingo siempre false. */

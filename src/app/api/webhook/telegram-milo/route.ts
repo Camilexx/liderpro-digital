@@ -40,11 +40,15 @@ async function answerTelegramCallback(callbackQueryId: string, text: string): Pr
 
 function isAuthorizedTelegramChat(chatId: number | string | undefined): boolean {
   if (chatId === undefined || chatId === null) return false;
-  const allowed = (process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113")
+  const rawAllowed = [
+    process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113",
+    process.env.TELEGRAM_OPERATIONS_GROUP_ID || "",
+  ]
+    .join(",")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  return allowed.includes(String(chatId).trim());
+  return rawAllowed.includes(String(chatId).trim());
 }
 
 /**

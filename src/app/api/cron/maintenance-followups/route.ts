@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { META_CONFIG } from "@/data/metaConfig";
 import {
+  expireStalePendingFollowups,
   listDueScheduledFollowups,
   markScheduledFollowupDispatched,
   sendTelegramAlert,
@@ -23,29 +24,47 @@ function computeHmacForSecret(secret: string): string {
   return crypto.createHmac("sha256", secret).update("nexus-liderpro-cron-v1").digest("hex");
 }
 
+function safeStrEq(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 function isAuthorizedCron(req: NextRequest): boolean {
-  const candidates = [
-    (process.env.DATABASE_URL || "").trim(),
-    (process.env.CRON_SECRET || "").trim(),
-    (process.env.HERMES_ADMIN_KEY || "").trim(),
-  ]
+  const cronSecret = (process.env.CRON_SECRET || "").trim();
+  const adminKey = (process.env.HERMES_ADMIN_KEY || "").trim();
+  const dbUrl = (process.env.DATABASE_URL || "").trim();
+
+  // 1. Autorización nativa Vercel Cron (`Authorization: Bearer <CRON_SECRET>`)
+  const authHeader = (req.headers.get("authorization") || "").trim();
+  const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  if (bearerToken) {
+    if (cronSecret && safeStrEq(bearerToken, cronSecret)) return true;
+    if (adminKey && safeStrEq(bearerToken, adminKey)) return true;
+  }
+
+  // 2. Autorización HMAC Nexus (`x-nexus-cron-key`)
+  const candidates = [dbUrl, cronSecret, adminKey]
     .filter(Boolean)
     .map(computeHmacForSecret);
   if (candidates.length === 0) return false;
   const provided = (req.headers.get("x-nexus-cron-key") || "").trim().toLowerCase();
   if (!provided) return false;
-  return candidates.some((expected) => {
-    if (provided.length !== expected.length) return false;
-    try {
-      return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
-    } catch {
-      return false;
-    }
-  });
+  return candidates.some((expected) => safeStrEq(provided, expected));
 }
 
 async function sendMetaWhatsAppFreeform(to: string, bodyText: string): Promise<boolean> {
-  const token = (process.env.META_WA_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
+  const token = (
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    process.env.META_WA_ACCESS_TOKEN ||
+    process.env.WHATSAPP_TOKEN ||
+    ""
+  ).trim();
   const phoneId = (process.env.META_WA_PHONE_NUMBER_ID || META_CONFIG.phoneNumberId247 || "").trim();
   if (!token || !phoneId) return false;
   const res = await fetch(`https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`, {
@@ -67,7 +86,12 @@ async function sendMetaUtilityTemplate(
   templateName: string,
   params: string[]
 ): Promise<boolean> {
-  const token = (process.env.META_WA_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
+  const token = (
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    process.env.META_WA_ACCESS_TOKEN ||
+    process.env.WHATSAPP_TOKEN ||
+    ""
+  ).trim();
   const phoneId = (process.env.META_WA_PHONE_NUMBER_ID || META_CONFIG.phoneNumberId247 || "").trim();
   if (!token || !phoneId) return false;
   const res = await fetch(`https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`, {
@@ -103,6 +127,10 @@ export async function GET(req: NextRequest) {
   const parsedAsOf = asOf ? new Date(asOf) : null;
   const now = parsedAsOf && Number.isFinite(parsedAsOf.getTime()) ? parsedAsOf : new Date();
   const commercialHoursEc = isEcuadorCommercialHours(now);
+
+  // Candado Anti-Spam V3.5: expirar filas PENDING con > 72h de antigüedad como EXPIRED_STALE antes de despachar
+  const staleExpiredCount = await expireStalePendingFollowups(72, now, dryRun).catch(() => 0);
+
   const due = await listDueScheduledFollowups(asOf);
 
   const summary = {
@@ -110,7 +138,8 @@ export async function GET(req: NextRequest) {
     dryRun,
     commercialHoursEc,
     skippedOutsideCommercialHours: !dryRun && !commercialHoursEc,
-    policy: "META_23H_FREE_WINDOW_SAFE_ANTI_131047",
+    policy: "META_23H_FREE_WINDOW_SAFE_ANTI_131047_STALE_72H_GUARD",
+    staleExpired72hCount: staleExpiredCount,
     dueCount: due.length,
     dispatchedWhatsapp24h: 0,
     dispatchedMetaTemplate: 0,

@@ -221,6 +221,8 @@ export interface CustomerRecord {
   escalationUrgency?: EscalationUrgency | null;
   escalatedAt?: string | null;
   humanTakeoverUntil?: string | null;
+  humanTakeoverLastClientMsgAt?: string | null;
+  lastHumanReplyAt?: string | null;
   salesCloseStatus?: SalesCloseStatus;
   closedPaidUsd?: number;
   closedPaidAt?: string | null;
@@ -274,7 +276,44 @@ export interface OrderRecord {
   receiptReceivedAt: string | null;
   paymentVerifiedAt: string | null;
   dispatchNotifiedAt: string | null;
+  pickupCode?: string | null;
+  attendedAt?: string | null;
+  attendedBy?: string | null;
+  counterSlaTakenAt?: string | null;
   createdAt: string;
+}
+
+export interface NotificationDeliveryLogRecord {
+  id: number;
+  wamid: string | null;
+  channel: string;
+  recipientRole: string | null;
+  recipientPhoneLast4: string | null;
+  sessionId: string | null;
+  templateName: string | null;
+  status: string;
+  metaErrorCode: number | null;
+  metaErrorTitle: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MostradorLeadRow {
+  sessionId: string;
+  orderId: number | null;
+  pickupCode: string;
+  customerName: string | null;
+  phoneDigits: string;
+  phoneDisplay: string;
+  waMeUrl: string;
+  city: string | null;
+  vehicleLabel: string | null;
+  itemSummary: string;
+  quotedTotalUsd: number | null;
+  boardStatus: "RETIRO_LOCAL" | "PENDIENTE_MOSTRADOR" | "ATENDIDO" | "VENDIDO";
+  isLocalPickup: boolean;
+  lastClientMessage: string | null;
+  updatedAt: string;
 }
 
 export interface UpsertCustomerInput {
@@ -810,10 +849,43 @@ async function getPool(): Promise<Pool | null> {
         CREATE INDEX IF NOT EXISTS idx_inbound_burst_media_session
           ON inbound_burst_media (session_id, consumed, created_at DESC);
 
+        -- === MILO V3.5 ADDITIVE SCHEMA (Delivery Audit + Pickup Codes + Anti-Ghosting) ===
+        CREATE TABLE IF NOT EXISTS notification_delivery_logs (
+          id BIGSERIAL PRIMARY KEY,
+          wamid TEXT,
+          channel TEXT NOT NULL,
+          recipient_role TEXT,
+          recipient_phone_last4 TEXT,
+          session_id TEXT,
+          template_name TEXT,
+          status TEXT NOT NULL,
+          meta_error_code INTEGER,
+          meta_error_title TEXT,
+          raw_meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_notification_delivery_logs_wamid
+          ON notification_delivery_logs (wamid)
+          WHERE wamid IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_notification_delivery_logs_status_created
+          ON notification_delivery_logs (status, created_at DESC);
+
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_code TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS attended_at TIMESTAMPTZ;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS attended_by TEXT;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS counter_sla_taken_at TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_orders_pickup_code
+          ON orders (pickup_code)
+          WHERE pickup_code IS NOT NULL;
+
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS human_takeover_last_client_msg_at TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_human_reply_at TIMESTAMPTZ;
+
         DO $$
         BEGIN
           IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nexus_readonly') THEN
-            EXECUTE 'GRANT SELECT ON TABLE inventory_stock, payment_receipts, inbound_burst_media TO nexus_readonly';
+            EXECUTE 'GRANT SELECT ON TABLE inventory_stock, payment_receipts, inbound_burst_media, notification_delivery_logs TO nexus_readonly';
           END IF;
         END
         $$;
@@ -856,6 +928,12 @@ function mapPgCustomerRow(row: Record<string, unknown>): CustomerRecord {
     escalationUrgency,
     escalatedAt: row.escalated_at ? new Date(String(row.escalated_at)).toISOString() : null,
     humanTakeoverUntil: row.human_takeover_until ? new Date(String(row.human_takeover_until)).toISOString() : null,
+    humanTakeoverLastClientMsgAt: row.human_takeover_last_client_msg_at
+      ? new Date(String(row.human_takeover_last_client_msg_at)).toISOString()
+      : null,
+    lastHumanReplyAt: row.last_human_reply_at
+      ? new Date(String(row.last_human_reply_at)).toISOString()
+      : null,
     salesCloseStatus,
     closedPaidUsd: row.closed_paid_usd !== null && row.closed_paid_usd !== undefined ? Number(row.closed_paid_usd) : 0,
     closedPaidAt: row.closed_paid_at ? new Date(String(row.closed_paid_at)).toISOString() : null,
@@ -905,7 +983,12 @@ const ORDER_SELECT_COLS = `id, session_id, customer_name, phone, vehicle, items_
   total_usd, delivery_address, payment_method, status,
   payment_status, receipt_media_id, receipt_reference,
   ad_id, ad_tag, ctwa_clid,
-  receipt_received_at, payment_verified_at, dispatch_notified_at, created_at`;
+  receipt_received_at, payment_verified_at, dispatch_notified_at,
+  pickup_code, attended_at, attended_by, counter_sla_taken_at, created_at`;
+
+export function formatPickupCode(orderId: number): string {
+  return `LP-${String(Math.max(1, Math.floor(orderId))).padStart(4, "0")}`;
+}
 
 function mapPgOrderRow(row: Record<string, unknown>): OrderRecord {
   const rawItems = Array.isArray(row.items_json)
@@ -957,6 +1040,13 @@ function mapPgOrderRow(row: Record<string, unknown>): OrderRecord {
     receiptReceivedAt: row.receipt_received_at ? new Date(String(row.receipt_received_at)).toISOString() : null,
     paymentVerifiedAt: row.payment_verified_at ? new Date(String(row.payment_verified_at)).toISOString() : null,
     dispatchNotifiedAt: row.dispatch_notified_at ? new Date(String(row.dispatch_notified_at)).toISOString() : null,
+    pickupCode:
+      typeof row.pickup_code === "string" && row.pickup_code.trim()
+        ? row.pickup_code.trim()
+        : formatPickupCode(Number(row.id)),
+    attendedAt: row.attended_at ? new Date(String(row.attended_at)).toISOString() : null,
+    attendedBy: typeof row.attended_by === "string" ? row.attended_by : null,
+    counterSlaTakenAt: row.counter_sla_taken_at ? new Date(String(row.counter_sla_taken_at)).toISOString() : null,
     createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : new Date().toISOString(),
   };
 }
@@ -972,19 +1062,20 @@ export interface TelegramAlertDetailedResult {
   error?: string | null;
 }
 
-export async function sendTelegramAlertDetailed(
+async function sendTelegramMessageToChatId(
+  chatId: string,
   text: string,
   opts?: TelegramAlertOptions
 ): Promise<TelegramAlertDetailedResult> {
   const token = (process.env.TELEGRAM_BOT_TOKEN || process.env.JARVIS_TELEGRAM_BOT_TOKEN || "").trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113").trim();
-  if (!token || !chatId || !text.trim()) {
+  const cleanChatId = (chatId || "").trim();
+  if (!token || !cleanChatId || !text.trim()) {
     return { ok: false, httpStatus: 0, error: "missing_telegram_credentials" };
   }
 
   try {
     const payload: Record<string, unknown> = {
-      chat_id: chatId,
+      chat_id: cleanChatId,
       text: text.slice(0, 3950),
       parse_mode: opts?.parseMode || "Markdown",
       disable_web_page_preview: true,
@@ -1002,6 +1093,33 @@ export async function sendTelegramAlertDetailed(
   } catch (err) {
     return { ok: false, httpStatus: 0, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export async function sendTelegramAlertDetailed(
+  text: string,
+  opts?: TelegramAlertOptions
+): Promise<TelegramAlertDetailedResult> {
+  const chatId = (process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113").trim();
+  return sendTelegramMessageToChatId(chatId, text, opts);
+}
+
+/**
+ * Envía ficha limpia de mostrador al grupo operativo compartido (`TELEGRAM_OPERATIONS_GROUP_ID`, ej. CEO + Gene + Titi + Mostrador)
+ * si está configurado y es distinto de `TELEGRAM_CHAT_ID`.
+ */
+export async function sendTelegramOperationsGroupAlert(
+  htmlText: string,
+  opts?: TelegramAlertOptions
+): Promise<TelegramAlertDetailedResult> {
+  const opsGroupId = (process.env.TELEGRAM_OPERATIONS_GROUP_ID || "").trim();
+  const ceoChatId = (process.env.TELEGRAM_CHAT_ID || process.env.JARVIS_TELEGRAM_CHAT_ID || "6693046113").trim();
+  if (!opsGroupId || opsGroupId === ceoChatId) {
+    return { ok: false, httpStatus: 0, error: "operations_group_not_configured" };
+  }
+  return sendTelegramMessageToChatId(opsGroupId, htmlText, {
+    parseMode: opts?.parseMode || "HTML",
+    replyMarkup: opts?.replyMarkup,
+  });
 }
 
 export async function sendTelegramAlert(text: string, opts?: TelegramAlertOptions): Promise<boolean> {
@@ -1702,8 +1820,15 @@ export interface StaffDeliveryAttempt {
   phoneMasked: string;
   ok: boolean;
   httpStatus: number;
-  mode: "text" | "template_fallback_131047" | "skipped_unconfigured" | "failed";
+  mode:
+    | "text"
+    | "template_direct_window_closed"
+    | "template_fallback_131047"
+    | "skipped_unconfigured"
+    | "failed";
   metaErrorCode: number | null;
+  wamid?: string | null;
+  templateName?: string | null;
   elapsedMs: number;
 }
 
@@ -1711,11 +1836,228 @@ export interface EscalationDeliveryAudit {
   elapsedMs: number;
   recipients: StaffDeliveryAttempt[];
   telegram: TelegramAlertDetailedResult;
+  operationsGroup?: TelegramAlertDetailedResult;
 }
 
 function maskStaffPhone(digits: string): string {
   if (digits.length <= 4) return "****";
   return `${digits.slice(0, 3)}***${digits.slice(-4)}`;
+}
+
+/** Verifica en Postgres si el teléfono staff destino envió un mensaje entrante dentro de las últimas `hours` horas (default 23h). */
+export async function hasStaffInboundWithinHours(
+  phoneDigits: string,
+  hours = 23
+): Promise<boolean> {
+  const clean = (phoneDigits || "").replace(/[^\d]/g, "");
+  if (!clean) return false;
+  const safeHours = Math.max(1, Math.min(24, Math.floor(hours)));
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const { rows } = await pool.query<{ ok: number }>(
+        `SELECT 1 AS ok
+           FROM messages
+          WHERE role = 'user'
+            AND session_id = $1
+            AND created_at >= NOW() - ($2::text || ' hours')::interval
+          LIMIT 1`,
+        [`wa:${clean}`, String(safeHours)]
+      );
+      return rows.length > 0;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] hasStaffInboundWithinHours fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  const cutoffMs = Date.now() - safeHours * 3600_000;
+  return store.messages.some(
+    (m) =>
+      m.role === "user" &&
+      m.sessionId === `wa:${clean}` &&
+      Date.parse(m.createdAt) >= cutoffMs
+  );
+}
+
+const fallbackDeliveryLogs: NotificationDeliveryLogRecord[] = [];
+
+export async function logNotificationDelivery(input: {
+  wamid?: string | null;
+  channel: string;
+  recipientRole?: string | null;
+  recipientPhoneLast4?: string | null;
+  sessionId?: string | null;
+  templateName?: string | null;
+  status: string;
+  metaErrorCode?: number | null;
+  metaErrorTitle?: string | null;
+  rawMeta?: unknown;
+}): Promise<void> {
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `INSERT INTO notification_delivery_logs (
+           wamid, channel, recipient_role, recipient_phone_last4,
+           session_id, template_name, status, meta_error_code,
+           meta_error_title, raw_meta_json, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW(), NOW())`,
+        [
+          input.wamid ?? null,
+          input.channel,
+          input.recipientRole ?? null,
+          input.recipientPhoneLast4 ?? null,
+          input.sessionId ?? null,
+          input.templateName ?? null,
+          input.status,
+          input.metaErrorCode ?? null,
+          input.metaErrorTitle ?? null,
+          JSON.stringify(input.rawMeta ?? {}),
+        ]
+      );
+      return;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] logNotificationDelivery fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const nowIso = new Date().toISOString();
+  fallbackDeliveryLogs.push({
+    id: fallbackDeliveryLogs.length + 1,
+    wamid: input.wamid ?? null,
+    channel: input.channel,
+    recipientRole: input.recipientRole ?? null,
+    recipientPhoneLast4: input.recipientPhoneLast4 ?? null,
+    sessionId: input.sessionId ?? null,
+    templateName: input.templateName ?? null,
+    status: input.status,
+    metaErrorCode: input.metaErrorCode ?? null,
+    metaErrorTitle: input.metaErrorTitle ?? null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+}
+
+export async function updateNotificationDeliveryStatusByWamid(params: {
+  wamid: string;
+  status: string;
+  recipientId?: string | null;
+  metaErrorCode?: number | null;
+  metaErrorTitle?: string | null;
+  rawMeta?: unknown;
+}): Promise<{
+  found: boolean;
+  isStaffAlert: boolean;
+  recipientRole: string | null;
+  recipientPhoneLast4: string | null;
+  sessionId: string | null;
+  templateName: string | null;
+}> {
+  const cleanWamid = (params.wamid || "").trim();
+  const cleanRecipientDigits = (params.recipientId || "").replace(/[^\d]/g, "");
+  const staffPhones = resolveEscalationStaffRecipients()
+    .map((r) => r.phone)
+    .filter(Boolean);
+  const recipientMatchesStaff = Boolean(
+    cleanRecipientDigits && staffPhones.some((p) => p.endsWith(cleanRecipientDigits.slice(-9)))
+  );
+  const inferredLast4 = cleanRecipientDigits ? cleanRecipientDigits.slice(-4) : null;
+
+  try {
+    const pool = await getPool();
+    if (pool && cleanWamid) {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `UPDATE notification_delivery_logs
+            SET status = $2,
+                meta_error_code = COALESCE($3, meta_error_code),
+                meta_error_title = COALESCE($4, meta_error_title),
+                raw_meta_json = COALESCE(raw_meta_json, '{}'::jsonb) || $5::jsonb,
+                updated_at = NOW()
+          WHERE wamid = $1
+          RETURNING channel, recipient_role, recipient_phone_last4, session_id, template_name`,
+        [
+          cleanWamid,
+          params.status,
+          params.metaErrorCode ?? null,
+          params.metaErrorTitle ?? null,
+          JSON.stringify({ webhook_status: params.rawMeta ?? {} }),
+        ]
+      );
+      if (rows.length > 0) {
+        const r = rows[0];
+        const ch = String(r.channel || "");
+        return {
+          found: true,
+          isStaffAlert: ch.startsWith("whatsapp_staff") || recipientMatchesStaff,
+          recipientRole: typeof r.recipient_role === "string" ? r.recipient_role : null,
+          recipientPhoneLast4: typeof r.recipient_phone_last4 === "string" ? r.recipient_phone_last4 : inferredLast4,
+          sessionId: typeof r.session_id === "string" ? r.session_id : null,
+          templateName: typeof r.template_name === "string" ? r.template_name : null,
+        };
+      }
+      // Si no existía fila previa (ej. envío de cliente o envío previo al deploy V3.5), registrar igual para auditoría
+      await logNotificationDelivery({
+        wamid: cleanWamid,
+        channel: recipientMatchesStaff ? "whatsapp_staff_webhook" : "whatsapp_outbound_status",
+        recipientRole: recipientMatchesStaff ? "Mostrador/Staff" : null,
+        recipientPhoneLast4: inferredLast4,
+        sessionId: cleanRecipientDigits ? `wa:${cleanRecipientDigits}` : null,
+        status: params.status,
+        metaErrorCode: params.metaErrorCode ?? null,
+        metaErrorTitle: params.metaErrorTitle ?? null,
+        rawMeta: params.rawMeta,
+      });
+      return {
+        found: false,
+        isStaffAlert: recipientMatchesStaff,
+        recipientRole: recipientMatchesStaff ? "Mostrador/Staff" : null,
+        recipientPhoneLast4: inferredLast4,
+        sessionId: cleanRecipientDigits ? `wa:${cleanRecipientDigits}` : null,
+        templateName: null,
+      };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] updateNotificationDeliveryStatusByWamid fallback:", err instanceof Error ? err.message : String(err));
+  }
+
+  const found = fallbackDeliveryLogs.find((x) => x.wamid === cleanWamid);
+  if (found) {
+    found.status = params.status;
+    found.metaErrorCode = params.metaErrorCode ?? found.metaErrorCode;
+    found.metaErrorTitle = params.metaErrorTitle ?? found.metaErrorTitle;
+    found.updatedAt = new Date().toISOString();
+    return {
+      found: true,
+      isStaffAlert: found.channel.startsWith("whatsapp_staff") || recipientMatchesStaff,
+      recipientRole: found.recipientRole,
+      recipientPhoneLast4: found.recipientPhoneLast4 || inferredLast4,
+      sessionId: found.sessionId,
+      templateName: found.templateName,
+    };
+  }
+  await logNotificationDelivery({
+    wamid: cleanWamid || null,
+    channel: recipientMatchesStaff ? "whatsapp_staff_webhook" : "whatsapp_outbound_status",
+    recipientRole: recipientMatchesStaff ? "Mostrador/Staff" : null,
+    recipientPhoneLast4: inferredLast4,
+    sessionId: cleanRecipientDigits ? `wa:${cleanRecipientDigits}` : null,
+    status: params.status,
+    metaErrorCode: params.metaErrorCode ?? null,
+    metaErrorTitle: params.metaErrorTitle ?? null,
+    rawMeta: params.rawMeta,
+  });
+  return {
+    found: false,
+    isStaffAlert: recipientMatchesStaff,
+    recipientRole: recipientMatchesStaff ? "Mostrador/Staff" : null,
+    recipientPhoneLast4: inferredLast4,
+    sessionId: cleanRecipientDigits ? `wa:${cleanRecipientDigits}` : null,
+    templateName: null,
+  };
+}
+
+export function getFallbackDeliveryLogsForTests(): NotificationDeliveryLogRecord[] {
+  return [...fallbackDeliveryLogs];
 }
 
 /** Resuelve los 3 destinatarios operativos de escalamiento en paralelo (GN, Mostrador y Personal del Director). */
@@ -1738,20 +2080,31 @@ export function resolveEscalationStaffRecipients(): StaffEscalationRecipient[] {
 }
 
 /**
- * Envía alerta WhatsApp a un número interno con timeout rápido (<1.6s) y blindaje anti-error 131047:
- * si Meta Cloud API rechaza texto libre por ventana de 24h cerrada (error 131047/131026/470),
- * cae automáticamente a plantilla aprobada y registra el HTTP status real.
+ * Envía alerta WhatsApp a un número interno (V3.5 — Cero Agujero Negro 131047):
+ *  1. Verifica en Postgres si el staff envió mensaje entrante en las últimas 23h.
+ *  2. Si la ventana 24h NO está abierta, envía DIRECTAMENTE `type: "template"` (`liderpro_alerta_mostrador_v1`,
+ *     con fallback automático a `comprobante_pendiente_verificar` si Meta aún está aprobando la nueva plantilla).
+ *  3. Timeout elevado a `4500ms` (vs `1600ms` previo) y auditoría real del `wamid` en `notification_delivery_logs`.
  */
 export async function sendWhatsAppStaffNotificationWith131047Fallback(
   recipient: StaffEscalationRecipient,
   text: string,
-  templateParams: [string, string, string]
+  templateParams: [string, string, string],
+  opts?: {
+    sessionId?: string | null;
+    windowOpenOverride?: boolean | null;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  }
 ): Promise<StaffDeliveryAttempt> {
   const t0 = Date.now();
   const cleanTo = (recipient.phone || "").replace(/[^\d]/g, "");
   const phoneMasked = maskStaffPhone(cleanTo);
+  const phoneLast4 = cleanTo.slice(-4) || null;
   const token = (process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN || "").trim();
   const phoneId = META_CONFIG.phoneNumberId247;
+  const fetchFn = opts?.fetchImpl || fetch;
+  const timeoutMs = Math.max(1500, Number(opts?.timeoutMs ?? 4500));
 
   if (!cleanTo || !token || !phoneId || !text.trim()) {
     return {
@@ -1761,13 +2114,125 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
       httpStatus: 0,
       mode: "skipped_unconfigured",
       metaErrorCode: null,
+      wamid: null,
+      templateName: null,
       elapsedMs: Date.now() - t0,
     };
   }
 
   const endpoint = `https://graph.facebook.com/${META_CONFIG.graphVersion}/${phoneId}/messages`;
+  const primaryTplName = (process.env.WHATSAPP_STAFF_ALERT_TEMPLATE || "liderpro_alerta_mostrador_v1").trim();
+  const tplLang = (process.env.WHATSAPP_STAFF_ALERT_LANG || "es").trim();
+
+  const sendTemplate = async (
+    tplName: string,
+    paramsList: string[]
+  ): Promise<{ ok: boolean; status: number; wamid: string | null; metaCode: number | null; errTitle: string | null }> => {
+    const tplResp = await fetchFn(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        to: cleanTo,
+        type: "template",
+        template: {
+          name: tplName,
+          language: { code: tplLang },
+          components: [
+            {
+              type: "body",
+              parameters: paramsList.map((p) => ({
+                type: "text",
+                text: String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180),
+              })),
+            },
+          ],
+        },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    let wamid: string | null = null;
+    let metaCode: number | null = null;
+    let errTitle: string | null = null;
+    try {
+      const parsed = (await tplResp.json()) as {
+        messages?: Array<{ id?: string }>;
+        error?: { code?: number; error_subcode?: number; message?: string; title?: string };
+      };
+      wamid = parsed?.messages?.[0]?.id || null;
+      metaCode = Number(parsed?.error?.code ?? parsed?.error?.error_subcode ?? 0) || null;
+      errTitle = parsed?.error?.title || parsed?.error?.message?.slice(0, 140) || null;
+    } catch {
+      // keep nulls
+    }
+    return { ok: tplResp.ok, status: tplResp.status, wamid, metaCode, errTitle };
+  };
+
+  const dispatchTemplateWithApprovedBackup = async (
+    modeLabel: "template_direct_window_closed" | "template_fallback_131047",
+    priorMetaCode: number | null
+  ): Promise<StaffDeliveryAttempt> => {
+    const clean3 = templateParams.map((p) => String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180));
+    let tplRes = await sendTemplate(primaryTplName, clean3);
+    let usedTpl = primaryTplName;
+
+    // Si `liderpro_alerta_mostrador_v1` aún está en revisión de Meta (ej. 132001/132015), caer a plantilla APPROVED `comprobante_pendiente_verificar` (4 params)
+    if (!tplRes.ok && primaryTplName !== "comprobante_pendiente_verificar") {
+      const backup4 = [
+        clean3[0] || "Cliente LíderPro",
+        clean3[1] || "Lead caliente mostrador",
+        clean3[2] || "Revisar /mostrador",
+        "Atención inmediata Vía al Carmen",
+      ];
+      const backupRes = await sendTemplate("comprobante_pendiente_verificar", backup4);
+      if (backupRes.ok) {
+        tplRes = backupRes;
+        usedTpl = "comprobante_pendiente_verificar";
+      }
+    }
+
+    await logNotificationDelivery({
+      wamid: tplRes.wamid,
+      channel: "whatsapp_staff_template",
+      recipientRole: recipient.role,
+      recipientPhoneLast4: phoneLast4,
+      sessionId: opts?.sessionId ?? null,
+      templateName: usedTpl,
+      status: tplRes.ok ? "sent" : "failed",
+      metaErrorCode: tplRes.metaCode ?? priorMetaCode,
+      metaErrorTitle: tplRes.errTitle,
+      rawMeta: { mode: modeLabel, httpStatus: tplRes.status },
+    });
+
+    return {
+      role: recipient.role,
+      phoneMasked,
+      ok: tplRes.ok,
+      httpStatus: tplRes.status,
+      mode: tplRes.ok ? modeLabel : "failed",
+      metaErrorCode: tplRes.metaCode ?? priorMetaCode,
+      wamid: tplRes.wamid,
+      templateName: usedTpl,
+      elapsedMs: Date.now() - t0,
+    };
+  };
+
   try {
-    const resp = await fetch(endpoint, {
+    const windowOpen =
+      typeof opts?.windowOpenOverride === "boolean"
+        ? opts.windowOpenOverride
+        : await hasStaffInboundWithinHours(cleanTo, 23);
+
+    // 1. Si el staff NO ha escrito en las últimas 23h -> plantilla UTILITY directa (0 intentos ciegos de texto libre!)
+    if (!windowOpen) {
+      return await dispatchTemplateWithApprovedBackup("template_direct_window_closed", null);
+    }
+
+    // 2. Ventana 23h abierta -> enviar texto libre enriquecido (con fallback a plantilla si Meta responde 131047/131026/470)
+    const resp = await fetchFn(endpoint, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1779,10 +2244,29 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
         type: "text",
         text: { body: text.slice(0, 3900) },
       }),
-      signal: AbortSignal.timeout(1600),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (resp.ok) {
+      let wamid: string | null = null;
+      try {
+        const okBody = (await resp.json()) as { messages?: Array<{ id?: string }> };
+        wamid = okBody?.messages?.[0]?.id || null;
+      } catch {
+        wamid = null;
+      }
+      await logNotificationDelivery({
+        wamid,
+        channel: "whatsapp_staff_text",
+        recipientRole: recipient.role,
+        recipientPhoneLast4: phoneLast4,
+        sessionId: opts?.sessionId ?? null,
+        templateName: null,
+        status: "sent",
+        metaErrorCode: null,
+        metaErrorTitle: null,
+        rawMeta: { mode: "text", httpStatus: resp.status },
+      });
       return {
         role: recipient.role,
         phoneMasked,
@@ -1790,58 +2274,39 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
         httpStatus: resp.status,
         mode: "text",
         metaErrorCode: null,
+        wamid,
+        templateName: null,
         elapsedMs: Date.now() - t0,
       };
     }
 
     let metaCode: number | null = null;
+    let errTitle: string | null = null;
     try {
-      const errBody = (await resp.json()) as { error?: { code?: number; error_subcode?: number } };
+      const errBody = (await resp.json()) as { error?: { code?: number; error_subcode?: number; message?: string; title?: string } };
       metaCode = Number(errBody?.error?.code ?? errBody?.error?.error_subcode ?? 0) || null;
+      errTitle = errBody?.error?.title || errBody?.error?.message?.slice(0, 140) || null;
     } catch {
       metaCode = null;
     }
 
     const isWindowClosed = metaCode === 131047 || metaCode === 131026 || metaCode === 470;
     if (isWindowClosed) {
-      const tplName = (process.env.WHATSAPP_STAFF_ALERT_TEMPLATE || "liderpro_lead_alert").trim();
-      const tplLang = (process.env.WHATSAPP_STAFF_ALERT_LANG || "es").trim();
-      const tplResp = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messaging_product: "whatsapp",
-          to: cleanTo,
-          type: "template",
-          template: {
-            name: tplName,
-            language: { code: tplLang },
-            components: [
-              {
-                type: "body",
-                parameters: templateParams.map((p) => ({
-                  type: "text",
-                  text: String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180),
-                })),
-              },
-            ],
-          },
-        }),
-        signal: AbortSignal.timeout(1600),
-      });
-      return {
-        role: recipient.role,
-        phoneMasked,
-        ok: tplResp.ok,
-        httpStatus: tplResp.status,
-        mode: "template_fallback_131047",
-        metaErrorCode: metaCode,
-        elapsedMs: Date.now() - t0,
-      };
+      return await dispatchTemplateWithApprovedBackup("template_fallback_131047", metaCode);
     }
+
+    await logNotificationDelivery({
+      wamid: null,
+      channel: "whatsapp_staff_text",
+      recipientRole: recipient.role,
+      recipientPhoneLast4: phoneLast4,
+      sessionId: opts?.sessionId ?? null,
+      templateName: null,
+      status: "failed",
+      metaErrorCode: metaCode,
+      metaErrorTitle: errTitle,
+      rawMeta: { mode: "failed", httpStatus: resp.status },
+    });
 
     return {
       role: recipient.role,
@@ -1850,9 +2315,24 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
       httpStatus: resp.status,
       mode: "failed",
       metaErrorCode: metaCode,
+      wamid: null,
+      templateName: null,
       elapsedMs: Date.now() - t0,
     };
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await logNotificationDelivery({
+      wamid: null,
+      channel: "whatsapp_staff_text",
+      recipientRole: recipient.role,
+      recipientPhoneLast4: phoneLast4,
+      sessionId: opts?.sessionId ?? null,
+      templateName: null,
+      status: "failed",
+      metaErrorCode: null,
+      metaErrorTitle: msg.slice(0, 140),
+      rawMeta: { exception: msg.slice(0, 180) },
+    });
     return {
       role: recipient.role,
       phoneMasked,
@@ -1860,6 +2340,8 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
       httpStatus: 0,
       mode: "failed",
       metaErrorCode: null,
+      wamid: null,
+      templateName: null,
       elapsedMs: Date.now() - t0,
     };
   }
@@ -1916,17 +2398,40 @@ export async function notifyReceiptPendingVerification(order: OrderRecord): Prom
     `⚠️ Verificar acreditación real antes de autorizar despacho o retiro desde /admin-hermes.`;
 
   const adminPhone = (process.env.ADMIN_NOTIFY_PHONE || "").replace(/[^\d]/g, "");
-  const counterPhone = (process.env.COUNTER_NOTIFY_PHONE || "").replace(/[^\d]/g, "");
+  const counterPhone = (process.env.LIDERPRO_MOSTRADOR_WHATSAPP || process.env.COUNTER_NOTIFY_PHONE || "").replace(/[^\d]/g, "");
+  const tplParams: [string, string, string] = [
+    `${order.customerName || "Cliente"} (${order.phone || order.sessionId})`.slice(0, 160),
+    `Comprobante Pedido #${order.pickupCode || formatPickupCode(order.id)} · $${order.totalUsd.toFixed(2)} c/IVA`,
+    `${order.deliveryAddress || "Por confirmar"} · Verificar acreditación`,
+  ];
 
-  const [adminWaSent, counterWaSent, telegramSent] = await Promise.all([
-    adminPhone ? sendWhatsAppTextDirect(adminPhone, alertText) : Promise.resolve(false),
+  const [adminWaRes, counterWaRes, telegramSent] = await Promise.all([
+    adminPhone
+      ? sendWhatsAppStaffNotificationWith131047Fallback(
+          { role: "Personal", phone: adminPhone },
+          alertText,
+          tplParams,
+          { sessionId: order.sessionId }
+        )
+      : Promise.resolve({ ok: false }),
     counterPhone && counterPhone !== adminPhone
-      ? sendWhatsAppTextDirect(counterPhone, alertText)
-      : Promise.resolve(false),
+      ? sendWhatsAppStaffNotificationWith131047Fallback(
+          { role: "Mostrador", phone: counterPhone },
+          alertText,
+          tplParams,
+          { sessionId: order.sessionId }
+        )
+      : Promise.resolve({ ok: false }),
     sendTelegramAlert(alertText),
   ]);
 
-  return { adminWaSent, counterWaSent, telegramSent };
+  await sendTelegramOperationsGroupAlert(
+    `⏳ <b>COMPROBANTE PENDIENTE #${escapeTelegramHtml(order.pickupCode || formatPickupCode(order.id))}</b>\n` +
+      `👤 ${escapeTelegramHtml(order.customerName || "Cliente")} | $${order.totalUsd.toFixed(2)} c/IVA\n` +
+      `📍 ${escapeTelegramHtml(order.deliveryAddress || "Por confirmar")}`
+  ).catch(() => {});
+
+  return { adminWaSent: adminWaRes.ok, counterWaSent: counterWaRes.ok, telegramSent };
 }
 
 export function buildApprovedDispatchMessage(order: OrderRecord): string {
@@ -2414,6 +2919,7 @@ export async function flagCustomerHumanEscalation(input: {
   sendLiveAlerts?: boolean;
   isUpdate?: boolean;
   forceRefresh?: boolean;
+  pickupCode?: string | null;
 }): Promise<{
   ok: boolean;
   adminWaSent: boolean;
@@ -2614,21 +3120,38 @@ export async function flagCustomerHumanEscalation(input: {
     const dispatchStart = Date.now();
     const staffRecipients = resolveEscalationStaffRecipients();
     const inlineKeyboard = buildEscalationInlineKeyboard(digits);
+    const codeLabel = input.pickupCode ? ` · Código ${input.pickupCode}` : "";
     const tplParams: [string, string, string] = [
-      `${safeCustomerName || "Cliente"} (${directWaLink})`,
-      `${input.vehicleLabel || "Vehículo por confirmar"} | ${input.quotedSummary || safeReason}`.slice(0, 160),
-      `${safeReason} — ${input.city || "Pedernales"}`.slice(0, 160),
+      `${safeCustomerName || "Cliente"} (${digits ? `+${digits}` : "sin_numero"})`.slice(0, 160),
+      `${input.vehicleLabel ? `${input.vehicleLabel} · ` : ""}${input.quotedSummary || safeReason}`.slice(0, 160),
+      `${input.city || "Pedernales"}${codeLabel} · ${safeReason}`.slice(0, 160),
     ];
 
-    const [waSettled, tgSettled] = await Promise.all([
+    const opsGroupHtml =
+      `⚡ <b>ATENCIÓN MOSTRADOR LÍDERPRO${input.pickupCode ? ` · ${escapeTelegramHtml(input.pickupCode)}` : ""}</b>\n` +
+      `👤 <b>Cliente:</b> ${escapeTelegramHtml(safeCustomerName || "Cliente WhatsApp")} (${escapeTelegramHtml(input.city || "Pedernales")})\n` +
+      `🚗 <b>Vehículo / Detalle:</b> ${escapeTelegramHtml(input.vehicleLabel || "Por confirmar")} · ${escapeTelegramHtml((input.quotedSummary || safeReason).slice(0, 220))}\n` +
+      `💵 <b>Cotizado:</b> ${typeof input.quotedTotalUsd === "number" && input.quotedTotalUsd > 0 ? `$${input.quotedTotalUsd.toFixed(2)} c/IVA` : "Confirmar en mostrador"}\n` +
+      `📲 <a href="${escapeTelegramHtml(directWaLink)}">Abrir WhatsApp directo con cliente</a>`;
+
+    const [waSettled, tgSettled, opsGroupSettled] = await Promise.all([
       Promise.allSettled(
         staffRecipients.map((r) =>
-          sendWhatsAppStaffNotificationWith131047Fallback(r, privateAlertText, tplParams)
+          sendWhatsAppStaffNotificationWith131047Fallback(r, privateAlertText, tplParams, {
+            sessionId: key,
+          })
         )
       ),
       sendTelegramAlertDetailed(telegramHtmlBody, {
         parseMode: "HTML",
         replyMarkup: inlineKeyboard,
+      }).catch((err): TelegramAlertDetailedResult => ({
+        ok: false,
+        httpStatus: 0,
+        error: err instanceof Error ? err.message : String(err),
+      })),
+      sendTelegramOperationsGroupAlert(opsGroupHtml, {
+        parseMode: "HTML",
       }).catch((err): TelegramAlertDetailedResult => ({
         ok: false,
         httpStatus: 0,
@@ -2658,6 +3181,7 @@ export async function flagCustomerHumanEscalation(input: {
       elapsedMs: Date.now() - dispatchStart,
       recipients: recipientResults,
       telegram: tgResult,
+      operationsGroup: opsGroupSettled,
     };
 
     console.info(
@@ -2702,6 +3226,8 @@ export async function setCustomerHumanTakeover(
          VALUES ($1, FALSE, $2::timestamptz, NOW())
          ON CONFLICT (phone_or_session) DO UPDATE SET
            human_takeover_until = $2::timestamptz,
+           last_human_reply_at = NOW(),
+           human_takeover_last_client_msg_at = NULL,
            commercial_state = jsonb_set(
              COALESCE(customers.commercial_state, '{}'::jsonb),
              '{escalationContext,lastHumanInterventionAt}',
@@ -3776,7 +4302,13 @@ export async function listDueScheduledFollowups(asOfIso?: string): Promise<Sched
 
 export async function markScheduledFollowupDispatched(
   id: number,
-  status: "SENT_WHATSAPP" | "SENT_TEMPLATE" | "DISPATCHED_TELEGRAM_1CLICK" | "EXPIRED_23H_WINDOW" | "CANCELLED_CONVERTED",
+  status:
+    | "SENT_WHATSAPP"
+    | "SENT_TEMPLATE"
+    | "DISPATCHED_TELEGRAM_1CLICK"
+    | "EXPIRED_23H_WINDOW"
+    | "EXPIRED_STALE"
+    | "CANCELLED_CONVERTED",
   channel: string
 ): Promise<void> {
   try {
@@ -3800,6 +4332,409 @@ export async function markScheduledFollowupDispatched(
     found.dispatchChannel = channel;
     persistFallbackStore(store);
   }
+}
+
+/**
+ * Expira filas `PENDING` en `scheduled_followups` con antigüedad > `maxAgeHours` (default 72h)
+ * como `EXPIRED_STALE` para impedir spam a prospectos antiguos de inicios de mes.
+ */
+export async function expireStalePendingFollowups(
+  maxAgeHours = 72,
+  now: Date = new Date(),
+  dryRun = false
+): Promise<number> {
+  const safeHours = Math.max(24, Math.min(720, Math.floor(maxAgeHours)));
+  const cutoffIso = new Date(now.getTime() - safeHours * 3600_000).toISOString();
+  try {
+    const pool = await getPool();
+    if (pool) {
+      if (dryRun) {
+        const res = await pool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+             FROM scheduled_followups
+            WHERE status = 'PENDING'
+              AND COALESCE(last_inbound_at, created_at) < $1::timestamptz`,
+          [cutoffIso]
+        );
+        return Number(res.rows[0]?.cnt || 0);
+      }
+      const res = await pool.query(
+        `UPDATE scheduled_followups
+            SET status = 'EXPIRED_STALE',
+                dispatch_channel = 'AUTO_EXPIRED_STALE_72H',
+                updated_at = NOW()
+          WHERE status = 'PENDING'
+            AND COALESCE(last_inbound_at, created_at) < $1::timestamptz`,
+        [cutoffIso]
+      );
+      return res.rowCount ?? 0;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] expireStalePendingFollowups fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  const cutoffMs = Date.parse(cutoffIso);
+  let count = 0;
+  for (const r of store.scheduledFollowups || []) {
+    if (r.status === "PENDING" && Date.parse(r.lastInboundAt) < cutoffMs) {
+      count += 1;
+      if (!dryRun) {
+        r.status = "EXPIRED_STALE";
+        r.dispatchChannel = "AUTO_EXPIRED_STALE_72H";
+      }
+    }
+  }
+  if (!dryRun && count > 0) persistFallbackStore(store);
+  return count;
+}
+
+/**
+ * Registra el timestamp del primer mensaje del cliente sin respuesta durante `human_takeover`
+ * (sin sobreescribir si ya existe un timestamp más antiguo posterior a la última respuesta humana).
+ */
+export async function recordClientMessageDuringTakeover(
+  phoneOrSession: string,
+  now: Date = new Date()
+): Promise<void> {
+  const key = phoneOrSession.trim();
+  if (!key) return;
+  const nowIso = now.toISOString();
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `UPDATE customers
+            SET human_takeover_last_client_msg_at = COALESCE(human_takeover_last_client_msg_at, $2::timestamptz),
+                updated_at = NOW()
+          WHERE phone_or_session = $1`,
+        [key, nowIso]
+      );
+      return;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] recordClientMessageDuringTakeover fallback:", err instanceof Error ? err.message : String(err));
+  }
+  const store = loadFallbackStore();
+  if (store.customers[key] && !store.customers[key].humanTakeoverLastClientMsgAt) {
+    store.customers[key].humanTakeoverLastClientMsgAt = nowIso;
+    persistFallbackStore(store);
+  }
+}
+
+/**
+ * Registra SLA cuando un miembro del mostrador pulsa el Quick-Reply `"Tomar cliente"` en WhatsApp:
+ * - Abre automáticamente la ventana gratuita de 24h (al guardarse su mensaje `user` en `messages`).
+ * - Marca `counter_sla_taken_at` en el pedido/escalación más reciente pendiente y devuelve datos del último lead caliente.
+ */
+export async function recordStaffQuickReplyTakeover(
+  staffPhoneDigits: string
+): Promise<{
+  latestLead: {
+    sessionId: string;
+    customerName: string | null;
+    phoneDigits: string;
+    waMeUrl: string;
+    pickupCode: string;
+    summary: string;
+    quotedTotalUsd: number | null;
+  } | null;
+}> {
+  const _staffLast4 = (staffPhoneDigits || "").replace(/[^\d]/g, "").slice(-4);
+  try {
+    const pool = await getPool();
+    if (pool) {
+      await pool.query(
+        `UPDATE orders
+            SET counter_sla_taken_at = COALESCE(counter_sla_taken_at, NOW()),
+                attended_by = COALESCE(attended_by, $1),
+                updated_at = NOW()
+          WHERE id = (
+            SELECT id FROM orders
+             WHERE status IN ('pending_dispatch', 'awaiting_payment', 'payment_pending_verification')
+               AND counter_sla_taken_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1
+          )`,
+        [_staffLast4 ? `wa_staff_${_staffLast4}` : "wa_staff"]
+      );
+    }
+  } catch (err) {
+    console.warn("[HermesDB] recordStaffQuickReplyTakeover update error:", err instanceof Error ? err.message : String(err));
+  }
+  const leads = await listMostradorLeads(7);
+  const top = leads.find((l) => l.boardStatus !== "VENDIDO" && l.boardStatus !== "ATENDIDO") || leads[0] || null;
+  if (!top) return { latestLead: null };
+  return {
+    latestLead: {
+      sessionId: top.sessionId,
+      customerName: top.customerName,
+      phoneDigits: top.phoneDigits,
+      waMeUrl: top.waMeUrl,
+      pickupCode: top.pickupCode,
+      summary: top.itemSummary,
+      quotedTotalUsd: top.quotedTotalUsd,
+    },
+  };
+}
+
+function formatEcPhoneDisplay(digits: string): string {
+  const clean = (digits || "").replace(/[^\d]/g, "");
+  if (clean.startsWith("593") && clean.length === 12) {
+    const local = `0${clean.slice(3)}`;
+    return `${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+  return clean ? `+${clean}` : "Sin número";
+}
+
+/**
+ * Lista los leads calientes, retiros en tienda y órdenes de los últimos `days` días para `/mostrador`.
+ * Excluye números internos de staff/pruebas y spam extranjero no ecuatoriano.
+ */
+export async function listMostradorLeads(days = 7): Promise<MostradorLeadRow[]> {
+  const safeDays = Math.max(1, Math.min(30, Math.floor(days)));
+  const internalPhones = new Set(
+    [
+      process.env.LIDERPRO_MOSTRADOR_WHATSAPP,
+      process.env.COUNTER_NOTIFY_PHONE,
+      process.env.LIDERPRO_GENE_WHATSAPP,
+      process.env.GENE_NOTIFY_PHONE,
+      process.env.DIRECTOR_NOTIFY_PHONE,
+      process.env.ADMIN_NOTIFY_PHONE,
+      "593983893231",
+      "593967489002",
+    ]
+      .map((p) => String(p || "").replace(/[^\d]/g, ""))
+      .filter(Boolean)
+  );
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `WITH recent_orders AS (
+           SELECT DISTINCT ON (session_id)
+             id AS order_id, session_id, customer_name, phone, vehicle, items_json,
+             total_usd, delivery_address, status AS order_status,
+             pickup_code, attended_at, fulfillment_mode, created_at AS order_created_at
+           FROM orders
+           WHERE created_at >= NOW() - ($1::text || ' days')::interval
+             AND status <> 'cancelled'
+           ORDER BY session_id, created_at DESC
+         ),
+         last_user_msg AS (
+           SELECT DISTINCT ON (session_id)
+             session_id, content AS last_msg, created_at AS last_msg_at
+           FROM messages
+           WHERE role = 'user'
+             AND created_at >= NOW() - ($1::text || ' days')::interval
+           ORDER BY session_id, created_at DESC
+         ),
+         last_quote_msg AS (
+           SELECT DISTINCT ON (session_id)
+             session_id, quoted_total_usd, skus_used
+           FROM messages
+           WHERE role = 'assistant'
+             AND quoted_total_usd IS NOT NULL
+             AND quoted_total_usd > 0
+             AND created_at >= NOW() - ($1::text || ' days')::interval
+           ORDER BY session_id, created_at DESC
+         )
+         SELECT
+           c.phone_or_session AS session_id,
+           COALESCE(ro.customer_name, c.name) AS customer_name,
+           c.city,
+           COALESCE(ro.vehicle, c.active_vehicle) AS vehicle,
+           c.needs_human,
+           c.escalation_reason,
+           c.escalation_summary,
+           c.sales_close_status,
+           c.closed_paid_usd,
+           c.funnel_stage,
+           c.updated_at,
+           ro.order_id,
+           ro.pickup_code,
+           ro.items_json,
+           ro.total_usd AS order_total_usd,
+           ro.delivery_address,
+           ro.order_status,
+           ro.attended_at,
+           ro.fulfillment_mode,
+           lum.last_msg,
+           lqm.quoted_total_usd AS msg_quoted_total_usd,
+           lqm.skus_used AS msg_skus_used
+         FROM customers c
+         LEFT JOIN recent_orders ro ON ro.session_id = c.phone_or_session
+         LEFT JOIN last_user_msg lum ON lum.session_id = c.phone_or_session
+         LEFT JOIN last_quote_msg lqm ON lqm.session_id = c.phone_or_session
+         WHERE c.phone_or_session LIKE 'wa:593%'
+           AND GREATEST(c.updated_at, COALESCE(ro.order_created_at, c.updated_at), COALESCE(lum.last_msg_at, c.updated_at))
+               >= NOW() - ($1::text || ' days')::interval
+           AND (
+             ro.order_id IS NOT NULL
+             OR c.needs_human = TRUE
+             OR c.sales_close_status IN ('ESCALATED_UNCONFIRMED', 'CLOSED_PAID')
+             OR c.funnel_stage IN ('pedido_confirmado', 'producto_cotizado')
+             OR lqm.quoted_total_usd IS NOT NULL
+           )
+         ORDER BY
+           CASE WHEN ro.attended_at IS NULL AND c.sales_close_status <> 'CLOSED_PAID' THEN 0 ELSE 1 END,
+           CASE WHEN ro.fulfillment_mode LIKE 'PICKUP%' OR c.escalation_reason ILIKE '%RETIRO%' OR c.needs_human = TRUE THEN 0 ELSE 1 END,
+           GREATEST(c.updated_at, COALESCE(ro.order_created_at, c.updated_at), COALESCE(lum.last_msg_at, c.updated_at)) DESC
+         LIMIT 50`,
+        [String(safeDays)]
+      );
+
+      const out: MostradorLeadRow[] = [];
+      for (const r of rows) {
+        const sid = String(r.session_id || "");
+        const digits = sid.replace(/^wa:/i, "").replace(/[^\d]/g, "");
+        if (!digits || internalPhones.has(digits)) continue;
+
+        const orderId = r.order_id ? Number(r.order_id) : null;
+        const pickupCode =
+          typeof r.pickup_code === "string" && r.pickup_code.trim()
+            ? r.pickup_code.trim()
+            : orderId
+            ? formatPickupCode(orderId)
+            : `LP-${digits.slice(-4)}`;
+
+        const veh = (r.vehicle as VehicleProfile | null) ?? null;
+        const vehicleLabel = veh
+          ? [veh.make, veh.model, veh.year ? String(veh.year) : "", veh.fuel].filter(Boolean).join(" ").trim() ||
+            veh.unmappedLabel ||
+            null
+          : null;
+
+        const orderItems = Array.isArray(r.items_json)
+          ? (r.items_json as Array<{ name?: string; sku?: string; qty?: number }>)
+          : [];
+        const skusFromMsg = Array.isArray(r.msg_skus_used) ? r.msg_skus_used.map(String) : [];
+        const itemSummary =
+          orderItems.length > 0
+            ? orderItems.map((i) => `${i.qty || 1}x ${i.name || i.sku}`).join(" + ")
+            : typeof r.escalation_summary === "string" && r.escalation_summary.trim()
+            ? r.escalation_summary.trim().slice(0, 180)
+            : typeof r.escalation_reason === "string" && r.escalation_reason.trim()
+            ? r.escalation_reason.trim().slice(0, 180)
+            : skusFromMsg.length > 0
+            ? `Cotización SKUs: ${skusFromMsg.slice(0, 3).join(", ")}`
+            : "Consulta activa en WhatsApp";
+
+        const orderTotal = r.order_total_usd !== null && r.order_total_usd !== undefined ? Number(r.order_total_usd) : null;
+        const msgTotal =
+          r.msg_quoted_total_usd !== null && r.msg_quoted_total_usd !== undefined
+            ? Number(r.msg_quoted_total_usd)
+            : null;
+        const closedUsd = r.closed_paid_usd !== null && r.closed_paid_usd !== undefined ? Number(r.closed_paid_usd) : 0;
+        const quotedTotalUsd = orderTotal && orderTotal > 0 ? orderTotal : msgTotal && msgTotal > 0 ? msgTotal : closedUsd > 0 ? closedUsd : null;
+
+        const orderStatus = String(r.order_status || "");
+        const closeStatus = String(r.sales_close_status || "OPEN");
+        const isLocalPickup =
+          String(r.fulfillment_mode || "").startsWith("PICKUP") ||
+          /retiro|local|mostrador/i.test(`${String(r.delivery_address || "")} ${String(r.escalation_reason || "")}`);
+
+        let boardStatus: MostradorLeadRow["boardStatus"] = isLocalPickup
+          ? "RETIRO_LOCAL"
+          : "PENDIENTE_MOSTRADOR";
+        if (closeStatus === "CLOSED_PAID" || orderStatus === "completed") {
+          boardStatus = "VENDIDO";
+        } else if (r.attended_at) {
+          boardStatus = "ATENDIDO";
+        }
+
+        const prefill = encodeURIComponent(
+          `Hola${typeof r.customer_name === "string" && r.customer_name.trim() ? ` ${r.customer_name.trim()}` : ""}, te escribimos desde Mostrador LíderPro Pedernales (Vía al Carmen) por tu consulta ${pickupCode}.`
+        );
+        out.push({
+          sessionId: sid,
+          orderId,
+          pickupCode,
+          customerName: typeof r.customer_name === "string" ? r.customer_name : null,
+          phoneDigits: digits,
+          phoneDisplay: formatEcPhoneDisplay(digits),
+          waMeUrl: `https://wa.me/${digits}?text=${prefill}`,
+          city: typeof r.city === "string" ? r.city : null,
+          vehicleLabel,
+          itemSummary,
+          quotedTotalUsd,
+          boardStatus,
+          isLocalPickup,
+          lastClientMessage: typeof r.last_msg === "string" ? r.last_msg.slice(0, 140) : null,
+          updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date().toISOString(),
+        });
+      }
+      return out;
+    }
+  } catch (err) {
+    console.warn("[HermesDB] listMostradorLeads fallback:", err instanceof Error ? err.message : String(err));
+  }
+  return [];
+}
+
+export async function markMostradorLeadAttended(params: {
+  sessionId: string | null;
+  orderId: number | null;
+  action: "attended" | "sold";
+  soldUsd: number | null;
+  operator: string;
+}): Promise<{ updatedOrder: boolean; updatedCustomer: boolean }> {
+  let updatedOrder = false;
+  let updatedCustomer = false;
+  const safeUsd =
+    typeof params.soldUsd === "number" && Number.isFinite(params.soldUsd) && params.soldUsd > 0
+      ? Number(params.soldUsd.toFixed(2))
+      : null;
+
+  try {
+    const pool = await getPool();
+    if (pool) {
+      if (params.orderId) {
+        const res = await pool.query(
+          `UPDATE orders
+              SET status = CASE WHEN $2 = 'sold' THEN 'completed' ELSE status END,
+                  attended_at = NOW(),
+                  attended_by = $3,
+                  total_usd = COALESCE($4, total_usd),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [params.orderId, params.action, params.operator, safeUsd]
+        );
+        updatedOrder = (res.rowCount ?? 0) > 0;
+      }
+      if (params.sessionId) {
+        const res = await pool.query(
+          `UPDATE customers
+              SET needs_human = FALSE,
+                  sales_close_status = CASE WHEN $2 = 'sold' THEN 'CLOSED_PAID' ELSE sales_close_status END,
+                  closed_paid_usd = CASE WHEN $2 = 'sold' AND $3 IS NOT NULL THEN $3 ELSE closed_paid_usd END,
+                  closed_paid_at = CASE WHEN $2 = 'sold' THEN NOW() ELSE closed_paid_at END,
+                  last_human_reply_at = NOW(),
+                  human_takeover_last_client_msg_at = NULL,
+                  updated_at = NOW()
+            WHERE phone_or_session = $1`,
+          [params.sessionId, params.action, safeUsd]
+        );
+        updatedCustomer = (res.rowCount ?? 0) > 0;
+        await cancelPendingReactivationTouches(params.sessionId, "MOSTRADOR_ATTENDED_CLOSED").catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn("[HermesDB] markMostradorLeadAttended error:", err instanceof Error ? err.message : String(err));
+  }
+
+  const label = params.action === "sold" ? "✅ VENDIDO EN CAJA MOSTRADOR" : "✅ ATENDIDO POR MOSTRADOR";
+  const usdTxt = safeUsd ? ` · $${safeUsd.toFixed(2)} c/IVA` : "";
+  const msgHtml =
+    `${label}${usdTxt}\n` +
+    `🧾 <b>Sesión/Orden:</b> <code>${escapeTelegramHtml(params.sessionId || `#${params.orderId}`)}</code>\n` +
+    `👤 <b>Operador:</b> ${escapeTelegramHtml(params.operator)}`;
+  await Promise.all([
+    sendTelegramAlert(msgHtml, { parseMode: "HTML" }).catch(() => false),
+    sendTelegramOperationsGroupAlert(msgHtml, { parseMode: "HTML" }).catch(() => ({ ok: false })),
+  ]);
+
+  return { updatedOrder, updatedCustomer };
 }
 
 export interface ForeignB2bSpamVerdict {
@@ -6752,6 +7687,13 @@ export async function upsertStructuredOrderV3(
       );
       if (rows.length > 0) {
         const order = mapPgOrderRow(rows[0]);
+        const generatedCode = formatPickupCode(order.id);
+        if (!rows[0].pickup_code) {
+          await pool
+            .query(`UPDATE orders SET pickup_code = $2 WHERE id = $1 AND pickup_code IS NULL`, [order.id, generatedCode])
+            .catch(() => {});
+          order.pickupCode = generatedCode;
+        }
         await reserveInventoryStockForOrder(order.itemsJson).catch(() => {});
         return order;
       }

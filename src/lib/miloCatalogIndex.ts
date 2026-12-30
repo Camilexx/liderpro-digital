@@ -383,12 +383,42 @@ export const MILO_FULL_CATALOG_INDEX: IndexedCatalogEntry[] = (privatePricing as
 });
 
 const BY_SKU_INDEX = new Map<string, IndexedCatalogEntry>();
+const BY_EXCEL_CODE_INDEX = new Map<string, IndexedCatalogEntry>();
 for (const e of MILO_FULL_CATALOG_INDEX) {
   BY_SKU_INDEX.set(e.sku.toUpperCase(), e);
+  if (e.excelCode) {
+    BY_EXCEL_CODE_INDEX.set(e.excelCode.trim().toUpperCase(), e);
+  }
 }
 
 export function getIndexedCatalogEntry(sku: string): IndexedCatalogEntry | undefined {
-  return BY_SKU_INDEX.get(sku.trim().toUpperCase());
+  const key = sku.trim().toUpperCase();
+  return BY_SKU_INDEX.get(key) || BY_EXCEL_CODE_INDEX.get(key);
+}
+
+/**
+ * Extrae códigos SKU exactos desde mensajes de carrito web (`[Cód: 078AO-1539]`, `Código: 03042-HP`, etc.)
+ * para resolver coincidencia 1:1 exacta sin caer jamás en artículos irrelevantes (ej. Simoniz $4.95).
+ */
+export function extractExplicitCatalogSkusFromText(userText: string): IndexedCatalogEntry[] {
+  const found: IndexedCatalogEntry[] = [];
+  const seen = new Set<string>();
+  const addIfFound = (rawCode: string) => {
+    const clean = rawCode.trim().toUpperCase();
+    if (!clean || clean.length < 4) return;
+    const entry = getIndexedCatalogEntry(clean);
+    if (entry && entry.isRetail && !seen.has(entry.sku)) {
+      seen.add(entry.sku);
+      found.push(entry);
+    }
+  };
+  for (const m of String(userText || "").matchAll(/(?:c[oó]d(?:igo)?\.?\s*:?\s*|sku\s*:?\s*)([A-Z0-9][A-Z0-9._-]{3,24})/gi)) {
+    if (m[1]) addIfFound(m[1]);
+  }
+  for (const m of String(userText || "").matchAll(/\b([0-9]{3}[A-Z]{1,4}-[A-Z0-9-]{2,12}|LP-[A-Z]{3}-[0-9]{3}(?:-[0-9A-Z]+)?|COMBO-MANNOL-[0-9][A-Z]|027[0-9]{2}[A-Z0-9]{2,6})\b/gi)) {
+    if (m[1]) addIfFound(m[1]);
+  }
+  return found;
 }
 
 export function getCatalogSubcategoryCounts(): Record<MiloSubCategory, number> {
@@ -495,6 +525,18 @@ export function resolveMulticategoryCatalogQuery(
   const matchedSubCategories: MiloSubCategory[] = [];
   const missingItems: string[] = [];
   const notes: string[] = [];
+
+  // 0. Coincidencia exacta por SKU/Código explícito (`[Cód: 078AO-1539]` desde carrito web) — prioridad máxima, 0 falsos cruces
+  const explicitSkuEntries = extractExplicitCatalogSkusFromText(userText);
+  if (explicitSkuEntries.length > 0) {
+    const subs = Array.from(new Set(explicitSkuEntries.map((e) => e.subCategory)));
+    return {
+      matchedSubCategories: subs,
+      items: explicitSkuEntries.slice(0, 5),
+      missingItems: [],
+      note: null,
+    };
+  }
 
   const pickBySkus = (skus: string[]) =>
     skus

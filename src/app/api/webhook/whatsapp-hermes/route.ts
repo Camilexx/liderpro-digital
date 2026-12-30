@@ -35,14 +35,19 @@ import {
   insertMessage,
   isForeignB2bSupplierSpam,
   isInboundNonceStillCurrent,
+  recordClientMessageDuringTakeover,
   recordConversionEvent,
   recordCustomerLopdpOptOut,
+  recordStaffQuickReplyTakeover,
   registerInboundBurstMedia,
   registerInboundBurstMessage,
+  resolveEscalationStaffRecipients,
   resolvePgDebounceWindowMs,
   sendTelegramAlert,
   sendTelegramMediaAlert,
+  sendTelegramOperationsGroupAlert,
   syncConversationReactivationQueue,
+  updateNotificationDeliveryStatusByWamid,
   upsertCustomer,
   upsertScheduledFollowup,
   type AdAttribution,
@@ -78,6 +83,7 @@ import {
 } from "@/lib/miloB2bCloser";
 import {
   evaluateHumanEscalationMuteLock,
+  evaluateHumanTakeoverAntiGhosting,
   getDispatchTimingPhraseEC,
   isPedernalesLocalCity,
   sanitizeMiloLogisticsText,
@@ -287,6 +293,18 @@ interface MetaChangeItem {
       location?: { latitude?: number; longitude?: number; name?: string; address?: string };
     }>;
     contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>;
+    statuses?: Array<{
+      id?: string;
+      status?: string;
+      timestamp?: string;
+      recipient_id?: string;
+      errors?: Array<{
+        code?: number;
+        title?: string;
+        message?: string;
+        error_data?: { details?: string };
+      }>;
+    }>;
   };
 }
 
@@ -602,6 +620,49 @@ export async function POST(req: NextRequest) {
         if (displayPhone.endsWith(META_CONFIG.matrizDigits)) continue;
         if (META_CONFIG.phoneNumberId247 && phoneId && phoneId !== META_CONFIG.phoneNumberId247) continue;
 
+        // 3A. Trazabilidad Real de Entrega (`value.statuses[]`: sent / delivered / read / failed + error code 131047)
+        for (const st of value?.statuses || []) {
+          const stWamid = (st.id || "").trim();
+          const stStatus = (st.status || "").trim().toLowerCase();
+          if (!stWamid || !stStatus) continue;
+          const firstErr = st.errors?.[0];
+          const errCode = typeof firstErr?.code === "number" ? firstErr.code : null;
+          const errTitle =
+            firstErr?.title ||
+            firstErr?.error_data?.details ||
+            firstErr?.message ||
+            null;
+          queuedJobs.push(async () => {
+            const matched = await updateNotificationDeliveryStatusByWamid({
+              wamid: stWamid,
+              status: stStatus,
+              recipientId: st.recipient_id ?? null,
+              metaErrorCode: errCode,
+              metaErrorTitle: errTitle ? String(errTitle).slice(0, 180) : null,
+              rawMeta: st,
+            });
+            if (stStatus === "failed" && matched.isStaffAlert) {
+              const roleLbl = matched.recipientRole || "Mostrador/Staff";
+              const last4 = matched.recipientPhoneLast4 || (st.recipient_id || "").slice(-4) || "????";
+              const alertHtml =
+                `🚨 <b>FALLO ENTREGA WHATSAPP A STAFF (${escapeTelegramHtml(roleLbl)} · ***${escapeTelegramHtml(last4)})</b>\n` +
+                `<b>Error Meta:</b> <code>${errCode ?? "unknown"}</code> · ${escapeTelegramHtml(String(errTitle || "delivery_failed").slice(0, 180))}\n` +
+                `${matched.sessionId ? `<b>Lead/Sesión:</b> <code>${escapeTelegramHtml(matched.sessionId)}</code>\n` : ""}` +
+                `<i>Respaldo automático activado: atiende al cliente desde Telegram o desde el tablero /mostrador.</i>`;
+              await Promise.all([
+                sendTelegramAlert(alertHtml, { parseMode: "HTML" }).catch(() => false),
+                sendTelegramOperationsGroupAlert(alertHtml, { parseMode: "HTML" }).catch(() => ({ ok: false })),
+              ]);
+            }
+          });
+        }
+
+        const staffPhonesSet = new Set(
+          resolveEscalationStaffRecipients()
+            .map((r) => r.phone)
+            .filter(Boolean)
+        );
+
         const contactNameByWaId = new Map<string, string>();
         for (const c of value?.contacts || []) {
           if (c.wa_id && c.profile?.name) {
@@ -627,6 +688,50 @@ export async function POST(req: NextRequest) {
             if (!(await claimWebhookMessageId(dedupKey))) continue;
 
             const sessionId = `wa:${from}`;
+            const cleanFromDigits = from.replace(/\D/g, "");
+
+            // 3B. Quick-Reply `"Tomar cliente"` enviado por un número de Staff (Mostrador / Gene / CEO):
+            // Persiste el mensaje entrante (abre ventana 24h gratuita), registra SLA humano y responde con 1-toque wa.me.
+            const isStaffSender =
+              Boolean(cleanFromDigits) &&
+              Array.from(staffPhonesSet).some((p) => p.endsWith(cleanFromDigits.slice(-9)));
+            const isTomarClienteTap =
+              /^tomar\s+cliente$/i.test((textBody || "").trim()) ||
+              /^tomar\s+cliente$/i.test((buttonIdOrPayload || "").trim());
+            if (isStaffSender && isTomarClienteTap) {
+              queuedJobs.push(async () => {
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "user",
+                  content: textBody || "Tomar cliente",
+                  intentTag: "staff_quick_reply_tomar_cliente",
+                });
+                const slaRes = await recordStaffQuickReplyTakeover(cleanFromDigits);
+                const lead = slaRes.latestLead;
+                const staffReply = lead
+                  ? `✅ *SLA registrado · Ventana 24h abierta*\nCliente: *${lead.customerName || "WhatsApp"}* (${lead.pickupCode})\nDetalle: ${lead.summary.slice(0, 140)}${lead.quotedTotalUsd ? ` ($${lead.quotedTotalUsd.toFixed(2)})` : ""}\n📲 Atender directo: ${lead.waMeUrl}`
+                  : "✅ *Ventana 24h abierta en WhatsApp Mostrador.* No hay leads pendientes en cola ahora mismo.";
+                await sendMetaWhatsAppReply(targetPhoneId, from, staffReply);
+                await insertMessage({
+                  sessionId,
+                  channel: "whatsapp",
+                  role: "assistant",
+                  content: staffReply,
+                  intentTag: "staff_quick_reply_ack",
+                });
+                await Promise.all([
+                  sendTelegramAlert(
+                    `🟢 <b>MOSTRADOR TOMÓ CLIENTE (Quick-Reply 24h)</b>\nStaff: <code>***${cleanFromDigits.slice(-4)}</code>${lead ? ` · Lead: <b>${escapeTelegramHtml(lead.customerName || lead.phoneDigits)}</b> (${escapeTelegramHtml(lead.pickupCode)})` : ""}`,
+                    { parseMode: "HTML" }
+                  ).catch(() => false),
+                  sendTelegramOperationsGroupAlert(
+                    `🟢 <b>Mostrador tomó el cliente</b> (***${cleanFromDigits.slice(-4)})${lead ? ` — ${escapeTelegramHtml(lead.customerName || lead.phoneDigits)} (${escapeTelegramHtml(lead.pickupCode)})` : ""}`
+                  ).catch(() => ({ ok: false })),
+                ]);
+              });
+              continue;
+            }
 
             // Al recibir cualquier interacción del cliente, cancelar toques pendientes del ciclo previo
             await cancelPendingReactivationTouches(sessionId, "CLIENT_REPLIED");
@@ -911,9 +1016,18 @@ export async function POST(req: NextRequest) {
                   ctwaClid: adAttribution?.ctwaClid ?? null,
                 });
 
-                // Si el administrador tomó el hilo desde Telegram (`human_takeover` 2h),
-                // jamás responder automáticamente: reenviar al instante a Telegram para seguir el hilo.
+                // Si el administrador tomó el hilo desde Telegram (`human_takeover`),
+                // alertar de inmediato a Telegram/Grupo y aplicar Guardia Anti-Ghosting 15m en horario comercial EC.
                 if (muteVerdict.humanTakeoverActive) {
+                  await recordClientMessageDuringTakeover(sessionId);
+                  const antiGhost = evaluateHumanTakeoverAntiGhosting({
+                    lastClientMsgAt: existingCust?.humanTakeoverLastClientMsgAt ?? null,
+                    lastHumanReplyAt:
+                      existingCust?.lastHumanReplyAt ??
+                      existingCust?.commercialState?.escalationContext?.lastHumanInterventionAt ??
+                      null,
+                    isMedia: false,
+                  });
                   const recent = await getRecentMessages(sessionId, 6);
                   const transcript = formatRecentTranscriptForAlert(recent, 6);
                   const safeName = sanitizeCustomerName(existingCust?.name ?? contactName) || "Cliente WhatsApp";
@@ -923,14 +1037,31 @@ export async function POST(req: NextRequest) {
                     `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <b>Tel:</b> <code>${escapeTelegramHtml(from)}</code> | ${escapeTelegramHtml(cityLbl)}\n\n` +
                     `📩 <b>Acaba de escribir:</b>\n"${escapeTelegramHtml(textBody.slice(0, 600))}"\n\n` +
                     `🗣️ <b>ÚLTIMOS 6 MENSAJES:</b>\n${escapeTelegramHtml(transcript)}\n\n` +
-                    `<i>↩️ Haz Reply a este mensaje para responder por WhatsApp Oficial (Milo sigue en pausa).</i>`;
-                  await sendTelegramAlert(relayHtml, {
-                    parseMode: "HTML",
-                    replyMarkup: buildEscalationInlineKeyboard(from),
-                  });
+                    `${antiGhost.shouldReactivateAssistedReception ? "⚠️ <b>ANTI-GHOSTING ACTIVADO (&gt;=15m sin respuesta humana):</b> Milo envió recepción asistida.\n" : ""}` +
+                    `<i>↩️ Haz Reply a este mensaje para responder por WhatsApp Oficial.</i>`;
+                  await Promise.all([
+                    sendTelegramAlert(relayHtml, {
+                      parseMode: "HTML",
+                      replyMarkup: buildEscalationInlineKeyboard(from),
+                    }),
+                    sendTelegramOperationsGroupAlert(
+                      `💬 <b>Mensaje cliente en espera:</b> ${escapeTelegramHtml(safeName)} (<code>+${escapeTelegramHtml(from)}</code>): "${escapeTelegramHtml(textBody.slice(0, 260))}"\n📲 <a href="https://wa.me/${escapeTelegramHtml(from)}">Responder por WhatsApp</a>`
+                    ).catch(() => ({ ok: false })),
+                  ]);
+                  if (antiGhost.shouldReactivateAssistedReception && antiGhost.assistedReceptionReply) {
+                    await sendMetaWhatsAppReply(targetPhoneId, from, antiGhost.assistedReceptionReply);
+                    await insertMessage({
+                      sessionId,
+                      channel: "whatsapp",
+                      role: "assistant",
+                      content: antiGhost.assistedReceptionReply,
+                      intentTag: "anti_ghosting_assisted_reception",
+                    });
+                  }
                   console.log("[MiloWebhook] HUMAN_TAKEOVER_RELAYED_TO_TG", {
                     toSuffix: from.slice(-4),
                     reason: muteVerdict.reason,
+                    antiGhostActivated: antiGhost.shouldReactivateAssistedReception,
                   });
                   return;
                 }
@@ -1246,9 +1377,18 @@ export async function POST(req: NextRequest) {
               humanTakeoverUntil: existingCust?.humanTakeoverUntil ?? null,
             });
 
-            // Solo si un humano está activamente atendiendo en ventana 90m: registrar y reenviar a Telegram sin pisar
+            // Si un humano está activamente atendiendo: registrar, reenviar foto urgente a Telegram/Grupo y aplicar Guardia Anti-Ghosting 15m
             if (muteVerdict.humanTakeoverActive) {
               queuedJobs.push(async () => {
+                await recordClientMessageDuringTakeover(sessionId);
+                const antiGhost = evaluateHumanTakeoverAntiGhosting({
+                  lastClientMsgAt: existingCust?.humanTakeoverLastClientMsgAt ?? null,
+                  lastHumanReplyAt:
+                    existingCust?.lastHumanReplyAt ??
+                    existingCust?.commercialState?.escalationContext?.lastHumanInterventionAt ??
+                    null,
+                  isMedia: true,
+                });
                 await insertMessage({
                   sessionId,
                   channel: "whatsapp",
@@ -1264,7 +1404,8 @@ export async function POST(req: NextRequest) {
                 const capHtml =
                   `📎 <b>ADJUNTO EN MODO HUMANO ACTIVO</b>\n` +
                   `<b>Cliente:</b> ${escapeTelegramHtml(safeName)} | <code>+${escapeTelegramHtml(from)}</code>\n` +
-                  `🗂️ ${escapeTelegramHtml(filename)}${caption ? ` · <i>"${escapeTelegramHtml(caption.slice(0, 140))}"</i>` : ""}`;
+                  `🗂️ ${escapeTelegramHtml(filename)}${caption ? ` · <i>"${escapeTelegramHtml(caption.slice(0, 140))}"</i>` : ""}` +
+                  `${antiGhost.shouldReactivateAssistedReception ? "\n⚠️ <b>ANTI-GHOSTING (&gt;=15m):</b> Milo envió acuse de recepción asistida." : ""}`;
                 if (dl?.ok && dl.buffer) {
                   await sendTelegramMediaAlert({
                     buffer: dl.buffer,
@@ -1277,6 +1418,19 @@ export async function POST(req: NextRequest) {
                   await sendTelegramAlert(capHtml, {
                     parseMode: "HTML",
                     replyMarkup: buildEscalationInlineKeyboard(from),
+                  });
+                }
+                await sendTelegramOperationsGroupAlert(
+                  `📎 <b>Foto/Archivo de cliente en espera:</b> ${escapeTelegramHtml(safeName)} (<code>+${escapeTelegramHtml(from)}</code>) · ${escapeTelegramHtml(filename)}\n📲 <a href="https://wa.me/${escapeTelegramHtml(from)}">Atender por WhatsApp</a>`
+                ).catch(() => ({ ok: false }));
+                if (antiGhost.shouldReactivateAssistedReception && antiGhost.assistedReceptionReply) {
+                  await sendMetaWhatsAppReply(targetPhoneId, from, antiGhost.assistedReceptionReply);
+                  await insertMessage({
+                    sessionId,
+                    channel: "whatsapp",
+                    role: "assistant",
+                    content: antiGhost.assistedReceptionReply,
+                    intentTag: "anti_ghosting_assisted_reception",
                   });
                 }
               });

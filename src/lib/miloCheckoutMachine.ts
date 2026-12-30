@@ -278,7 +278,7 @@ export function isStoreLocationInquiry(rawText: string): boolean {
   }
 
   return (
-    /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda|agencia|punto\s+de\s+venta|bodega)|hay\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados|queda\s+el\s+local|tienen\s+(?:el\s+)?local|esta\s+su\s+local)|en\s+donde\s+(?:quedan|estan\s+ubicados)|cual\s+es\s+(?:su|la)\s+direccion(?:\s+del\s+local)?|ubicacion\s+del\s+local|sucursal\s+en\s+[a-z]|tienda\s+fisica\s+en|direccion\s+en\s+(?:santo\s+domingo|quito|guayaquil|cuenca|ambato|manta|portoviejo|esmeraldas|machala|ibarra|riobamba|loja|quevedo|milagro|babahoyo|latacunga))\b/.test(
+    /\b(tienen\s+(?:un\s+)?(?:local|sucursal|tienda|agencia|punto\s+de\s+venta|bodega)|hay\s+(?:un\s+)?(?:local|sucursal|tienda)|un\s+local\s+(?:en\s+(?:venta|benta)\s+)?en\s+[a-z]|local\s+en\s+(?:venta|benta)|donde\s+(?:quedan|estan\s+ubicados|queda\s+el\s+local|tienen\s+(?:el\s+)?local|esta\s+su\s+local|es\s+en\s+[a-z])|en\s+donde\s+(?:quedan|estan\s+ubicados)|cual\s+es\s+(?:su|la)\s+direccion(?:\s+del\s+local)?|ubicacion\s+del\s+local|sucursal\s+en\s+[a-z]|tienda\s+fisica\s+en|(?:su\s+|la\s+)?direccion\s+en\s+(?:santo\s+domingo|quito|guayaquil|cuenca|ambato|manta|portoviejo|esmeraldas|machala|ibarra|riobamba|loja|quevedo|milagro|babahoyo|latacunga|chone|bahia|el\s+carmen)|envieme\s+(?:la\s+)?direccion\s+en\s+[a-z])\b/.test(
       norm
     )
   );
@@ -413,6 +413,9 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
     };
   }
 
+  const localPickupRx =
+    /\b(retiro\s+(?:en\s+)?(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|retirar\s+en\s+(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|paso\s+a\s+retirar|voy\s+(?:para\s+)?(?:el\s+|al\s+)?(?:local|mostrador|tienda)|compro\s+alla|paso\s+(?:hoy|manana|retirando|por\s+(?:el\s+local|via\s+al\s+carmen)|a\s+las)|en\s+mostrador)\b/;
+
   const hasQuoteContext = (next.totalUsd !== null && next.totalUsd > 0) || next.items.length > 0;
   const purchaseIntentRx =
     /\b(lo\s+quiero|la\s+quiero|me\s+lo\s+llevo|me\s+la\s+llevo|confirmo\s+(?:el\s+)?pedido|quiero\s+(?:comprar|pedir|ordenar|separar|reservar)|separamel[oa]|apartamel[oa]|enviamel[oa]|mandamel[oa]|despachamel[oa]|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|voy\s+a\s+transferir|hacemos\s+transferencia|emitimos\s+transferencia|procedemos|como\s+pago|datos\s+para\s+(?:pagar|transferir|facturar)|factura\s+a\s+nombre)\b/;
@@ -420,12 +423,16 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
     Boolean(extractSriIdCandidateFromText(raw)) ||
     Boolean(extractSriEmailFromText(raw)) ||
     isExplicitShippingAddressInput(raw) ||
-    /\b(retiro\s+en\s+(?:local|mostrador|tienda)|paso\s+(?:hoy|manana|retirando|a\s+las)|envio\s+nacional|domicilio\s+pedernales|pago\s+al\s+recibir|contra\s+entrega|con\s+(?:la\s+)?usada|sin\s+(?:la\s+)?usada|entregando\s+usada)\b/.test(
+    localPickupRx.test(norm) ||
+    /\b(envio\s+nacional|domicilio\s+pedernales|pago\s+al\s+recibir|contra\s+entrega|con\s+(?:la\s+)?usada|sin\s+(?:la\s+)?usada|entregando\s+usada)\b/.test(
       norm
     );
 
   const alreadyInDraft = next.state === "ORDER_DRAFT" || next.state === "PAYMENT_PENDING";
-  const enteringDraft = hasQuoteContext && (purchaseIntentRx.test(norm) || (alreadyInDraft && hasCheckoutDataInTurn));
+  const isExplicitPickupCommit = localPickupRx.test(norm);
+  const enteringDraft =
+    (hasQuoteContext && (purchaseIntentRx.test(norm) || isExplicitPickupCommit || (alreadyInDraft && hasCheckoutDataInTurn))) ||
+    isExplicitPickupCommit;
 
   if (!enteringDraft && !alreadyInDraft) {
     if (hasQuoteContext && next.state === "BROWSING") {
@@ -472,7 +479,7 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
     next.batteryTradeIn = false;
   }
 
-  if (/\b(retiro\s+en\s+(?:local|mostrador|tienda)|paso\s+(?:hoy|manana|retirando|por\s+(?:el\s+local|via\s+al\s+carmen)|a\s+las)|en\s+mostrador)\b/.test(norm)) {
+  if (localPickupRx.test(norm)) {
     next.fulfillmentMode =
       next.batteryTradeIn === false ? "PICKUP_WITHOUT_TRADE_IN" : "PICKUP_WITH_TRADE_IN";
     next.shippingCity = "Pedernales";
@@ -553,6 +560,41 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
   }
 
   // 3. Determinar qué falta para emitir la orden real en `orders`
+  const isLocalCounterPickup =
+    next.fulfillmentMode === "PICKUP_WITH_TRADE_IN" ||
+    next.fulfillmentMode === "PICKUP_WITHOUT_TRADE_IN";
+  const wantsTransferExplicit = /\b(transferencia|pichincha|cuenta|deposito)\b/.test(norm);
+  const totalLbl = next.totalUsd ? `$${next.totalUsd.toFixed(2)} c/IVA` : "tu cotización";
+
+  // Retiro presencial en mostrador Pedernales (V3.5): NO bloquear por falta de correo/RUC (se factura al instante en caja);
+  // crear reserva real con código LP-XXXX, alertar al mostrador y entregar dirección + link directo a mostrador.
+  if (isLocalCounterPickup && !wantsTransferExplicit) {
+    next.state = "READY_FOR_DISPATCH_OR_PICKUP";
+    const modeDesc = `Retiro en local Pedernales (Vía al Carmen, frente a la gasolinera)${next.pickupEtaSlot ? ` · ${next.pickupEtaSlot}` : ""}${
+      next.fulfillmentMode === "PICKUP_WITH_TRADE_IN" && input.isBatteryOrder ? " · con batería usada" : ""
+    }`;
+    const counterWaLink =
+      "https://wa.me/593983893231?text=Hola%20LiderPro%20Mostrador%2C%20paso%20a%20retirar%20mi%20reserva%20LP-PEND";
+    const sriNote =
+      next.sriIdNumber && next.sriEmail
+        ? ` Factura SRI a ${next.sriLegalName || "titular"} (${next.sriIdNumber}) · ${next.sriEmail}.`
+        : " La factura SRI y el pago se procesan al instante en mostrador.";
+    return {
+      handled: true,
+      nextDraft: next,
+      reply:
+        `✅ Pedido registrado · *Código LP-PEND* (${totalLbl}) — ${modeDesc}. Stock reservado 4h.${sriNote} ` +
+        `Directo mostrador: ${counterWaLink}`,
+      shouldCreateOrUpdateOrder: true,
+      orderPaymentMethod: "Pago en mostrador Pedernales (efectivo/tarjeta/transferencia)",
+      orderDeliveryAddress: modeDesc,
+      readyForBankTransfer: false,
+      readyForLocalPickupOrCod: true,
+      invalidSriIdReason: null,
+      intentTag: "pedido_confirmado",
+    };
+  }
+
   const missing: string[] = [];
   if (!next.fulfillmentMode) {
     missing.push(
@@ -568,8 +610,6 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
   if (!next.sriIdNumber) missing.push("Cédula o RUC para factura SRI");
   if (!next.sriLegalName) missing.push("nombre completo o razón social");
   if (!next.sriEmail) missing.push("correo electrónico para la factura SRI");
-
-  const totalLbl = next.totalUsd ? `$${next.totalUsd.toFixed(2)} c/IVA` : "tu cotización";
 
   if (missing.length > 0) {
     const reply =
@@ -594,7 +634,6 @@ export function advanceCheckoutStateMachine(input: AdvanceCheckoutInput): Advanc
     next.fulfillmentMode === "PICKUP_WITH_TRADE_IN" ||
     next.fulfillmentMode === "PICKUP_WITHOUT_TRADE_IN" ||
     next.fulfillmentMode === "PEDERNALES_COD";
-  const wantsTransferExplicit = /\b(transferencia|pichincha|cuenta|deposito)\b/.test(norm);
 
   if (isPickupOrCod && !wantsTransferExplicit) {
     next.state = "READY_FOR_DISPATCH_OR_PICKUP";

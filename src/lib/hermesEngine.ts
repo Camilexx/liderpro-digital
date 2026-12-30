@@ -219,7 +219,8 @@ export const MILO_SYSTEM_PROMPT =
   "   • PRECIO BASE PRIMERO + 1 SOLA PREGUNTA: Cuando pregunten 'Precio' o pulsen un anuncio, entrega en la primera línea el precio/rango real con IVA + amperaje/litraje real, aclarando 'envío local gratis en compras desde $35' (para que nadie crea que una batería cuesta $35), seguido de máximo 1 pregunta corta ('¿Para qué modelo y año lo buscas?').\n" +
   "   • URGENCIA LOCAL PEDERNALES: Si detectas urgencia de batería en Pedernales, pide en ese mismo mensaje pin de ubicación GPS por WhatsApp y modelo del vehículo para despacho en 15 minutos con pago al recibir.\n" +
   "   • UNIDADES Y STOCK REAL: 1 Galón = 3.785L/4L o garrafa 5L según SKU; 1 Cuarto/Litro = 1L (JAMÁS escribas 'galón (1L)'). Sí tenemos refrigerantes MANNOL AF12+, G12+ y G11 en stock.\n" +
-  "   • CANDADO ANTI-GUÍA FALSA Y ANTI-TRUNCAMIENTO: PROHIBIDO decir 'guía generada' o 'pedido despachado' sin orden y pago/contraentrega confirmados, y PROHIBIDO responder con menos de 25 caracteres en cierre/dirección.";
+  "   • CANDADO ANTI-GUÍA FALSA Y ANTI-TRUNCAMIENTO: PROHIBIDO decir 'guía generada', 'pedido despachado', 'ya salió tu pedido' o 'pago confirmado' si no existe orden verificada en BD (`ready_for_dispatch`/`dispatched`/`completed`); captura datos de envío, crea pre-orden y escala. PROHIBIDO responder con menos de 25 caracteres en cierre/dirección.\n" +
+  "   • CANDADO BATERÍAS DE MOTO Y CATEGORÍAS: PROHIBIDO cotizar baterías de auto (42Ah-105Ah) a motos (Tuko, Shineray, Daytona, IGM, 150cc/200cc/mototaxi): escala a mostrador para confirmar caja exacta. Normaliza 'DMX' como Chevrolet D-Max, 'JAC S2' como batería 55Ah/62Ah/65Ah (jamás 105Ah), y ante preguntas de sucursal/dirección en otra ciudad aclara que nuestra única sede física está en Pedernales con envío directo (<48h) sin emitir cuentas bancarias.";
 
 export const HERMES_SYSTEM_PROMPT = MILO_SYSTEM_PROMPT;
 
@@ -789,7 +790,7 @@ export function evaluateDeterministicEscalationSignal(params: {
   // La máquina de estados `escalationGuard.ts` autoriza escalamiento SOLO ante CLOSING_COMMITTED,
   // comprobante de pago, solicitud explícita de humano/reclamo o >2 intentos fallidos en vehículo fuera de catálogo.
   const hasExplicitClosingCommit =
-    /\b(numero\s+de\s+cuenta|cuenta\s+(?:bancaria|pichincha)|datos\s+para\s+(?:transferir|pagar)|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|quiero\s+comprar|confirmo\s+(?:el\s+)?pedido|paso\s+a\s+retirar|voy\s+a\s+retirar|separame|separamelo|apartame|dejamelo\s+separado|paso\s+hoy\s+a\s+las|paso\s+manana|enviamelo|mandamelo)\b/.test(
+    /\b(retiro\s+(?:en\s+)?(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|retirar\s+en\s+(?:el\s+|la\s+)?(?:local|mostrador|tienda|almacen)|voy\s+(?:para\s+)?(?:el\s+|al\s+)?(?:local|mostrador|tienda)|compro\s+alla|numero\s+de\s+cuenta|cuenta\s+(?:bancaria|pichincha)|datos\s+para\s+(?:transferir|pagar)|pasame\s+la\s+cuenta|dame\s+la\s+cuenta|quiero\s+comprar|confirmo\s+(?:el\s+)?pedido|paso\s+a\s+retirar|voy\s+a\s+retirar|separame|separamelo|apartame|dejamelo\s+separado|paso\s+hoy\s+a\s+las|paso\s+manana|enviamelo|mandamelo)\b/.test(
       norm
     );
 
@@ -1596,7 +1597,43 @@ export async function generateHermesReply(
         toolCtx.commercialState.checkoutDraft.orderId = orderRec.id;
         toolCtx.commercialState.salesStage = "pedido_confirmado";
         toolCtx.intentTag = "pedido_confirmado";
-        checkoutReply = checkoutReply.replace(/✅ Pedido (registrado|listo)/, `✅ *Pedido #LP-${orderRec.id}* $1`);
+        const pickupCode = orderRec.pickupCode || `LP-${String(orderRec.id).padStart(4, "0")}`;
+        checkoutReply = checkoutReply
+          .replace(/LP-PEND/g, pickupCode)
+          .replace(/✅ Pedido (registrado|listo)/, `✅ *Pedido #${pickupCode}* $1`);
+
+        // Si es retiro presencial en local Pedernales, disparar alerta inmediata a mostrador (Plantilla WABA + TG + /mostrador)
+        if (checkoutEval.readyForLocalPickupOrCod && shouldPersist) {
+          const itemSum = stockCheck.effectiveItems
+            .map((i) => `${i.qty || 1}x ${i.name} (${i.sku})`)
+            .join(" + ");
+          await flagCustomerHumanEscalation({
+            phoneOrSession: sessionId,
+            reason: `RESERVA RETIRO EN LOCAL ${pickupCode} — Vía al Carmen Pedernales`,
+            summary: `${itemSum} — $${orderRec.totalUsd.toFixed(2)} c/IVA · Código ${pickupCode}`,
+            urgency: "alta",
+            customerName: orderRec.customerName ?? toolCtx.customerName,
+            customerPhone: orderRec.phone ?? toolCtx.customerPhone,
+            city: "Pedernales",
+            adTag: effectiveAttribution.adTag ?? null,
+            adId: effectiveAttribution.adId ?? null,
+            quotedTotalUsd: orderRec.totalUsd,
+            vehicleLabel: formatVehicleLabel(toolCtx.activeVehicle) || null,
+            quotedSummary: `${itemSum} = $${orderRec.totalUsd.toFixed(2)} c/IVA · ${pickupCode}`,
+            confirmedByClient: `Retiro en local Pedernales · Código ${pickupCode} · ${itemSum}`,
+            missingFieldsAsked: "Pago y factura SRI en caja al retirar",
+            actionNeeded: `Separar ${itemSum} en mostrador bajo código ${pickupCode} y recibir al cliente.`,
+            howToHandle: `1) Abrir WhatsApp 1-toque al cliente.\n2) Tener listo el pedido ${pickupCode} en mostrador Vía al Carmen.`,
+            suggestedReply: `Hola, tu reserva ${pickupCode} ya está separada en mostrador de LíderPro Vía al Carmen. ¡Te esperamos!`,
+            modalidadEntrega: "RETIRO_EN_LOCAL_CONFIRMADO",
+            comprobanteRecibido: false,
+            sendLiveAlerts: true,
+            pickupCode,
+          }).catch((err) => {
+            console.error("[HermesEngine] pickup_counter_alert_error", err instanceof Error ? err.message : String(err));
+          });
+          toolCtx.escalatedToHuman = true;
+        }
       }
     }
     finalReply = checkoutReply;
@@ -1619,8 +1656,12 @@ export async function generateHermesReply(
     Boolean(
       humanizerTurn.state.wants_battery &&
       ((humanizerTurn.state.battery_amp_requested ?? 0) >= 64 ||
-        /\b(bt[-\s]?50|d[-\s]?max|dimax|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
+        /\b(bt[-\s]?50|d[-\s]?max|dimax|dmx|hilux|frontier|l200|ranger)\b/i.test(humanizerTurn.state.vehiculo_modelo || ""))
     ) && /\b55\s*ah\b|\$112\.33|\$89\.74/i.test(finalReply);
+  const llmBatteryCategoryCrossBug =
+    Boolean(humanizerTurn.state.wants_battery) &&
+    !/\b(aceite|lubricante|combo\s+mannol|cera|simoniz)\b/i.test(cleanMessage) &&
+    /\b(5w-?30|10w-?40|15w-?40|20w-?50|aceite\s+mannol|simoniz|cera\s+l[ií]quida)\b/i.test(finalReply);
   const llmDoubleBatteryDiscountBug = hasRoboticOrLeakedTone(finalReply);
   const llmBrokenLiterArithmeticBug = hasBrokenLiterArithmetic(finalReply);
   const llmHighAmpUnderSpecBug =
@@ -1668,6 +1709,7 @@ export async function generateHermesReply(
     llmBareGreetingReset ||
     llmPedernalesNationalBug ||
     llmGroup24DowngradeBug ||
+    llmBatteryCategoryCrossBug ||
     llmDoubleBatteryDiscountBug ||
     (!humanizerIsGeneric && (finalReply.length > 360 || hasRoboticOrLeakedTone(finalReply))) ||
     humanizerTurn.intentTag.startsWith("ad_hook_") ||
@@ -1675,6 +1717,8 @@ export async function generateHermesReply(
       "foto_producto_referencia",
       "low_clarity_guided_retry",
       "producto_sin_stock",
+      "bateria_moto_escalar_mostrador",
+      "cotizacion_sku_exacto_web",
       "info_confianza_local_sri",
       "objecion_garantia_lote_bateria",
       "marca_no_manejada_alternativa",
@@ -1763,6 +1807,7 @@ export async function generateHermesReply(
     unmappedVehicleDetected: unmappedVehDetected,
     unmappedDiagnosticAttempts: Number(toolCtx.commercialState.unmappedDiagnosticAttempts || 0),
     hasConfirmedOrder: Boolean(toolCtx.createdOrder),
+    isMotoBatteryCounterCheck: humanizerTurn.intentTag === "bateria_moto_escalar_mostrador",
   });
   toolCtx.commercialState.unmappedDiagnosticAttempts = guardVerdict.nextUnmappedDiagnosticAttempts;
   if (guardVerdict.preOrderType) {
@@ -1770,7 +1815,27 @@ export async function generateHermesReply(
   }
 
   if (!toolCtx.escalatedToHuman && guardVerdict.allowEscalation) {
-    const detEsc = evaluateDeterministicEscalationSignal({
+    const detEsc =
+      humanizerTurn.intentTag === "bateria_moto_escalar_mostrador"
+        ? {
+            reason:
+              humanizerTurn.escalationPacket?.motivo ||
+              "BATERÍA DE MOTO: Confirmar medida exacta de caja/código en mostrador (0 SKUs moto en catálogo)",
+            urgency: "alta" as EscalationUrgency,
+            shortClientLabel: "la medida exacta de batería para tu moto",
+            confirmedByClient: `Moto: ${humanizerTurn.state.vehiculo_modelo || "Por confirmar"} · Consulta batería de moto`,
+            missingFieldsAsked: "Medida o código de la batería actual (ej. YTX7A / 12N7)",
+            missingFieldKeys: ["codigo_bateria_moto"],
+            actionNeeded: "Verificar en mostrador si existe batería de moto compatible y responder directo al cliente.",
+            howToHandle: "1) Abrir wa.me del cliente.\n2) Pedir foto/código de su batería de moto y confirmar stock en mostrador.",
+            suggestedReply:
+              "Hola, te escribimos desde Mostrador LíderPro Pedernales. ¿Nos envías foto o medida de la batería de tu moto para confirmarte disponibilidad exacta?",
+            modalidadEntrega: "RETIRO_EN_LOCAL" as import("@/lib/miloB2bCloser").DeliveryModality,
+            comprobanteRecibido: false,
+            paymentStatus: "PAGO_LOCAL_POR_CONFIRMAR" as import("@/lib/miloB2bCloser").EscalationPaymentStatusBadge,
+            paymentStatusLabel: "MOTORIZADA / MOSTRADOR — VERIFICAR STOCK MOTO",
+          }
+        : evaluateDeterministicEscalationSignal({
       cleanMessage: rawCleanMessage,
       city: toolCtx.city,
       customerType: toolCtx.customerType,
@@ -1887,12 +1952,62 @@ export async function generateHermesReply(
     salesStage: toolCtx.commercialState.salesStage,
     turnCount: Math.max(humanizerTurn.state.turn_count, effectiveHistory.length + 1),
     orderCreated: Boolean(toolCtx.createdOrder),
+    orderStatus: toolCtx.createdOrder?.status ?? null,
     comprobanteRecibido: Boolean(prevState.escalationContext?.comprobanteRecibido),
     escalatedToHuman: Boolean(toolCtx.escalatedToHuman || persistedCustomer?.needsHuman),
     isPedernalesLocal: isPedLocalFinal,
     quotedTotalUsd,
     itemSummary: selectedSkusLabel || formatVehicleLabel(toolCtx.activeVehicle) || null,
   });
+  if (validatedOut.reasons.includes("blocked_fake_tracking_or_dispatch") && !toolCtx.createdOrder && shouldPersist) {
+    // Caso Luis Sábando: si el modelo intentó alucinar guía/despacho sin orden verificada, crear pre-orden PENDING_COUNTER y escalar
+    const preOrder = await upsertStructuredOrderV3({
+      sessionId,
+      customerName: toolCtx.customerName,
+      phone: toolCtx.customerPhone ?? (sessionId.startsWith("wa:") ? sessionId.slice(3).replace(/\D/g, "") : null),
+      vehicle: toolCtx.activeVehicle,
+      itemsJson:
+        cartItems.length > 0
+          ? cartItems.map((i) => ({ sku: i.sku, name: i.name, qty: i.qty || 1, unitPriceIva: i.unitPriceIva }))
+          : [
+              {
+                sku: matchedSkusArr[0] || "PRE-ORDEN-MILO",
+                name: selectedSkusLabel || formatVehicleLabel(toolCtx.activeVehicle) || "Pre-orden pendiente mostrador",
+                qty: 1,
+                unitPriceIva: Number((quotedTotalUsd ?? 0).toFixed(2)),
+              },
+            ],
+      totalUsd: Number((quotedTotalUsd ?? 0).toFixed(2)),
+      deliveryAddress: toolCtx.city ? `Envío/Coordinación ${toolCtx.city} (PENDING_COUNTER)` : "PENDING_COUNTER",
+      paymentMethod: "Pendiente verificación mostrador/caja",
+      status: "awaiting_payment",
+      paymentStatus: "awaiting_receipt",
+      checkoutState: "ORDER_DRAFT",
+      fulfillmentMode: isPedLocalFinal ? "PICKUP_WITHOUT_TRADE_IN" : "NATIONAL_SHIPPING",
+      shippingCity: toolCtx.city,
+      adId: effectiveAttribution.adId ?? null,
+      adTag: effectiveAttribution.adTag ?? null,
+      ctwaClid: effectiveAttribution.ctwaClid ?? null,
+    }).catch(() => null);
+    if (preOrder) {
+      toolCtx.createdOrder = preOrder;
+      await flagCustomerHumanEscalation({
+        phoneOrSession: sessionId,
+        reason: `PRE-ORDEN PENDING_COUNTER (${preOrder.pickupCode || `LP-${String(preOrder.id).padStart(4, "0")}`}) — Cierre/envío requiere verificación real`,
+        summary: `Pre-orden #${preOrder.id} ($${preOrder.totalUsd.toFixed(2)} c/IVA) · ${toolCtx.city || "Ciudad por confirmar"}`,
+        urgency: "alta",
+        customerName: toolCtx.customerName,
+        customerPhone: toolCtx.customerPhone,
+        city: toolCtx.city,
+        quotedTotalUsd: preOrder.totalUsd,
+        vehicleLabel: formatVehicleLabel(toolCtx.activeVehicle) || null,
+        quotedSummary: selectedSkusLabel || "Pre-orden pendiente",
+        sendLiveAlerts: true,
+        pickupCode: preOrder.pickupCode || `LP-${String(preOrder.id).padStart(4, "0")}`,
+      }).catch(() => {});
+      toolCtx.escalatedToHuman = true;
+    }
+  }
   replyBubbles = enforceMicroBubbles(validatedOut.reply, 1);
   finalReply = replyBubbles.join("\n\n");
 

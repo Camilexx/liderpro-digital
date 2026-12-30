@@ -40,6 +40,13 @@ import {
 } from "@/lib/inventoryStockCache";
 import { evaluateWarmQuoteAlertEligibility } from "@/lib/escalationGuard";
 import {
+  buildLifecycleEventId,
+  isCapiDryRun,
+  sendLifecycleCapiEvent,
+  type CapiEnv,
+  type CapiSendResult,
+} from "@/lib/metaCapi";
+import {
   buildApprovedTemplatePayload,
   buildProgressiveReactivationPlan,
   buildTouch2InteractivePayload,
@@ -881,6 +888,8 @@ async function getPool(): Promise<Pool | null> {
 
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS human_takeover_last_client_msg_at TIMESTAMPTZ;
         ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_human_reply_at TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS manual_cohort_shield_until TIMESTAMPTZ;
+        ALTER TABLE customers ADD COLUMN IF NOT EXISTS manual_cohort_shield_reason TEXT;
 
         DO $$
         BEGIN
@@ -4247,6 +4256,23 @@ export async function listDueScheduledFollowups(asOfIso?: string): Promise<Sched
                 s.estimated_value_usd, s.last_inbound_at, s.due_at, s.status, s.dispatch_channel
            FROM scheduled_followups s
           WHERE s.status = 'PENDING'
+            AND NOT EXISTS (
+              SELECT 1 FROM customers c
+              WHERE c.phone_or_session = s.phone_or_session
+                AND (
+                  c.sales_close_status = 'CLOSED_PAID'
+                  OR (c.manual_cohort_shield_until IS NOT NULL AND c.manual_cohort_shield_until > $1::timestamptz)
+                )
+            )
+            AND NOT (
+              s.service_type = 'seguimiento_cotizacion_18h'
+              AND EXISTS (
+                SELECT 1 FROM milo_reactivation_queue q
+                WHERE q.conversation_id = s.phone_or_session
+                  AND q.status IN ('PENDING', 'PROCESSING', 'DISPATCHED', 'COOLDOWN_30D')
+                  AND COALESCE(q.dispatched_at_utc, q.scheduled_for_utc) >= s.last_inbound_at
+              )
+            )
             AND (
               (s.service_type = 'seguimiento_cotizacion_18h'
                 AND COALESCE(s.due_at, s.last_inbound_at + INTERVAL '18 hours') <= $1::timestamptz
@@ -4297,11 +4323,22 @@ export async function listDueScheduledFollowups(asOfIso?: string): Promise<Sched
 
   return (store.scheduledFollowups || []).filter((r) => {
     if (r.status !== "PENDING") return false;
+    const cust = store.customers[r.phoneOrSession];
+    if (cust?.salesCloseStatus === "CLOSED_PAID") return false;
+    const shieldIso = (cust as { manualCohortShieldUntil?: string | null } | undefined)?.manualCohortShieldUntil;
+    if (shieldIso && Date.parse(shieldIso) > refMs) return false;
     if (r.serviceType === "seguimiento_cotizacion_18h") {
       const hasOrder = (store.orders || []).some(
         (o) => o.sessionId === r.phoneOrSession && o.status !== "cancelled"
       );
       if (hasOrder) return false;
+      const hasReactivationTouch = (store.reactivationQueue || []).some(
+        (q) =>
+          q.conversationId === r.phoneOrSession &&
+          ["PENDING", "PROCESSING", "DISPATCHED", "COOLDOWN_30D"].includes(q.status) &&
+          Date.parse(q.dispatchedAtUtc || q.scheduledForUtc) >= Date.parse(r.lastInboundAt)
+      );
+      if (hasReactivationTouch) return false;
       const dueMs = r.dueAt ? Date.parse(r.dueAt) : Date.parse(r.lastInboundAt) + 18 * 3600000;
       return Number.isFinite(dueMs) && dueMs <= refMs;
     }
@@ -4727,13 +4764,27 @@ export async function listMostradorLeads(days = 7): Promise<MostradorLeadRow[]> 
   return [];
 }
 
+export interface MostradorCapiPurchaseReport extends CapiSendResult {
+  duplicateSkipped: boolean;
+  metaCapiSent: boolean;
+  hasCtwaClid: boolean;
+}
+
 export async function markMostradorLeadAttended(params: {
   sessionId: string | null;
   orderId: number | null;
   action: "attended" | "sold";
   soldUsd: number | null;
   operator: string;
-}): Promise<{ updatedOrder: boolean; updatedCustomer: boolean }> {
+  saleTimestampSec?: number | null;
+  silentTelegram?: boolean;
+  env?: CapiEnv;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  updatedOrder: boolean;
+  updatedCustomer: boolean;
+  capiPurchase?: MostradorCapiPurchaseReport | null;
+}> {
   let updatedOrder = false;
   let updatedCustomer = false;
   const safeUsd =
@@ -4741,24 +4792,73 @@ export async function markMostradorLeadAttended(params: {
       ? Number(params.soldUsd.toFixed(2))
       : null;
 
+  let resolvedSessionId = (params.sessionId || "").trim() || null;
+  const resolvedOrderId =
+    typeof params.orderId === "number" && Number.isFinite(params.orderId) && params.orderId > 0
+      ? params.orderId
+      : null;
+  let resolvedPhoneDigits = resolvedSessionId?.startsWith("wa:")
+    ? resolvedSessionId.slice(3).replace(/\D/g, "")
+    : (resolvedSessionId || "").replace(/\D/g, "");
+  let resolvedCtwaClid: string | null = null;
+  let resolvedAdId: string | null = null;
+  let resolvedAdTag: string | null = null;
+  let resolvedCity: string | null = null;
+  let resolvedSkus: string[] = [];
+  let effectiveSoldUsd: number | null = safeUsd;
+
   try {
     const pool = await getPool();
     if (pool) {
-      if (params.orderId) {
-        const res = await pool.query(
+      if (resolvedOrderId) {
+        const ordRes = await pool.query<Record<string, unknown>>(
           `UPDATE orders
               SET status = CASE WHEN $2 = 'sold' THEN 'completed' ELSE status END,
                   attended_at = NOW(),
                   attended_by = $3,
                   total_usd = COALESCE($4, total_usd),
                   updated_at = NOW()
-            WHERE id = $1`,
-          [params.orderId, params.action, params.operator, safeUsd]
+            WHERE id = $1
+            RETURNING id, session_id, phone, total_usd, items_json, shipping_city, ctwa_clid, ad_id, ad_tag`,
+          [resolvedOrderId, params.action, params.operator, safeUsd]
         );
-        updatedOrder = (res.rowCount ?? 0) > 0;
+        updatedOrder = (ordRes.rowCount ?? 0) > 0;
+        const ordRow = ordRes.rows[0];
+        if (ordRow) {
+          if (!resolvedSessionId && typeof ordRow.session_id === "string" && ordRow.session_id.trim()) {
+            resolvedSessionId = ordRow.session_id.trim();
+          }
+          if (!resolvedPhoneDigits && typeof ordRow.phone === "string") {
+            resolvedPhoneDigits = ordRow.phone.replace(/\D/g, "");
+          }
+          if (typeof ordRow.ctwa_clid === "string" && ordRow.ctwa_clid.trim()) {
+            resolvedCtwaClid = ordRow.ctwa_clid.trim();
+          }
+          if (typeof ordRow.ad_id === "string" && ordRow.ad_id.trim()) {
+            resolvedAdId = ordRow.ad_id.trim();
+          }
+          if (typeof ordRow.ad_tag === "string" && ordRow.ad_tag.trim()) {
+            resolvedAdTag = ordRow.ad_tag.trim();
+          }
+          if (typeof ordRow.shipping_city === "string" && ordRow.shipping_city.trim()) {
+            resolvedCity = ordRow.shipping_city.trim();
+          }
+          if (effectiveSoldUsd === null && ordRow.total_usd !== null && Number(ordRow.total_usd) > 0) {
+            effectiveSoldUsd = Number(Number(ordRow.total_usd).toFixed(2));
+          }
+          if (Array.isArray(ordRow.items_json)) {
+            resolvedSkus = (ordRow.items_json as Array<{ sku?: string }>)
+              .map((i) => String(i?.sku || "").trim())
+              .filter(Boolean);
+          }
+        }
       }
-      if (params.sessionId) {
-        const res = await pool.query(
+
+      if (resolvedSessionId) {
+        if (!resolvedPhoneDigits && resolvedSessionId.startsWith("wa:")) {
+          resolvedPhoneDigits = resolvedSessionId.slice(3).replace(/\D/g, "");
+        }
+        const custRes = await pool.query<Record<string, unknown>>(
           `UPDATE customers
               SET needs_human = FALSE,
                   sales_close_status = CASE WHEN $2 = 'sold' THEN 'CLOSED_PAID' ELSE sales_close_status END,
@@ -4767,29 +4867,314 @@ export async function markMostradorLeadAttended(params: {
                   last_human_reply_at = NOW(),
                   human_takeover_last_client_msg_at = NULL,
                   updated_at = NOW()
-            WHERE phone_or_session = $1`,
-          [params.sessionId, params.action, safeUsd]
+            WHERE phone_or_session = $1
+            RETURNING ctwa_clid, ad_id, ad_tag, city, commercial_state, last_quote`,
+          [resolvedSessionId, params.action, effectiveSoldUsd]
         );
-        updatedCustomer = (res.rowCount ?? 0) > 0;
-        await cancelPendingReactivationTouches(params.sessionId, "MOSTRADOR_ATTENDED_CLOSED").catch(() => {});
+        updatedCustomer = (custRes.rowCount ?? 0) > 0;
+        const custRow = custRes.rows[0];
+        if (custRow) {
+          if (!resolvedCtwaClid && typeof custRow.ctwa_clid === "string" && custRow.ctwa_clid.trim()) {
+            resolvedCtwaClid = custRow.ctwa_clid.trim();
+          }
+          if (!resolvedAdId && typeof custRow.ad_id === "string" && custRow.ad_id.trim()) {
+            resolvedAdId = custRow.ad_id.trim();
+          }
+          if (!resolvedAdTag && typeof custRow.ad_tag === "string" && custRow.ad_tag.trim()) {
+            resolvedAdTag = custRow.ad_tag.trim();
+          }
+          if (!resolvedCity && typeof custRow.city === "string" && custRow.city.trim()) {
+            resolvedCity = custRow.city.trim();
+          }
+          if (resolvedSkus.length === 0) {
+            const cs = (custRow.commercial_state as CommercialState | null) ?? null;
+            const cartSkus = (cs?.cartItems || []).map((c) => c.sku).filter(Boolean);
+            const hSkus = (cs?.humanizerState?.quoted_skus || []).filter(Boolean);
+            resolvedSkus = Array.from(new Set([...cartSkus, ...hSkus])).slice(0, 10);
+          }
+        }
+
+        // Si ctwa_clid aún no estaba en customers, rescatarlo del primer mensaje inbound con ctwa_clid
+        if (!resolvedCtwaClid) {
+          const msgCtwaRes = await pool
+            .query<{ ctwa_clid: string | null; ad_id: string | null; ad_tag: string | null }>(
+              `SELECT ctwa_clid, ad_id, ad_tag
+                 FROM messages
+                WHERE session_id = $1
+                  AND ctwa_clid IS NOT NULL
+                  AND ctwa_clid <> ''
+                ORDER BY created_at DESC
+                LIMIT 1`,
+              [resolvedSessionId]
+            )
+            .catch(() => ({ rows: [] }));
+          const mRow = msgCtwaRes.rows[0];
+          if (mRow?.ctwa_clid) {
+            resolvedCtwaClid = mRow.ctwa_clid.trim();
+            if (!resolvedAdId && mRow.ad_id) resolvedAdId = mRow.ad_id.trim();
+            if (!resolvedAdTag && mRow.ad_tag) resolvedAdTag = mRow.ad_tag.trim();
+          }
+        }
+
+        await cancelPendingReactivationTouches(resolvedSessionId, "MOSTRADOR_ATTENDED_CLOSED").catch(() => {});
+        if (params.action === "sold") {
+          await pool
+            .query(
+              `UPDATE scheduled_followups
+                  SET status = 'CANCELLED_CONVERTED',
+                      dispatch_channel = 'MOSTRADOR_SOLD_CLOSED',
+                      dispatched_at = NOW(),
+                      updated_at = NOW()
+                WHERE phone_or_session = $1
+                  AND status = 'PENDING'`,
+              [resolvedSessionId]
+            )
+            .catch(() => {});
+        }
+      }
+    } else {
+      // Fallback store local (usado en tests unitarios deterministas sin Postgres)
+      const store = loadFallbackStore();
+      if (resolvedOrderId) {
+        const ord = (store.orders || []).find((o) => o.id === resolvedOrderId);
+        if (ord) {
+          if (params.action === "sold") ord.status = "completed";
+          if (safeUsd !== null) ord.totalUsd = safeUsd;
+          updatedOrder = true;
+          if (!resolvedSessionId && ord.sessionId) resolvedSessionId = ord.sessionId;
+          if (!resolvedPhoneDigits && ord.phone) resolvedPhoneDigits = ord.phone.replace(/\D/g, "");
+          if (!resolvedCtwaClid && ord.ctwaClid) resolvedCtwaClid = ord.ctwaClid;
+          if (!resolvedAdId && ord.adId) resolvedAdId = ord.adId;
+          if (!resolvedAdTag && ord.adTag) resolvedAdTag = ord.adTag;
+          if (effectiveSoldUsd === null && ord.totalUsd > 0) effectiveSoldUsd = ord.totalUsd;
+          if (resolvedSkus.length === 0) {
+            resolvedSkus = (ord.itemsJson || []).map((i) => i.sku).filter(Boolean);
+          }
+        }
+      }
+      if (resolvedSessionId) {
+        if (!resolvedPhoneDigits && resolvedSessionId.startsWith("wa:")) {
+          resolvedPhoneDigits = resolvedSessionId.slice(3).replace(/\D/g, "");
+        }
+        const cust = store.customers[resolvedSessionId];
+        if (cust) {
+          cust.needsHuman = false;
+          if (params.action === "sold") {
+            cust.salesCloseStatus = "CLOSED_PAID";
+            if (effectiveSoldUsd !== null) cust.closedPaidUsd = effectiveSoldUsd;
+            cust.closedPaidAt = new Date().toISOString();
+          }
+          cust.updatedAt = new Date().toISOString();
+          updatedCustomer = true;
+          if (!resolvedCtwaClid && cust.ctwaClid) resolvedCtwaClid = cust.ctwaClid;
+          if (!resolvedAdId && cust.adId) resolvedAdId = cust.adId;
+          if (!resolvedAdTag && cust.adTag) resolvedAdTag = cust.adTag;
+          if (!resolvedCity && cust.city) resolvedCity = cust.city;
+          if (resolvedSkus.length === 0) {
+            resolvedSkus = (cust.commercialState?.cartItems || []).map((c) => c.sku).filter(Boolean);
+          }
+        }
+        persistFallbackStore(store);
+        await cancelPendingReactivationTouches(resolvedSessionId, "MOSTRADOR_ATTENDED_CLOSED").catch(() => {});
       }
     }
   } catch (err) {
     console.warn("[HermesDB] markMostradorLeadAttended error:", err instanceof Error ? err.message : String(err));
   }
 
-  const label = params.action === "sold" ? "✅ VENDIDO EN CAJA MOSTRADOR" : "✅ ATENDIDO POR MOSTRADOR";
-  const usdTxt = safeUsd ? ` · $${safeUsd.toFixed(2)} c/IVA` : "";
-  const msgHtml =
-    `${label}${usdTxt}\n` +
-    `🧾 <b>Sesión/Orden:</b> <code>${escapeTelegramHtml(params.sessionId || `#${params.orderId}`)}</code>\n` +
-    `👤 <b>Operador:</b> ${escapeTelegramHtml(params.operator)}`;
-  await Promise.all([
-    sendTelegramAlert(msgHtml, { parseMode: "HTML" }).catch(() => false),
-    sendTelegramOperationsGroupAlert(msgHtml, { parseMode: "HTML" }).catch(() => ({ ok: false })),
-  ]);
+  let capiPurchase: MostradorCapiPurchaseReport | null = null;
 
-  return { updatedOrder, updatedCustomer };
+  if (params.action === "sold" && effectiveSoldUsd !== null && effectiveSoldUsd > 0) {
+    const capiEnv = params.env ?? process.env;
+    const nowSec =
+      typeof params.saleTimestampSec === "number" && Number.isFinite(params.saleTimestampSec) && params.saleTimestampSec > 0
+        ? Math.floor(params.saleTimestampSec)
+        : Math.floor(Date.now() / 1000);
+    const expectedEventId = buildLifecycleEventId(
+      {
+        from: resolvedPhoneDigits,
+        phone: resolvedPhoneDigits,
+        timestamp: nowSec,
+        eventName: "Purchase",
+        valueUsd: effectiveSoldUsd,
+        currency: "USD",
+        ctwaClid: resolvedCtwaClid,
+        orderId: resolvedOrderId,
+      },
+      nowSec
+    );
+
+    let alreadyDispatched = false;
+    try {
+      const pool = await getPool();
+      if (pool) {
+        const dupRes = await pool.query<{ id: string | number }>(
+          `SELECT id
+             FROM notification_delivery_logs
+            WHERE channel = 'meta_capi_purchase'
+              AND wamid = $1
+              AND status IN ('sent', 'dry_run')
+            LIMIT 1`,
+          [expectedEventId]
+        );
+        if ((dupRes.rowCount ?? 0) > 0) {
+          alreadyDispatched = true;
+        } else if (resolvedSessionId) {
+          const dupConv = await pool.query<{ id: string | number }>(
+            `SELECT id
+               FROM conversion_events
+              WHERE session_id = $1
+                AND event_name = 'Purchase'
+                AND meta_capi_sent = TRUE
+                AND COALESCE(value_usd, 0) = $2
+                AND created_at >= NOW() - INTERVAL '24 hours'
+              LIMIT 1`,
+            [resolvedSessionId, effectiveSoldUsd]
+          );
+          if ((dupConv.rowCount ?? 0) > 0) {
+            alreadyDispatched = true;
+          }
+        }
+      } else {
+        alreadyDispatched = fallbackDeliveryLogs.some(
+          (l) =>
+            l.channel === "meta_capi_purchase" &&
+            l.wamid === expectedEventId &&
+            (l.status === "sent" || l.status === "dry_run")
+        );
+      }
+    } catch (dupErr) {
+      console.warn("[HermesDB] markMostradorLeadAttended idempotency check:", dupErr instanceof Error ? dupErr.message : String(dupErr));
+    }
+
+    if (alreadyDispatched) {
+      capiPurchase = {
+        ok: true,
+        dryRun: isCapiDryRun(capiEnv),
+        duplicateSkipped: true,
+        metaCapiSent: true,
+        hasCtwaClid: Boolean(resolvedCtwaClid),
+        eventId: expectedEventId,
+        eventName: "Purchase",
+        graphVersion: (capiEnv.META_GRAPH_VERSION || "v26.0").trim(),
+      };
+      return { updatedOrder, updatedCustomer, capiPurchase };
+    }
+
+    const capiRes = await sendLifecycleCapiEvent(
+      {
+        from: resolvedPhoneDigits,
+        phone: resolvedPhoneDigits,
+        timestamp: nowSec,
+        eventName: "Purchase",
+        valueUsd: effectiveSoldUsd,
+        currency: "USD",
+        city: resolvedCity,
+        skus: resolvedSkus,
+        ctwaClid: resolvedCtwaClid,
+        adId: resolvedAdId,
+        orderId: resolvedOrderId,
+        closeStatus: "CLOSED_PAID",
+      },
+      capiEnv,
+      params.fetchImpl ?? fetch,
+      nowSec
+    );
+
+    const metaCapiSent = Boolean(capiRes.ok && !capiRes.dryRun);
+    const convSession = resolvedSessionId || (resolvedPhoneDigits ? `wa:${resolvedPhoneDigits}` : "");
+    if (convSession) {
+      await recordConversionEvent({
+        sessionId: convSession,
+        eventName: "Purchase",
+        adId: resolvedAdId,
+        adTag: resolvedAdTag,
+        ctwaClid: resolvedCtwaClid,
+        valueUsd: effectiveSoldUsd,
+        skusUsed: resolvedSkus,
+        metaCapiSent,
+      });
+      if (metaCapiSent) {
+        try {
+          const pool = await getPool();
+          if (pool) {
+            await pool.query(
+              `UPDATE conversion_events
+                  SET meta_capi_sent = TRUE,
+                      ctwa_clid = COALESCE(ctwa_clid, $2)
+                WHERE session_id = $1
+                  AND event_name = 'Purchase'
+                  AND meta_capi_sent = FALSE`,
+              [convSession, resolvedCtwaClid]
+            );
+          }
+        } catch (updErr) {
+          console.warn("[HermesDB] conversion_events meta_capi_sent update:", updErr instanceof Error ? updErr.message : String(updErr));
+        }
+      }
+    }
+
+    await logNotificationDelivery({
+      wamid: capiRes.eventId,
+      channel: "meta_capi_purchase",
+      recipientRole: "meta_conversions_api",
+      recipientPhoneLast4: resolvedPhoneDigits ? resolvedPhoneDigits.slice(-4) : null,
+      sessionId: convSession || null,
+      templateName: "Purchase",
+      status: capiRes.ok ? (capiRes.dryRun ? "dry_run" : "sent") : capiRes.skipped ? "skipped" : "failed",
+      metaErrorCode: !capiRes.ok && typeof capiRes.status === "number" ? capiRes.status : null,
+      metaErrorTitle: capiRes.error || capiRes.skipped || null,
+      rawMeta: {
+        eventId: capiRes.eventId,
+        eventName: "Purchase",
+        graphVersion: capiRes.graphVersion,
+        httpStatus: capiRes.status ?? null,
+        fbtraceId: capiRes.fbtraceId ?? null,
+        eventsReceived: capiRes.eventsReceived ?? null,
+        dryRun: capiRes.dryRun,
+        valueUsd: effectiveSoldUsd,
+        currency: "USD",
+        hasCtwaClid: Boolean(resolvedCtwaClid),
+        adId: resolvedAdId,
+        adTag: resolvedAdTag,
+        orderId: resolvedOrderId,
+        operator: params.operator,
+        rawResponse: capiRes.rawResponse ?? null,
+      },
+    });
+
+    capiPurchase = {
+      ...capiRes,
+      duplicateSkipped: false,
+      metaCapiSent,
+      hasCtwaClid: Boolean(resolvedCtwaClid),
+    };
+  }
+
+  if (!params.silentTelegram) {
+    const label = params.action === "sold" ? "✅ VENDIDO EN CAJA MOSTRADOR" : "✅ ATENDIDO POR MOSTRADOR";
+    const usdTxt = effectiveSoldUsd ? ` · $${effectiveSoldUsd.toFixed(2)} c/IVA` : "";
+    const capiLine =
+      capiPurchase !== null
+        ? `\n📡 <b>Meta CAPI Purchase:</b> <code>${escapeTelegramHtml(
+            capiPurchase.metaCapiSent
+              ? `SENT (${capiPurchase.fbtraceId || capiPurchase.eventId})`
+              : capiPurchase.dryRun
+              ? `DRY_RUN (${capiPurchase.eventId})`
+              : `ERR (${capiPurchase.error || capiPurchase.skipped || "failed"})`
+          )}</code> · CTWA: ${capiPurchase.hasCtwaClid ? "✅" : "orgánico"}`
+        : "";
+    const msgHtml =
+      `${label}${usdTxt}\n` +
+      `🧾 <b>Sesión/Orden:</b> <code>${escapeTelegramHtml(resolvedSessionId || `#${resolvedOrderId}`)}</code>\n` +
+      `👤 <b>Operador:</b> ${escapeTelegramHtml(params.operator)}${capiLine}`;
+    await Promise.all([
+      sendTelegramAlert(msgHtml, { parseMode: "HTML" }).catch(() => false),
+      sendTelegramOperationsGroupAlert(msgHtml, { parseMode: "HTML" }).catch(() => ({ ok: false })),
+    ]);
+  }
+
+  return { updatedOrder, updatedCustomer, capiPurchase };
 }
 
 export interface ForeignB2bSpamVerdict {
@@ -5279,6 +5664,16 @@ async function loadConversationContextForReactivation(
     if (cdRes.rows[0]?.cooldown_until_utc) {
       activeCooldownIso = new Date(String(cdRes.rows[0].cooldown_until_utc)).toISOString();
     }
+    const rawShieldUntil = custRes.rows[0]?.manual_cohort_shield_until;
+    if (rawShieldUntil) {
+      const shieldIso = new Date(String(rawShieldUntil)).toISOString();
+      if (
+        Date.parse(shieldIso) > now.getTime() &&
+        (!activeCooldownIso || Date.parse(shieldIso) > Date.parse(activeCooldownIso))
+      ) {
+        activeCooldownIso = shieldIso;
+      }
+    }
   } else {
     const store = loadFallbackStore();
     customer = store.customers[conv] ?? null;
@@ -5292,6 +5687,14 @@ async function loadConversationContextForReactivation(
         Date.parse(r.cooldownUntilUtc) > now.getTime()
     );
     activeCooldownIso = cdRow?.cooldownUntilUtc ?? null;
+    const fbShieldIso = (customer as { manualCohortShieldUntil?: string | null } | null)?.manualCohortShieldUntil;
+    if (
+      fbShieldIso &&
+      Date.parse(fbShieldIso) > now.getTime() &&
+      (!activeCooldownIso || Date.parse(fbShieldIso) > Date.parse(activeCooldownIso))
+    ) {
+      activeCooldownIso = fbShieldIso;
+    }
   }
 
   const userMsgs = messages.filter((m) => m.role === "user");
@@ -6330,6 +6733,194 @@ export async function purgeUndispatchedShadowPreviews(): Promise<number> {
   store.reactivationQueue = (store.reactivationQueue || []).filter((r) => r.status !== "SHADOW_PREVIEW");
   persistFallbackStore(store);
   return before - store.reactivationQueue.length;
+}
+
+function normalizeEcSessionIdForShield(raw: string): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("wa:")) {
+    const d = trimmed.slice(3).replace(/\D/g, "");
+    if (!d) return null;
+    return d.startsWith("09") && d.length === 10 ? `wa:593${d.slice(1)}` : `wa:${d}`;
+  }
+  const digits = trimmed.replace(/\D/g, "");
+  if (!digits) return null;
+  if (digits.startsWith("09") && digits.length === 10) return `wa:593${digits.slice(1)}`;
+  if (digits.startsWith("9") && digits.length === 9) return `wa:593${digits}`;
+  return `wa:${digits}`;
+}
+
+/**
+ * Escudo administrativo anti-duplicados V3.6:
+ * Blinda un lote de sesiones gestionadas manualmente en mostrador/Excel (`manual_cohort_shield_until`)
+ * para que ningún cron (`milo-reactivation` cada 15m ni `maintenance-followups`) dispare ni re-siembre
+ * mensajes automáticos sobre ellos, y sanea duplicados cruzados entre ambas colas.
+ */
+export async function shieldManualCohortAndScrubQueues(params: {
+  sessionIds: string[];
+  shieldDays?: number;
+  reason?: string;
+  now?: Date;
+}): Promise<{
+  normalizedSessionsCount: number;
+  shieldedCustomersCount: number;
+  cancelledReactivationRowsCount: number;
+  cancelledFollowupRowsCount: number;
+  crossQueueDedupFollowupsCount: number;
+  shieldUntilIso: string;
+}> {
+  const now = params.now ?? new Date();
+  const safeDays = Math.max(1, Math.min(180, Math.floor(params.shieldDays ?? 45)));
+  const shieldUntilIso = new Date(now.getTime() + safeDays * 24 * 3600_000).toISOString();
+  const reason = (params.reason || "MANUAL_EXCEL_MOSTRADOR_30DIC_77").trim().slice(0, 80);
+  const normalized = Array.from(
+    new Set((params.sessionIds || []).map(normalizeEcSessionIdForShield).filter((s): s is string => Boolean(s)))
+  );
+
+  const pool = await getPool();
+  if (pool) {
+    let shieldedCustomersCount = 0;
+    let cancelledReactivationRowsCount = 0;
+    let cancelledFollowupRowsCount = 0;
+
+    if (normalized.length > 0) {
+      const cRes = await pool.query(
+        `UPDATE customers
+            SET manual_cohort_shield_until = GREATEST(COALESCE(manual_cohort_shield_until, $2::timestamptz), $2::timestamptz),
+                manual_cohort_shield_reason = $3,
+                updated_at = NOW()
+          WHERE phone_or_session = ANY($1::text[])`,
+        [normalized, shieldUntilIso, reason]
+      );
+      shieldedCustomersCount = cRes.rowCount ?? 0;
+
+      const rRes = await pool.query(
+        `UPDATE milo_reactivation_queue
+            SET status = 'CANCELLED_BY_EVENT',
+                cancelled_at_utc = NOW(),
+                cancel_reason = $2,
+                updated_at_utc = NOW()
+          WHERE conversation_id = ANY($1::text[])
+            AND status IN ('PENDING', 'SHADOW_PREVIEW', 'PROCESSING')`,
+        [normalized, reason]
+      );
+      cancelledReactivationRowsCount = rRes.rowCount ?? 0;
+
+      const fRes = await pool.query(
+        `UPDATE scheduled_followups
+            SET status = 'CANCELLED',
+                dispatch_channel = $2,
+                dispatched_at = NOW(),
+                updated_at = NOW()
+          WHERE phone_or_session = ANY($1::text[])
+            AND status = 'PENDING'`,
+        [normalized, reason]
+      );
+      cancelledFollowupRowsCount = fRes.rowCount ?? 0;
+    }
+
+    const dedupRes = await pool.query(
+      `UPDATE scheduled_followups s
+          SET status = 'CANCELLED',
+              dispatch_channel = 'DEDUP_COVERED_BY_MILO_REACTIVATION_QUEUE',
+              dispatched_at = NOW(),
+              updated_at = NOW()
+        WHERE s.status = 'PENDING'
+          AND s.service_type = 'seguimiento_cotizacion_18h'
+          AND EXISTS (
+            SELECT 1 FROM milo_reactivation_queue q
+            WHERE q.conversation_id = s.phone_or_session
+              AND q.status IN ('PENDING', 'PROCESSING', 'DISPATCHED', 'COOLDOWN_30D')
+              AND COALESCE(q.dispatched_at_utc, q.scheduled_for_utc) >= s.last_inbound_at
+          )`
+    );
+    const crossQueueDedupFollowupsCount = dedupRes.rowCount ?? 0;
+
+    return {
+      normalizedSessionsCount: normalized.length,
+      shieldedCustomersCount,
+      cancelledReactivationRowsCount,
+      cancelledFollowupRowsCount,
+      crossQueueDedupFollowupsCount,
+      shieldUntilIso,
+    };
+  }
+
+  const store = loadFallbackStore();
+  const normSet = new Set(normalized);
+  let shieldedCustomersCount = 0;
+  let cancelledReactivationRowsCount = 0;
+  let cancelledFollowupRowsCount = 0;
+  let crossQueueDedupFollowupsCount = 0;
+  const nowIso = now.toISOString();
+
+  for (const sid of normalized) {
+    const cust = store.customers[sid] as (CustomerRecord & {
+      manualCohortShieldUntil?: string | null;
+      manualCohortShieldReason?: string | null;
+    }) | undefined;
+    if (cust) {
+      cust.manualCohortShieldUntil = shieldUntilIso;
+      cust.manualCohortShieldReason = reason;
+      shieldedCustomersCount += 1;
+    }
+  }
+  for (const row of store.reactivationQueue || []) {
+    if (normSet.has(row.conversationId) && ["PENDING", "SHADOW_PREVIEW", "PROCESSING"].includes(row.status)) {
+      row.status = "CANCELLED_BY_EVENT";
+      row.cancelledAtUtc = nowIso;
+      row.cancelReason = reason;
+      row.updatedAtUtc = nowIso;
+      cancelledReactivationRowsCount += 1;
+    }
+  }
+  for (const f of store.scheduledFollowups || []) {
+    if (f.status !== "PENDING") continue;
+    if (normSet.has(f.phoneOrSession)) {
+      f.status = "CANCELLED";
+      f.dispatchChannel = reason;
+      cancelledFollowupRowsCount += 1;
+      continue;
+    }
+    if (
+      f.serviceType === "seguimiento_cotizacion_18h" &&
+      (store.reactivationQueue || []).some(
+        (q) =>
+          q.conversationId === f.phoneOrSession &&
+          ["PENDING", "PROCESSING", "DISPATCHED", "COOLDOWN_30D"].includes(q.status) &&
+          Date.parse(q.dispatchedAtUtc || q.scheduledForUtc) >= Date.parse(f.lastInboundAt)
+      )
+    ) {
+      f.status = "CANCELLED";
+      f.dispatchChannel = "DEDUP_COVERED_BY_MILO_REACTIVATION_QUEUE";
+      crossQueueDedupFollowupsCount += 1;
+    }
+  }
+  persistFallbackStore(store);
+
+  return {
+    normalizedSessionsCount: normalized.length,
+    shieldedCustomersCount,
+    cancelledReactivationRowsCount,
+    cancelledFollowupRowsCount,
+    crossQueueDedupFollowupsCount,
+    shieldUntilIso,
+  };
+}
+
+export function getFallbackNotificationDeliveryLogsForTests(): NotificationDeliveryLogRecord[] {
+  return [...fallbackDeliveryLogs];
+}
+
+export function resetFallbackCapiAndQueuesForTests(): void {
+  fallbackDeliveryLogs.length = 0;
+  const store = loadFallbackStore();
+  store.customers = {};
+  store.orders = [];
+  store.conversionEvents = [];
+  store.reactivationQueue = [];
+  store.scheduledFollowups = [];
+  persistFallbackStore(store);
 }
 
 export async function seedRecentLeadsShadowPreview(

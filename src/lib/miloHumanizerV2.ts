@@ -29,8 +29,146 @@ const HUMANIZER_SKU_EQUIVALENTS: Record<string, string[]> = {
   "02724HPS4": ["03024-HP-I", "02724HPIS4", "03065-HP"],
   "03027-HP": ["02727HPS4", "03027-HP-I", "03031-SHD"],
   "03031-SHD": ["030N100-SHD-I", "03027-HP"],
+  "030N150-SHD": ["03031-SHD", "030N100-SHD-I"],
   "030N40-HP": ["030N40-HP-I", "030NS40-HP", "03042-HP"],
 };
+
+export const COMPACT_CAR_BATTERY_SKUS_42_TO_62AH = new Set<string>([
+  "03042-HP",
+  "03042-HP-I",
+  "03042-FE",
+  "02742HPIS4",
+  "02742FES3",
+  "42HPS4",
+  "030N40-HP",
+  "030N40-HP-I",
+  "030N40-FE-I",
+  "027N40FES4",
+  "030NS40-HP",
+  "030NS40-FE",
+  "030NS40-FE-I",
+  "027NS40FEFS4",
+  "027NS40FEIFS4",
+  "03036-HP",
+  "03055-HD",
+  "03055-HD-I",
+]);
+
+export function isCompactCarBatterySkuBlockedForTruck(sku: string | null | undefined): boolean {
+  const clean = String(sku || "").trim().toUpperCase();
+  if (!clean) return false;
+  if (COMPACT_CAR_BATTERY_SKUS_42_TO_62AH.has(clean)) return true;
+  return /^(?:03042|02742|42HP|030N40|030NS40|027N40|027NS40|03036)/.test(clean);
+}
+
+export interface CargoTruckBatterySpec {
+  isCargoTruck: boolean;
+  tier: "none" | "light_medium_12v_24v" | "heavy_24v" | "heavy_n150";
+  matchedKeyword: string | null;
+  explicitVoltage: "12V" | "24V" | null;
+}
+
+/**
+ * Detector determinista V3.6 de camiones de carga ligeros y pesados (Serie N / Pesados):
+ * Cubre NLR, NPR, NHR, NKR, NQR, FTR, FVR, N150, Hino, Serie 300/500, JMC camión,
+ * Sinotruk/Howo, JAC camión/HFC y Foton camión/Aumark.
+ * Bloquea estrictamente cotizaciones de baterías compactas de auto (42Ah–62Ah).
+ */
+export function detectCargoTruckBatterySpec(
+  rawText: string,
+  vehicleLabel?: string | null
+): CargoTruckBatterySpec {
+  const combinedRaw = `${String(vehicleLabel || "")} ${String(rawText || "")}`
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+  if (!combinedRaw.trim()) {
+    return { isCargoTruck: false, tier: "none", matchedKeyword: null, explicitVoltage: null };
+  }
+
+  if (
+    /\b(motocicleta|mototaxi|shineray|daytona|tuko|igm|pulsar|cb\s*190|bajaj)\b/.test(combinedRaw) &&
+    !/\b(nlr|npr|nhr|nkr|ftr|n150|hino|sinotruk|camion)\b/.test(combinedRaw)
+  ) {
+    return { isCargoTruck: false, tier: "none", matchedKeyword: null, explicitVoltage: null };
+  }
+
+  const sanitized = combinedRaw
+    .replace(/\b(?:tank|haval|chrysler)\s*300\b/g, " suv_compact ")
+    .replace(/\bfiat\s*500\b/g, " auto_compact ")
+    .replace(/\$\s*(?:300|500)\b/g, " price_num ")
+    .replace(/\b(?:300|500)\s*(?:ml|cc|gr|g|km|millas?|usd|dolares?|litros?|l|rpm)\b/g, " measure_num ");
+
+  const explicitVoltage: "12V" | "24V" | null = /\b24\s*v(?:oltios?)?\b|\b2\s+baterias\s+en\s+serie\b/.test(sanitized)
+    ? "24V"
+    : /\b12\s*v(?:oltios?)?\b|\b(?:una|1)\s+sola\s+bateria\b/.test(sanitized)
+    ? "12V"
+    : null;
+
+  const n150Match = sanitized.match(/\b(n[-\s]?150|160\s*(?:ah|ap|amp|amperios?))\b/);
+  if (n150Match) {
+    return {
+      isCargoTruck: true,
+      tier: "heavy_n150",
+      matchedKeyword: n150Match[1],
+      explicitVoltage,
+    };
+  }
+
+  const heavy24Match =
+    sanitized.match(
+      /\b(sinotruk|howo|hino|dutro|ftr|fvr|frr|fvz|npr|nkr|canter|volqueta|tracto(?:camion|mula)?|cabezal)\b/
+    ) ||
+    sanitized.match(
+      /\b((?:hino|serie|camion(?:cito)?|furgon)\s*(?:de\s*)?(?:300|500|700)|(?:300|500)\s*(?:hino|dutro|camion(?:cito)?))\b/
+    ) ||
+    (/\b(camion(?:cito)?|furgon|carga\s+pesada|serie)\b/.test(sanitized)
+      ? sanitized.match(/\b(300|500)\b/)
+      : null);
+
+  if (heavy24Match) {
+    return {
+      isCargoTruck: true,
+      tier: "heavy_24v",
+      matchedKeyword: heavy24Match[1],
+      explicitVoltage,
+    };
+  }
+
+  const lightMediumMatch =
+    sanitized.match(/\b(nlr|nhr|nqr)\b/) ||
+    sanitized.match(
+      /\b(jmc\s*(?:camion(?:cito)?|furgon|carrying|conquer|n\d{3})|camion(?:cito)?\s*jmc)\b/
+    ) ||
+    sanitized.match(
+      /\b(jac\s*(?:camion(?:cito)?|furgon|hfc|10\d{2}|11\d{2})|camion(?:cito)?\s*jac|hfc(?:\s*\d{3,4})?)\b/
+    ) ||
+    sanitized.match(
+      /\b(foton\s*(?:camion(?:cito)?|furgon|aumark|aurmark|forland)|camion(?:cito)?\s*foton|aumark|aurmark|forland)\b/
+    ) ||
+    sanitized.match(/\b(camion(?:cito)?(?:\s+de\s+carga|\s+liviano|\s+pesado)?|furgon\s+de\s+carga)\b/);
+
+  if (lightMediumMatch) {
+    return {
+      isCargoTruck: true,
+      tier: explicitVoltage === "24V" ? "heavy_24v" : "light_medium_12v_24v",
+      matchedKeyword: lightMediumMatch[1],
+      explicitVoltage,
+    };
+  }
+
+  if (explicitVoltage === "24V") {
+    return {
+      isCargoTruck: true,
+      tier: "heavy_24v",
+      matchedKeyword: "24v",
+      explicitVoltage: "24V",
+    };
+  }
+
+  return { isCargoTruck: false, tier: "none", matchedKeyword: null, explicitVoltage: null };
+}
 
 function resolveInStockSkuLocal(sku: string, stockMap?: Map<string, InventoryStockRow> | null): string {
   if (!stockMap) return sku;
@@ -275,10 +413,18 @@ const VEHICLE_PATTERNS: Array<{
   { rx: /\bpoer\b/i, label: "Great Wall Poer", defaultFuel: "diesel", defaultLiters: 5 },
   { rx: /\brich\s*6\b/i, label: "Dongfeng Rich 6", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bhino\s*fg\b|\bhino\s*j08c\b|\bbus\b/i, label: "Hino FG (J08C)", defaultFuel: "diesel", defaultLiters: 20 },
-  { rx: /\b(?:sinotruk\s*howo|howo)\b/i, label: "Sinotruk Howo 24V", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:sinotruk\s*howo|howo|sinotruk)\b/i, label: "Sinotruk Howo 24V", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:hino\s*(?:serie\s*)?500|serie\s*500|camion\s*500)\b/i, label: "Camión Hino Serie 500", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:hino\s*(?:serie\s*)?300|serie\s*300|camion\s*300)\b/i, label: "Camión Hino Serie 300", defaultFuel: "diesel", defaultLiters: 12 },
   { rx: /\bhino(?:\s*(?:gh|fvr|fm|fs|500|700|dutro))?\b/i, label: "Camión Hino 24V", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:chevrolet\s+|isuzu\s+|camion\s+)?(?:ftr|fvr|frr|fvz)\b/i, label: "Camión Isuzu FTR", defaultFuel: "diesel", defaultLiters: 20 },
+  { rx: /\b(?:chevrolet\s+|isuzu\s+|camion\s+)?(?:npr|nkr)\b/i, label: "Camión Chevrolet NPR/NKR", defaultFuel: "diesel", defaultLiters: 12 },
+  { rx: /\b(?:chevrolet\s+|isuzu\s+|camion\s+)?(?:nlr|nhr|nqr)\b/i, label: "Camión Chevrolet NLR/NHR", defaultFuel: "diesel", defaultLiters: 8 },
+  { rx: /\b(?:jmc\s+(?:camion(?:cito)?|furgon|carrying|conquer|n\d{3})|camion(?:cito)?\s+jmc)\b/i, label: "Camión JMC", defaultFuel: "diesel", defaultLiters: 8 },
+  { rx: /\b(?:jac\s+(?:camion(?:cito)?|furgon|hfc|10\d{2}|11\d{2})|camion(?:cito)?\s+jac|hfc(?:\s*\d{3,4})?)\b/i, label: "Camión JAC HFC", defaultFuel: "diesel", defaultLiters: 10 },
+  { rx: /\b(?:foton\s+(?:camion(?:cito)?|furgon|aumark|aurmark|forland)|camion(?:cito)?\s+foton|aumark|aurmark|forland)\b/i, label: "Camión Foton", defaultFuel: "diesel", defaultLiters: 10 },
   { rx: /\bvolqueta\b/i, label: "Volqueta 24V", defaultFuel: "diesel", defaultLiters: 20 },
-  { rx: /\bi[sz]u[sz]u\b/i, label: "Isuzu", defaultFuel: "diesel", defaultLiters: 7 },
+  { rx: /\bi[sz]u[sz]u\b/i, label: "Camión Isuzu", defaultFuel: "diesel", defaultLiters: 8 },
   { rx: /\bfrontier\b|\bnp\s*300\b/i, label: "Nissan Frontier", defaultFuel: null, defaultLiters: 7 },
   { rx: /\bl\s*200\b/i, label: "Mitsubishi L200", defaultFuel: "diesel", defaultLiters: 7 },
   { rx: /\bsportage\b/i, label: "Kia Sportage", defaultFuel: "gasolina", defaultLiters: 5 },
@@ -1398,7 +1544,12 @@ function extractEntitiesIntoState(
   }
 
   let explicitGroupInTurn: BatteryGroupCode | null = null;
-  if (/\b(?:31\s*shd|grupo\s*31|g\s*31)\b/i.test(low)) {
+  if (/\bn[-\s]?150\b/i.test(low)) {
+    explicitGroupInTurn = "G31_SHD";
+    state.battery_amp_requested = explicitAmpInTurn ?? 160;
+    state.battery_amp_updated_at_ms = nowMs;
+    state.wants_battery = true;
+  } else if (/\b(?:31\s*shd|grupo\s*31|g\s*31)\b/i.test(low)) {
     explicitGroupInTurn = "G31_SHD";
     state.battery_amp_requested = explicitAmpInTurn ?? 105;
     state.battery_amp_updated_at_ms = nowMs;
@@ -1562,6 +1713,30 @@ function extractEntitiesIntoState(
         state.battery_amp_updated_at_ms = null;
       }
       break;
+    }
+  }
+
+  // Candado V3.6 Camiones de Carga (Serie N / Pesados):
+  // Jamás permitir que un camión NLR/NPR/NHR/NKR/FTR/N150/Hino/300/500/JMC/Sinotruk/JAC/Foton
+  // retenga o reciba grupos compactos de automóvil (42Ah–62Ah: G42, N40, NS40, NS60).
+  const cargoSpecInState = detectCargoTruckBatterySpec(low, state.vehiculo_modelo);
+  if (cargoSpecInState.isCargoTruck) {
+    if (!state.vehiculo_modelo && cargoSpecInState.tier === "heavy_n150") {
+      state.vehiculo_modelo = "Camión Pesado (N150)";
+    } else if (!state.vehiculo_modelo && cargoSpecInState.matchedKeyword) {
+      state.vehiculo_modelo = `Camión ${cargoSpecInState.matchedKeyword.toUpperCase()}`;
+    }
+    if (
+      state.battery_group_code === "G42" ||
+      state.battery_group_code === "N40" ||
+      state.battery_group_code === "NS40" ||
+      state.battery_group_code === "NS60"
+    ) {
+      state.battery_group_code = cargoSpecInState.tier === "light_medium_12v_24v" ? "G27" : "G31_SHD";
+    }
+    if (typeof state.battery_amp_requested === "number" && state.battery_amp_requested <= 63) {
+      state.battery_amp_requested = cargoSpecInState.tier === "light_medium_12v_24v" ? 95 : 105;
+      state.battery_amp_updated_at_ms = nowMs;
     }
   }
 
@@ -2379,31 +2554,38 @@ export function runMiloHumanizerTurn(params: {
     const isPickupBat = /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
       vNormBat
     );
-    const isTruck24vSeries = /\b(24\s*v(?:oltios?)?|hino|dutro|gh|npr|nkr|fvr|canter|camion|volqueta|sinotruk|howo|tracto(?:camion|mula)?|cabezal)\b/.test(
-      `${vNormBat} ${low}`
-    );
-    const isTruckBat = isTruck24vSeries;
+    const cargoTruckSpec = detectCargoTruckBatterySpec(low, rawVeh);
+    const isCargoTruckN150 = cargoTruckSpec.tier === "heavy_n150";
+    const isCargoTruckLight12v24v = cargoTruckSpec.tier === "light_medium_12v_24v";
+    const isTruck24vSeries =
+      cargoTruckSpec.tier === "heavy_24v" && cargoTruckSpec.explicitVoltage !== "12V";
+    const isTruckBat = cargoTruckSpec.isCargoTruck;
     const isCode65Ah =
-      state.battery_group_code === "G65" ||
-      (state.battery_amp_requested === 65 && state.battery_group_code !== "G24" && state.battery_group_code !== "G66");
+      !isTruckBat &&
+      (state.battery_group_code === "G65" ||
+        (state.battery_amp_requested === 65 && state.battery_group_code !== "G24" && state.battery_group_code !== "G66"));
     const isGroup24Requested =
-      isPickupBat ||
-      state.battery_group_code === "G24" ||
-      (typeof state.battery_amp_requested === "number" &&
-        state.battery_amp_requested >= 64 &&
-        state.battery_amp_requested <= 75 &&
-        state.battery_group_code !== "G66" &&
-        !isCode65Ah) ||
-      /\bgrupo\s*24\b/i.test(low);
+      !isTruckBat &&
+      (isPickupBat ||
+        state.battery_group_code === "G24" ||
+        (typeof state.battery_amp_requested === "number" &&
+          state.battery_amp_requested >= 64 &&
+          state.battery_amp_requested <= 75 &&
+          state.battery_group_code !== "G66" &&
+          !isCode65Ah) ||
+        /\bgrupo\s*24\b/i.test(low));
     const isHighAmp100Plus =
+      isCargoTruckN150 ||
       state.battery_group_code === "G31_SHD" ||
       state.battery_group_code === "N100" ||
       (typeof state.battery_amp_requested === "number" && state.battery_amp_requested >= 100);
-    const isCodeN40 = state.battery_group_code === "N40" || state.battery_group_code === "NS40";
-    const isCodeNS60 = state.battery_group_code === "NS60";
-    const isCode66Ah = state.battery_group_code === "G66" || state.battery_amp_requested === 66;
+    const isCodeN40 = !isTruckBat && (state.battery_group_code === "N40" || state.battery_group_code === "NS40");
+    const isCodeNS60 = !isTruckBat && state.battery_group_code === "NS60";
+    const isCode66Ah = !isTruckBat && (state.battery_group_code === "G66" || state.battery_amp_requested === 66);
 
-    const rawEcSku = isHighAmp100Plus
+    const rawEcSku = isCargoTruckN150
+      ? "030N150-SHD"
+      : isHighAmp100Plus
       ? state.battery_group_code === "N100"
         ? "030N100-SHD-I"
         : "03031-SHD"
@@ -2420,7 +2602,9 @@ export function runMiloHumanizerTurn(params: {
       : isGroup24Requested
       ? "03024-HP-I"
       : "03042-HP";
-    const rawBoSku = isHighAmp100Plus
+    const rawBoSku = isCargoTruckN150
+      ? "03031-SHD"
+      : isHighAmp100Plus
       ? "030N100-SHD-I"
       : isCodeN40
       ? "02742HPIS4"
@@ -2428,6 +2612,8 @@ export function runMiloHumanizerTurn(params: {
       ? "02742HPIS4"
       : isCode65Ah || isCode66Ah
       ? "02724HPS4"
+      : isCargoTruckLight12v24v
+      ? "03031-SHD"
       : isTruckBat || state.battery_group_code === "G27"
       ? "02727HPS4"
       : isGroup24Requested
@@ -2435,8 +2621,9 @@ export function runMiloHumanizerTurn(params: {
       : "02742HPIS4";
     const ecSku = resolveInStockSkuLocal(rawEcSku, params.stockMap);
     const boSku = resolveInStockSkuLocal(rawBoSku, params.stockMap);
-    const ecRow = skuMap.get(ecSku) || skuMap.get("03042-HP");
-    const boRow = skuMap.get(boSku) || skuMap.get("02742HPIS4");
+    const fallbackHeavyRow = skuMap.get("03027-HP") || skuMap.get("03031-SHD");
+    const ecRow = skuMap.get(ecSku) || (isTruckBat ? fallbackHeavyRow : skuMap.get("03042-HP"));
+    const boRow = skuMap.get(boSku) || (isTruckBat ? skuMap.get("03031-SHD") || skuMap.get("02727HPS4") : skuMap.get("02742HPIS4"));
 
     const calcExactBattery = (row: CatalogPricingRow | undefined, isBosch: boolean) => {
       if (!row) return null;
@@ -2464,7 +2651,10 @@ export function runMiloHumanizerTurn(params: {
     };
 
     const ecCalc = calcExactBattery(ecRow, false);
-    const boCalc = calcExactBattery(boRow, boSku !== "030N100-SHD-I");
+    const boCalc = calcExactBattery(
+      boRow,
+      boSku !== "030N100-SHD-I" && boSku !== "03031-SHD" && boSku !== "030N150-SHD"
+    );
     const qtyBat = Math.max(1, state.battery_qty ?? 1);
     skusUsed = (state.battery_brand === "bosch" ? [boCalc?.sku, ecCalc?.sku] : [ecCalc?.sku, boCalc?.sku]).filter(
       (s): s is string => Boolean(s)
@@ -2499,8 +2689,54 @@ export function runMiloHumanizerTurn(params: {
     const asksBatteryFor35 =
       /\bbater[ií]as?\s+(?:de\s+|a\s+)?\$?\s*35\b|\b(?:una|1)\s+de\s+\$?\s*35\b/i.test(low);
 
-    // Equivalencias directas para camiones 24V (`2 x 03031-SHD` en serie) y códigos técnicos (`>=100Ah`, `N40/NS40`, `NS60`, `66Ah/66Ap C4`)
-    if (isTruck24vSeries) {
+    // Equivalencias directas para camiones N150, camiones ligeros/medianos Serie N (12V vs 24V x2) y camiones pesados 24V (`2 x 03031-SHD`)
+    if (isCargoTruckN150) {
+      const n150Calc = calcExactBattery(skuMap.get("030N150-SHD"), false) || ecCalc;
+      const shd31Calc = calcExactBattery(skuMap.get("03031-SHD"), false);
+      if (n150Calc) {
+        const isExplicit24 = cargoTruckSpec.explicitVoltage === "24V" || (state.battery_qty ?? 1) >= 2;
+        const qtyN150 = isExplicit24 ? Math.max(2, state.battery_qty ?? 2) : 1;
+        state.battery_qty = qtyN150;
+        state.battery_group_code = "G31_SHD";
+        skusUsed = shd31Calc ? ["030N150-SHD", "03031-SHD"] : ["030N150-SHD"];
+        const useNoTrade = state.battery_trade_in === false || (isNational && !isPedernales);
+        const unitP = useNoTrade ? n150Calc.sinUsada : n150Calc.conUsada;
+        const unitBase = useNoTrade ? n150Calc.sinUsadaBase : n150Calc.conUsadaBase;
+        state.quoted_total_usd = priceWithPolicy(
+          Number(((Math.round(unitBase * 100) * qtyN150) / 100).toFixed(2)),
+          isNational,
+          isPedernales
+        ).finalUsd;
+        const shd31Bit = shd31Calc
+          ? ` (o 31 SHD 105Ah $${(useNoTrade ? shd31Calc.sinUsada : shd31Calc.conUsada).toFixed(2)} c/u)`
+          : "";
+        const modeTxt = isNational && !isPedernales ? "con envío gratis nacional" : "(con usada en Pedernales)";
+        rawBubble = isExplicit24
+          ? `Para ${veh} (24V serie) tenemos ${qtyN150} x Ecuador N150 SHD 160Ah en $${state.quoted_total_usd.toFixed(2)} el par c/IVA ($${unitP.toFixed(2)} c/u)${shd31Bit} ${modeTxt}. ¿Para qué ciudad las necesitas?`
+          : `Para carga pesada N150 tenemos Ecuador N150 SHD 160Ah en $${unitP.toFixed(2)} c/IVA c/u${shd31Bit} ${modeTxt}. ¿Tu camión trabaja a 12V (1 batería) o 24V (2 en serie) y en qué ciudad estás?`;
+      }
+    } else if (isCargoTruckLight12v24v || (cargoTruckSpec.tier === "heavy_24v" && cargoTruckSpec.explicitVoltage === "12V")) {
+      const ec27Calc = calcExactBattery(skuMap.get("03027-HP"), false) || ecCalc;
+      const shd31Calc = calcExactBattery(skuMap.get("03031-SHD"), false) || boCalc;
+      const bo27Calc = state.battery_brand === "bosch" ? calcExactBattery(skuMap.get("02727HPS4"), true) : null;
+      if (ec27Calc && shd31Calc) {
+        state.battery_group_code = "G27";
+        skusUsed = bo27Calc ? ["02727HPS4", "03027-HP", "03031-SHD"] : ["03027-HP", "03031-SHD"];
+        const useNoTrade = state.battery_trade_in === false || (isNational && !isPedernales);
+        const p27 = useNoTrade ? (bo27Calc ? bo27Calc.sinUsada : ec27Calc.sinUsada) : (bo27Calc ? bo27Calc.conUsada : ec27Calc.conUsada);
+        const p31 = useNoTrade ? shd31Calc.sinUsada : shd31Calc.conUsada;
+        const lbl27 = bo27Calc ? "Bosch S4 27 HP 88Ah" : "Ecuador 27 HP 95Ah";
+        state.quoted_total_usd = p27;
+        const modeTxt = isNational && !isPedernales ? "con envío gratis" : "(con usada en Pedernales)";
+        const voltAsk =
+          cargoTruckSpec.explicitVoltage === "12V"
+            ? state.ciudad_entrega
+              ? `¿Separamos la 27 HP o la 31 SHD 105Ah para ${state.ciudad_entrega}?`
+              : "¿Para qué ciudad la necesitas o retiras en Pedernales?"
+            : "¿Tu camión usa sistema 12V (1 batería) o 24V (2 baterías en serie)?";
+        rawBubble = `Para ${veh} va línea pesada: ${lbl27} $${p27.toFixed(2)} o Ecuador 31 SHD 105Ah $${p31.toFixed(2)} c/IVA c/u ${modeTxt}. ${voltAsk}`;
+      }
+    } else if (isTruck24vSeries) {
       const shd31 = calcExactBattery(skuMap.get("03031-SHD"), false) || ecCalc;
       if (shd31) {
         const qty24v = (state.battery_qty ?? 1) >= 2 ? (state.battery_qty ?? 2) : 2;
@@ -2646,6 +2882,12 @@ export function runMiloHumanizerTurn(params: {
       const pBoMin = priceWithPolicy(112.34, isNational, isPedernales).finalUsd;
       rawBubble =
         `Baterías Ecuador HP desde $${pEcMin.toFixed(2)} y Bosch S4 HP desde $${pBoMin.toFixed(2)} c/IVA, ${batServiceNote}. ¿Para qué modelo y año la buscas?`;
+    }
+    if (isTruckBat) {
+      skusUsed = skusUsed.filter((s) => !isCompactCarBatterySkuBlockedForTruck(s));
+      if (skusUsed.length === 0) {
+        skusUsed = isCargoTruckN150 ? ["030N150-SHD", "03031-SHD"] : ["03031-SHD", "03027-HP"];
+      }
     }
     }
   }

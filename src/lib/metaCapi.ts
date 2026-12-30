@@ -26,8 +26,9 @@ export type CapiEventName = "Lead" | "Contact" | "QualifiedLead" | "Purchase";
 export type CapiCloseStatus = "OPEN" | "ESCALATED_UNCONFIRMED" | "CLOSED_PAID";
 
 export interface CapiInboundInput {
-  /** wa_id del remitente (dígitos con código de país). */
-  from: string;
+  /** wa_id del remitente (dígitos con código de país). Acepta `from` o alias `phone`. */
+  from?: string;
+  phone?: string | null;
   /** ID del mensaje WhatsApp (wamid…). */
   messageId?: string | null;
   /** Timestamp Unix (segundos) del mensaje según el webhook. */
@@ -83,9 +84,16 @@ export interface CapiSendResult {
   graphVersion: string;
   status?: number;
   error?: string;
+  fbtraceId?: string | null;
+  eventsReceived?: number | null;
+  rawResponse?: Record<string, unknown> | string | null;
 }
 
 const sha256 = (v: string) => createHash("sha256").update(v, "utf8").digest("hex");
+
+function resolveInputPhone(input: { from?: string | null; phone?: string | null }): string {
+  return String(input.from || input.phone || "");
+}
 
 export function normalizePhoneDigits(phone: string): string {
   return (phone || "").replace(/\D/g, "");
@@ -129,12 +137,12 @@ export function buildCapiEventId(input: CapiInboundInput, eventTimeSec: number):
   const clid = (input.ctwaClid || "").trim();
   if (clid) return `lp_lead_${sha256(`ctwa:${clid}`).slice(0, 24)}`;
   const day = new Date(eventTimeSec * 1000).toISOString().slice(0, 10);
-  return `lp_contact_${sha256(`wa:${normalizePhoneDigits(input.from)}|${day}`).slice(0, 24)}`;
+  return `lp_contact_${sha256(`wa:${normalizePhoneDigits(resolveInputPhone(input))}|${day}`).slice(0, 24)}`;
 }
 
 export function buildLifecycleEventId(input: CapiLifecycleInput, eventTimeSec: number): string {
   const clid = (input.ctwaClid || "").trim();
-  const ident = clid || `wa:${normalizePhoneDigits(input.from)}`;
+  const ident = clid || `wa:${normalizePhoneDigits(resolveInputPhone(input))}`;
   const day = new Date(eventTimeSec * 1000).toISOString().slice(0, 10);
   const valKey = typeof input.valueUsd === "number" && Number.isFinite(input.valueUsd) ? input.valueUsd.toFixed(2) : "0.00";
   const prefix = input.eventName === "Purchase" ? "lp_purchase" : "lp_qlead";
@@ -150,7 +158,7 @@ export function buildCapiPayload(
   const eventName = classifyCapiEvent(input);
   const eventTime = resolveEventTime(input.timestamp, nowSec);
   const clid = (input.ctwaClid || "").trim();
-  const ph = hashPhone(input.from);
+  const ph = hashPhone(resolveInputPhone(input));
 
   const ev: CapiEvent = {
     event_name: eventName,
@@ -186,7 +194,7 @@ export function buildLifecycleCapiPayload(
 ): CapiPayload {
   const eventTime = resolveEventTime(input.timestamp, nowSec);
   const clid = (input.ctwaClid || "").trim();
-  const ph = hashPhone(input.from);
+  const ph = hashPhone(resolveInputPhone(input));
   const waba = (input.wabaId || env.WHATSAPP_WABA_ID || DEFAULT_CAPI_WABA_ID).trim();
   const pageId = (input.pageId || env.META_PAGE_ID || DEFAULT_CAPI_PAGE_ID).trim();
 
@@ -249,11 +257,53 @@ async function postCapiPayload(
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) {
-      const txt = (await res.text().catch(() => "")).slice(0, 200);
-      return { ok: false, dryRun: false, status: res.status, error: txt, ...base };
+    const rawTxt = await res.text().catch(() => "");
+    let parsedJson: Record<string, unknown> | null = null;
+    if (rawTxt) {
+      try {
+        const j = JSON.parse(rawTxt);
+        if (j && typeof j === "object") parsedJson = j as Record<string, unknown>;
+      } catch {
+        parsedJson = null;
+      }
     }
-    return { ok: true, dryRun: false, status: res.status, ...base };
+    const headerTrace =
+      typeof res.headers?.get === "function"
+        ? res.headers.get("x-fb-trace-id") || res.headers.get("facebook-api-version") || null
+        : null;
+    const errObj =
+      parsedJson && typeof parsedJson.error === "object" && parsedJson.error !== null
+        ? (parsedJson.error as Record<string, unknown>)
+        : null;
+    const fbtraceId =
+      (typeof parsedJson?.fbtrace_id === "string" && parsedJson.fbtrace_id) ||
+      (typeof errObj?.fbtrace_id === "string" && errObj.fbtrace_id) ||
+      headerTrace ||
+      null;
+    const eventsReceived =
+      typeof parsedJson?.events_received === "number" ? parsedJson.events_received : null;
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        dryRun: false,
+        status: res.status,
+        error: rawTxt.slice(0, 200),
+        fbtraceId,
+        eventsReceived,
+        rawResponse: parsedJson ?? rawTxt.slice(0, 200),
+        ...base,
+      };
+    }
+    return {
+      ok: true,
+      dryRun: false,
+      status: res.status,
+      fbtraceId,
+      eventsReceived,
+      rawResponse: parsedJson ?? (rawTxt ? rawTxt.slice(0, 200) : null),
+      ...base,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -272,7 +322,7 @@ export async function sendWhatsAppCapiEvent(
   const payload = buildCapiPayload(input, env);
   const ev = payload.data[0];
   const version = (env.META_GRAPH_VERSION || DEFAULT_CAPI_GRAPH_VERSION).trim();
-  if (!normalizePhoneDigits(input.from) && !ev.user_data.ctwa_clid) {
+  if (!normalizePhoneDigits(resolveInputPhone(input)) && !ev.user_data.ctwa_clid) {
     return { ok: false, dryRun: true, skipped: "no_user_data", eventId: ev.event_id, eventName: ev.event_name, graphVersion: version };
   }
   return postCapiPayload(payload, env, fetchImpl);
@@ -289,7 +339,7 @@ export async function sendLifecycleCapiEvent(
   const version = (env.META_GRAPH_VERSION || DEFAULT_CAPI_GRAPH_VERSION).trim();
   const base = { eventId: ev.event_id, eventName: ev.event_name, graphVersion: version };
 
-  if (!normalizePhoneDigits(input.from) && !ev.user_data.ctwa_clid) {
+  if (!normalizePhoneDigits(resolveInputPhone(input)) && !ev.user_data.ctwa_clid) {
     return { ok: false, dryRun: true, skipped: "no_user_data", ...base };
   }
 

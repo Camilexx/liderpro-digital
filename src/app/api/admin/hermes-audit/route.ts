@@ -111,8 +111,11 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_5",
+          version: "MILO_V3_6",
           includesV34Vision: true,
+          includesV36MostradorCapiPurchase: true,
+          includesV36HeavyTruckBatteryGuard: true,
+          includesV36ManualCohortShield: true,
           visionEngine,
           audioEngine,
           counterBridge: {

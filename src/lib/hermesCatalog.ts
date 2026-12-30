@@ -400,7 +400,12 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
   { make: "Chevrolet", modelKeyword: "Aveo", regex: /\baveo\b/i, defaultFuel: "gasolina" },
   { make: "Chevrolet", modelKeyword: "Tracker", regex: /\b(tracker|cruze|orlando)\b/i, defaultFuel: "gasolina" },
   { make: "Chevrolet", modelKeyword: "Onix", regex: /\b(onix|prisma)\b/i, defaultFuel: "gasolina" },
-  { make: "Chevrolet", modelKeyword: "Camiones Isuzu", regex: /\b(nhr|npr|nqr|ftr|fvr|isuzu)\b/i, defaultFuel: "diésel" },
+  {
+    make: "Chevrolet",
+    modelKeyword: "Camiones Isuzu",
+    regex: /\b(nlr|nhr|nkr|npr|nqr|ftr|fvr|frr|fvz|isuzu)\b/i,
+    defaultFuel: "diésel",
+  },
   { make: "Toyota", modelKeyword: "Hilux", regex: /\bhi[-\s]?lux\b/i },
   { make: "Toyota", modelKeyword: "Fortuner", regex: /\bfortuner\b/i },
   { make: "Toyota", modelKeyword: "Yaris", regex: /\byaris\b/i, defaultFuel: "gasolina" },
@@ -417,9 +422,14 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
   { make: "Great Wall / Haval", modelKeyword: "Poer", regex: /\bpoer\b/i, defaultFuel: "diésel" },
   { make: "Great Wall / Haval", modelKeyword: "Haval", regex: /\b(haval|tank\s*300)\b/i },
   { make: "JAC", modelKeyword: "S2", regex: /\bjac\s*s2\b/i, defaultFuel: "gasolina" },
+  {
+    make: "JAC",
+    modelKeyword: "Camiones HFC",
+    regex: /\b(hfc|jac\s+camion(?:cito)?|camion(?:cito)?\s+jac|jac\s+10\d{2}|jac\s+11\d{2})\b/i,
+    defaultFuel: "diésel",
+  },
   { make: "JAC", modelKeyword: "T6", regex: /\bjac\s*t6|\bt6\b/i },
   { make: "JAC", modelKeyword: "T8", regex: /\b(t8|t9)\b/i, defaultFuel: "diésel" },
-  { make: "JAC", modelKeyword: "Camiones HFC", regex: /\bhfc\b/i, defaultFuel: "diésel" },
   { make: "Nissan", modelKeyword: "Frontier", regex: /\b(frontier|np300|navara)\b/i },
   { make: "Nissan", modelKeyword: "X-Trail", regex: /\b(x[-\s]?trail|qashqai)\b/i, defaultFuel: "gasolina" },
   { make: "Nissan", modelKeyword: "Versa", regex: /\b(versa|sentra|tiida)\b/i, defaultFuel: "gasolina" },
@@ -445,8 +455,30 @@ const VEHICLE_ALIAS_RULES: VehicleAliasRule[] = [
     defaultFuel: "gasolina",
   },
   { make: "Dongfeng / Chery / Jetour", modelKeyword: "Tiggo 2", regex: /\b(tiggo\s*2|x70)\b/i, defaultFuel: "gasolina" },
-  { make: "Hino", modelKeyword: "Dutro", regex: /\b(hino|dutro|serie\s*300)\b/i, defaultFuel: "diésel" },
-  { make: "Hino", modelKeyword: "Serie 500", regex: /\b(serie\s*500)\b/i, defaultFuel: "diésel" },
+  {
+    make: "Hino",
+    modelKeyword: "Serie 500",
+    regex: /\b(hino\s*(?:serie\s*)?500|serie\s*500|camion\s*500)\b/i,
+    defaultFuel: "diésel",
+  },
+  {
+    make: "Hino",
+    modelKeyword: "Dutro",
+    regex: /\b(hino|dutro|serie\s*300|camion\s*300)\b/i,
+    defaultFuel: "diésel",
+  },
+  {
+    make: "Hino",
+    modelKeyword: "Serie 500",
+    regex: /\b(sinotruk|howo|n[-\s]?150)\b/i,
+    defaultFuel: "diésel",
+  },
+  {
+    make: "Chevrolet",
+    modelKeyword: "Camiones Isuzu",
+    regex: /\b(jmc\s+camion(?:cito)?|camion(?:cito)?\s+jmc|jmc\s+carrying|jmc\s+conquer|foton\s+camion(?:cito)?|camion(?:cito)?\s+foton|foton\s+aur?mark|aur?mark|forland)\b/i,
+    defaultFuel: "diésel",
+  },
   { make: "Motos Multimarca", modelKeyword: "Pulsar", regex: /\bpulsar\b/i, defaultFuel: "moto" },
   { make: "Motos Multimarca", modelKeyword: "Shineray", regex: /\b(shineray|daytona|tuko|igm|mototaxi)\b/i, defaultFuel: "moto" },
   { make: "Motos Multimarca", modelKeyword: "Honda", regex: /\b(cb190|wave|cg125|fz16|ybr|moto|motocicleta|150\s*cc|200\s*cc)\b/i, defaultFuel: "moto" },
@@ -485,7 +517,11 @@ export function resolveDbEntryForProfile(profile: VehicleProfile | null): { make
   return null;
 }
 
-import { normalizeVoiceAsrArtifacts } from "@/lib/miloHumanizerV2";
+import {
+  detectCargoTruckBatterySpec,
+  isCompactCarBatterySkuBlockedForTruck,
+  normalizeVoiceAsrArtifacts,
+} from "@/lib/miloHumanizerV2";
 
 export function extractVehicleFromText(text: string): {
   profile: VehicleProfile | null;
@@ -828,11 +864,14 @@ function classifyBatterySegment(
   customerType: CustomerType,
   norm: string
 ): BatterySegment {
-  const combined = normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`);
+  const vehLabel = formatVehicleLabel(vehicle);
+  const combined = normalizeText(`${vehLabel} ${norm}`);
+  const cargoSpec = detectCargoTruckBatterySpec(norm, vehLabel);
 
   if (
+    cargoSpec.isCargoTruck ||
     customerType === "camaronera" ||
-    /\b(hino|dutro|serie\s*300|serie\s*500|nhr|npr|nqr|ftr|fvr|hfc|camion|furgon|camaronera|maquinaria|caterpillar|cummins|perkins|yanmar|bomba|grupo\s*31|n100|n150|4d|8d)\b/.test(
+    /\b(hino|dutro|serie\s*300|serie\s*500|nlr|nhr|nkr|npr|nqr|ftr|fvr|hfc|sinotruk|howo|camion|furgon|camaronera|maquinaria|caterpillar|cummins|perkins|yanmar|bomba|grupo\s*31|n100|n150|4d|8d)\b/.test(
       combined
     )
   ) {
@@ -858,7 +897,8 @@ export function pickMaxTwoBatteries(
   customerType: CustomerType,
   norm: string
 ): QuoteOption[] {
-  const combinedCheck = normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`);
+  const vehLabel = formatVehicleLabel(vehicle);
+  const combinedCheck = normalizeText(`${vehLabel} ${norm}`);
   if (
     vehicle?.fuel === "moto" ||
     /\b(moto|motocicleta|mototaxi|tuko|shineray|daytona|igm|ranger\s*150|150\s*cc|200\s*cc)\b/.test(combinedCheck)
@@ -867,14 +907,20 @@ export function pickMaxTwoBatteries(
     return [];
   }
   const isPedernales = !city || normalizeText(city) === "pedernales";
+  const cargoSpec = detectCargoTruckBatterySpec(norm, vehLabel);
   const segment = classifyBatterySegment(vehicle, customerType, norm);
 
   let candidateSkus: string[] = [];
 
   if (segment === "heavy_commercial") {
-    candidateSkus = /\b(n150|160\s*amp|8d|4d)\b/.test(norm)
-      ? ["030N150-SHD", "030N100-SHD-I"]
-      : ["03031-SHD", "030N100-SHD-I"];
+    if (cargoSpec.tier === "heavy_n150" || /\b(n[-\s]?150|160\s*amp|8d|4d)\b/.test(norm)) {
+      candidateSkus = ["030N150-SHD", "03031-SHD"];
+    } else if (cargoSpec.tier === "light_medium_12v_24v") {
+      // Camiones ligeros/medianos Serie N (NLR/NHR/NQR) y JMC/JAC/Foton: priorizar 27-HP (95Ah) + 31-SHD (105Ah)
+      candidateSkus = ["03027-HP", "03031-SHD"];
+    } else {
+      candidateSkus = ["03031-SHD", "030N100-SHD-I"];
+    }
   } else if (segment === "pickup_4x4_diesel_large_suv") {
     const wantsGroup24Hp = /\bgrupo\s*24\b|\b24\s*hp\b/.test(norm);
     candidateSkus = wantsGroup24Hp ? ["03024-HP-I", "02727HPIS4"] : ["03027-HP", "02727HPS4"];
@@ -899,12 +945,23 @@ export function pickMaxTwoBatteries(
     }
   }
 
+  if (cargoSpec.isCargoTruck || segment === "heavy_commercial") {
+    candidateSkus = candidateSkus.filter((s) => !isCompactCarBatterySkuBlockedForTruck(s));
+    if (candidateSkus.length === 0) {
+      candidateSkus = ["03027-HP", "03031-SHD"];
+    }
+  }
+
   return candidateSkus
     .slice(0, 2)
     .map((sku, idx): QuoteOption | null =>
       buildSingleItemQuoteOption(
         getCatalogItemBySku(sku),
-        idx === 0 ? "Opción 1 (Baterías Ecuador)" : "Opción 2 (Bosch)",
+        idx === 0
+          ? "Opción 1 (Baterías Ecuador)"
+          : sku.startsWith("030")
+          ? "Opción 2 (Baterías Ecuador Trabajo Pesado)"
+          : "Opción 2 (Bosch)",
         false,
         isPedernales
       )

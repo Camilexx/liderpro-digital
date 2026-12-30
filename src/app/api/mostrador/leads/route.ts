@@ -55,6 +55,8 @@ export async function POST(req: NextRequest) {
     action?: "attended" | "sold";
     soldUsd?: number | null;
     operator?: string | null;
+    saleTimestampSec?: number | null;
+    silentTelegram?: boolean;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -75,6 +77,11 @@ export async function POST(req: NextRequest) {
       action: body.action === "sold" ? "sold" : "attended",
       soldUsd: typeof body.soldUsd === "number" && Number.isFinite(body.soldUsd) ? body.soldUsd : null,
       operator: (body.operator || "mostrador_pedernales").trim().slice(0, 60),
+      saleTimestampSec:
+        typeof body.saleTimestampSec === "number" && Number.isFinite(body.saleTimestampSec)
+          ? body.saleTimestampSec
+          : null,
+      silentTelegram: Boolean(body.silentTelegram),
     });
     return NextResponse.json({ ok: true, result: res }, { status: 200 });
   } catch (err) {

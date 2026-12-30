@@ -13,6 +13,7 @@ import {
   releaseExpiredInventoryReservations,
   resolveMaxPaidTemplatesPerDay,
   seedRecentLeadsShadowPreview,
+  shieldManualCohortAndScrubQueues,
 } from "@/lib/hermesDb";
 import {
   getGuayaquilTimeParts,
@@ -191,6 +192,9 @@ export async function POST(req: NextRequest) {
     let limitSessions = 60;
     let previewCount = 12;
     let advanceSameDayHotT3 = false;
+    let sessionIds: string[] = [];
+    let shieldDays = 45;
+    let shieldReason = "MANUAL_EXCEL_MOSTRADOR_30DIC_77";
     try {
       const body = (await req.json()) as {
         action?: string;
@@ -198,17 +202,33 @@ export async function POST(req: NextRequest) {
         limitSessions?: number;
         previewCount?: number;
         advanceSameDayHotT3?: boolean;
+        sessionIds?: string[];
+        shieldDays?: number;
+        reason?: string;
       };
       if (typeof body?.action === "string") action = body.action;
       if (typeof body?.lookbackDays === "number") lookbackDays = body.lookbackDays;
       if (typeof body?.limitSessions === "number") limitSessions = body.limitSessions;
       if (typeof body?.previewCount === "number") previewCount = body.previewCount;
       if (typeof body?.advanceSameDayHotT3 === "boolean") advanceSameDayHotT3 = body.advanceSameDayHotT3;
+      if (Array.isArray(body?.sessionIds)) sessionIds = body.sessionIds.map(String);
+      if (typeof body?.shieldDays === "number" && Number.isFinite(body.shieldDays)) shieldDays = body.shieldDays;
+      if (typeof body?.reason === "string" && body.reason.trim()) shieldReason = body.reason.trim();
     } catch {
       // Body opcional
     }
 
     const liveEnabled = isReactivationLiveDispatchEnabled();
+
+    if (action === "scrub_and_shield_sessions") {
+      const scrub = await shieldManualCohortAndScrubQueues({
+        sessionIds,
+        shieldDays,
+        reason: shieldReason,
+      });
+      const queueSummary = await getReactivationQueueSummary();
+      return NextResponse.json({ ok: true, action, scrub, queueSummary }, { status: 200 });
+    }
 
     if (action === "reconcile_pending_t2") {
       const reconciliation = await reconcilePendingTouch2Rows();

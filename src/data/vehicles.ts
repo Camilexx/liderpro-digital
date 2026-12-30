@@ -95,11 +95,11 @@ export const VEHICLE_DATABASE: VehicleMake[] = [
         }
       },
       {
-        model: "Camiones Isuzu-Chevrolet (NHR / NPR / NQR / FTR / FVR)",
+        model: "Camiones Isuzu-Chevrolet (NLR / NHR / NKR / NPR / NQR / FTR / FVR)",
         years: [2005, 2010, 2015, 2018, 2022, 2025],
-        engines: ["4JB1 2.8L Diésel", "4HG1 4.6L Diésel", "4HK1-TCN 5.2L Turbo Diésel", "6HK1-TCS 7.8L Turbo Diésel"],
+        engines: ["4JB1 2.8L Diésel", "4JJ1 3.0L Turbo Diésel", "4HG1 4.6L Diésel", "4HK1-TCN 5.2L Turbo Diésel", "6HK1-TCS 7.8L Turbo Diésel"],
         recommendedCategories: {
-          baterias: ["02724HPIS4", "02724HPS4", "02727HPIS4", "02727HPS4"],
+          baterias: ["03027-HP", "02727HPS4", "03031-SHD", "030N100-SHD-I", "030N150-SHD"],
           lubricantes: ["LP-LUR-006", "LP-LUR-007", "LP-LUR-008", "LP-LUR-009"],
           filtros: ["LP-FIL-009", "LP-FIL-010", "LP-FIL-016", "LP-FIL-017"],
           refrigerantes: ["LP-LUR-002", "LP-LUR-003", "LP-LUR-004", "LP-LUR-005"],

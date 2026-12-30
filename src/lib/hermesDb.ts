@@ -2079,6 +2079,15 @@ export function resolveEscalationStaffRecipients(): StaffEscalationRecipient[] {
   return rawList;
 }
 
+export function sanitizeWhatsAppTemplateParam(raw: unknown): string {
+  const cleaned = String(raw ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+  return cleaned || "-";
+}
+
 /**
  * Envía alerta WhatsApp a un número interno (V3.5 — Cero Agujero Negro 131047):
  *  1. Verifica en Postgres si el staff envió mensaje entrante en las últimas 23h.
@@ -2146,7 +2155,7 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
               type: "body",
               parameters: paramsList.map((p) => ({
                 type: "text",
-                text: String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180),
+                text: sanitizeWhatsAppTemplateParam(p),
               })),
             },
           ],
@@ -2175,7 +2184,7 @@ export async function sendWhatsAppStaffNotificationWith131047Fallback(
     modeLabel: "template_direct_window_closed" | "template_fallback_131047",
     priorMetaCode: number | null
   ): Promise<StaffDeliveryAttempt> => {
-    const clean3 = templateParams.map((p) => String(p || "-").replace(/\s+/g, " ").trim().slice(0, 180));
+    const clean3 = templateParams.map((p) => sanitizeWhatsAppTemplateParam(p));
     let tplRes = await sendTemplate(primaryTplName, clean3);
     let usedTpl = primaryTplName;
 
@@ -4386,6 +4395,52 @@ export async function expireStalePendingFollowups(
   }
   if (!dryRun && count > 0) persistFallbackStore(store);
   return count;
+}
+
+export async function scrubScheduledFollowupsByIds(
+  items: Array<{ id: number; status?: "CANCELLED" | "EXPIRED_STALE"; reason: string }>
+): Promise<{ updatedCount: number; remainingPending: Array<{ id: number; phoneOrSession: string; customerName: string | null; vehicleLabel: string | null; estimatedValueUsd: number; lastInboundAt: string }> }> {
+  let updatedCount = 0;
+  try {
+    const pool = await getPool();
+    if (pool) {
+      for (const item of items) {
+        const idNum = Math.floor(Number(item.id));
+        if (!Number.isFinite(idNum) || idNum <= 0) continue;
+        const targetStatus = item.status === "EXPIRED_STALE" ? "EXPIRED_STALE" : "CANCELLED";
+        const reasonClean = String(item.reason || "MANUAL_SCRUB_V35").slice(0, 120);
+        const res = await pool.query(
+          `UPDATE scheduled_followups
+              SET status = $2,
+                  dispatch_channel = $3,
+                  updated_at = NOW()
+            WHERE id = $1 AND status = 'PENDING'`,
+          [idNum, targetStatus, reasonClean]
+        );
+        updatedCount += res.rowCount ?? 0;
+      }
+      const rem = await pool.query<Record<string, unknown>>(
+        `SELECT id, phone_or_session, customer_name, vehicle_label, estimated_value_usd, last_inbound_at
+           FROM scheduled_followups
+          WHERE status = 'PENDING'
+          ORDER BY last_inbound_at DESC`
+      );
+      return {
+        updatedCount,
+        remainingPending: rem.rows.map((r) => ({
+          id: Number(r.id),
+          phoneOrSession: String(r.phone_or_session || ""),
+          customerName: typeof r.customer_name === "string" ? r.customer_name : null,
+          vehicleLabel: typeof r.vehicle_label === "string" ? r.vehicle_label : null,
+          estimatedValueUsd: Number(r.estimated_value_usd || 0),
+          lastInboundAt: r.last_inbound_at ? new Date(String(r.last_inbound_at)).toISOString() : "",
+        })),
+      };
+    }
+  } catch (err) {
+    console.warn("[HermesDB] scrubScheduledFollowupsByIds error:", err instanceof Error ? err.message : String(err));
+  }
+  return { updatedCount, remainingPending: [] };
 }
 
 /**

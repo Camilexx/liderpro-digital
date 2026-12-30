@@ -5,6 +5,7 @@ import {
   expireStalePendingFollowups,
   listDueScheduledFollowups,
   markScheduledFollowupDispatched,
+  scrubScheduledFollowupsByIds,
   sendTelegramAlert,
 } from "@/lib/hermesDb";
 import { escapeTelegramHtml } from "@/lib/miloB2bCloser";
@@ -218,4 +219,42 @@ export async function GET(req: NextRequest) {
   }
 
   return NextResponse.json(summary, { status: 200 });
+}
+
+/**
+ * POST /api/cron/maintenance-followups
+ * Depuración administrativa autenticada (Bearer CRON_SECRET / HERMES_ADMIN_KEY):
+ * expira filas PENDING > maxAgeHours como EXPIRED_STALE y cancela IDs puntuales (rescate manual / bugs pre-V3.5).
+ */
+export async function POST(req: NextRequest) {
+  if (!isAuthorizedCron(req)) {
+    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+  let body: {
+    expireStaleHours?: number;
+    cancellations?: Array<{ id: number; status?: "CANCELLED" | "EXPIRED_STALE"; reason: string }>;
+  } = {};
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    body = {};
+  }
+  const staleHours =
+    typeof body.expireStaleHours === "number" && Number.isFinite(body.expireStaleHours)
+      ? body.expireStaleHours
+      : 72;
+  const expiredStaleCount = await expireStalePendingFollowups(staleHours, new Date(), false);
+  const scrubRes = await scrubScheduledFollowupsByIds(
+    Array.isArray(body.cancellations) ? body.cancellations : []
+  );
+  return NextResponse.json(
+    {
+      ok: true,
+      expiredStaleCount,
+      cancelledExplicitCount: scrubRes.updatedCount,
+      remainingPendingCount: scrubRes.remainingPending.length,
+      remainingPending: scrubRes.remainingPending,
+    },
+    { status: 200 }
+  );
 }

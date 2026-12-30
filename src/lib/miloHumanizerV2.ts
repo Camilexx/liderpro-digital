@@ -19,6 +19,16 @@
 
 import type { AutomotiveVisionAnalysis } from "@/lib/miloVisionEngine";
 import type { InventoryStockRow } from "@/lib/inventoryStockCache";
+import {
+  ECUADOR_FLEET_FITMENT_2026,
+  evaluateBatteryPolarityGuard,
+  evaluateEvNoEngineOilGuard,
+  evaluateWetBeltStrict5w30Guard,
+  normalizeEcuadorVehicleJargon,
+  resolveEcuadorFleetVehicle,
+  type BatteryPolarityV37,
+  type FitmentMechanicalGuardV37,
+} from "../data/ecuadorFleetFitment2026.ts";
 
 const HUMANIZER_SKU_EQUIVALENTS: Record<string, string[]> = {
   "03042-HP": ["02742HPIS4", "42HPS4", "03065-HP", "03042-HP-I"],
@@ -88,8 +98,17 @@ export function detectCargoTruckBatterySpec(
   }
 
   if (
-    /\b(motocicleta|mototaxi|shineray|daytona|tuko|igm|pulsar|cb\s*190|bajaj)\b/.test(combinedRaw) &&
+    /\b(motocicleta|mototaxi|daytona|tuko|igm|pulsar|cb\s*190|bajaj)\b/.test(combinedRaw) &&
     !/\b(nlr|npr|nhr|nkr|ftr|n150|hino|sinotruk|camion)\b/.test(combinedRaw)
+  ) {
+    return { isCargoTruck: false, tier: "none", matchedKeyword: null, explicitVoltage: null };
+  }
+
+  // Utilitarios y minicamiones livianos a gasolina (1.0L-1.5L 12V: Camioncito Chery Q22/Karry/Practivan, DFSK K01/C37, Shineray X30/T30/T50, Changan Star) NO son camiones pesados diésel
+  if (
+    /\b(camioncito\s+chery|chery\s*(?:q22|karry|practivan|yoki)|practivan|dfsk\s*(?:k0[157]|c3[57])|changan\s*(?:star|md201|v[35])|shineray\s*(?:x30|t3[02]|t5[02]))\b/.test(
+      combinedRaw
+    )
   ) {
     return { isCargoTruck: false, tier: "none", matchedKeyword: null, explicitVoltage: null };
   }
@@ -118,7 +137,7 @@ export function detectCargoTruckBatterySpec(
 
   const heavy24Match =
     sanitized.match(
-      /\b(sinotruk|howo|hino|dutro|ftr|fvr|frr|fvz|npr|nkr|canter|volqueta|tracto(?:camion|mula)?|cabezal)\b/
+      /\b(sinotruk|howo|hino|dutro|ftr|fvr|frr|fvz|npr|nkr|canter|fuso|hd45|hd55|hd65|hd72|hd78|constellation|vw\s+delivery|volkswagen\s+delivery|atego|of[-\s]?1721|lo[-\s]?916|actros|volqueta|tracto(?:camion|mula)?|cabezal)\b/
     ) ||
     sanitized.match(
       /\b((?:hino|serie|camion(?:cito)?|furgon)\s*(?:de\s*)?(?:300|500|700)|(?:300|500)\s*(?:hino|dutro|camion(?:cito)?))\b/
@@ -290,6 +309,9 @@ export interface MiloHumanizerState {
   battery_amp_updated_at_ms?: number | null;
   battery_group_code?: BatteryGroupCode | null;
   battery_trade_in?: boolean | null;
+  battery_polarity?: BatteryPolarityV37 | null;
+  fitment_spec_id?: string | null;
+  fitment_guards?: FitmentMechanicalGuardV37[];
   qty_15w40: number;
   qty_10w40: number;
   order_lines: OrderLineSpec[];
@@ -504,6 +526,9 @@ export function createEmptyHumanizerState(
         : null,
     battery_group_code: initial?.battery_group_code ?? null,
     battery_trade_in: typeof initial?.battery_trade_in === "boolean" ? initial.battery_trade_in : null,
+    battery_polarity: initial?.battery_polarity ?? null,
+    fitment_spec_id: initial?.fitment_spec_id ?? null,
+    fitment_guards: Array.isArray(initial?.fitment_guards) ? [...initial.fitment_guards] : [],
     qty_15w40: Number(initial?.qty_15w40 || 0),
     qty_10w40: Number(initial?.qty_10w40 || 0),
     order_lines: Array.isArray(initial?.order_lines) ? [...initial.order_lines] : [],
@@ -572,7 +597,7 @@ export function normalizeVoiceAsrArtifacts(rawText: string): string {
         return `${map[digits] || digits} ${suffix}`;
       }
     );
-  return out;
+  return normalizeEcuadorVehicleJargon(out);
 }
 
 /**
@@ -1655,9 +1680,11 @@ function extractEntitiesIntoState(
     else if (/dexron\s*(?:iii|3|diii)\b/i.test(low)) state.atf_spec = "dexron_iii";
   }
 
-  // Dominio Moto 4T / Motocicletas (jamás mezclar con aceite ni baterías de auto/diésel)
+  // Dominio Moto 4T / Motocicletas (jamás mezclar con aceite ni baterías de auto/diésel; excluir furgonetas/SUVs 4 ruedas Shineray X30/T30/T50/G01/G03 y Ford Ranger)
+  const isFourWheelShineray = /\bshineray\s*(?:x30|x30l|t30|t32|t50|t52|g01|g03|furgoneta|van|minivan|camion(?:eta|cito)?)\b/i.test(low);
   if (
-    /\b(moto|motocicleta|mototaxi|tuko|igm|ranger\s*150|125\s*cc|150\s*cc|200\s*cc|250\s*cc|4\s*t|4\s*tiempos|4-?takt|jaso\s*ma|pulsar|cb\s*190|fz\s*\d*|gixxer|xr\s*150|xtz|shineray|daytona|bajaj)\b/i.test(
+    !isFourWheelShineray &&
+    /\b(moto|motocicleta|mototaxi|tricimoto|tuko|igm|ranger\s*(?:150|200)|125\s*cc|150\s*cc|200\s*cc|250\s*cc|4\s*t|4\s*tiempos|4-?takt|jaso\s*ma|pulsar|dominar\s*400|cb\s*190|fz\s*(?:16|25|\d+)|gixxer|gn\s*125|xr\s*(?:150|190)|xtz|shineray|daytona|bajaj)\b/i.test(
       low
     )
   ) {
@@ -1713,6 +1740,99 @@ function extractEntitiesIntoState(
         state.battery_amp_updated_at_ms = null;
       }
       break;
+    }
+  }
+
+  // Motor V3.7 — Resolución sobre las 400 fichas reales del parque automotor de Ecuador (65 marcas, 4 olas)
+  const fleetResInState = resolveEcuadorFleetVehicle(text, {
+    prevVehicleLabel: state.vehiculo_modelo,
+    prevFuel: state.tipo_motor_combustible,
+    prevYear: state.vehiculo_anio,
+    requestedViscosity: state.viscosidad,
+  });
+  if (fleetResInState.matchedSpec) {
+    const fSpec = fleetResInState.matchedSpec;
+    state.fitment_spec_id = fSpec.id;
+    state.fitment_guards = fleetResInState.activeGuards;
+    state.battery_polarity = fleetResInState.explicitInvertedPolarityRequested ? "INVERTIDO" : fSpec.batteryPolarity;
+
+    const preserveExactLegacyLabels = new Set([
+      "Great Wall Wingle 7",
+      "Toyota Corolla Cross",
+      "Toyota Prius",
+      "Chevrolet D-Max",
+      "Toyota Hilux",
+      "JAC S2",
+      "Suzuki Grand Vitara",
+    ]);
+    if (
+      !state.vehiculo_modelo ||
+      ["Chevrolet", "Kia", "Hyundai", "Suzuki", "Honda"].includes(state.vehiculo_modelo) ||
+      (!preserveExactLegacyLabels.has(state.vehiculo_modelo) && fleetResInState.canonicalLabel)
+    ) {
+      if (fSpec.id === "gwm-wingle-7-20d") {
+        state.vehiculo_modelo = "Great Wall Wingle 7";
+      } else if (fleetResInState.canonicalLabel) {
+        state.vehiculo_modelo = fleetResInState.canonicalLabel;
+      }
+    }
+
+    if (!fleetResInState.needsDisambiguation) {
+      if (fSpec.fuel === "moto_4t") {
+        state.product_domain = "moto_4t";
+        state.tipo_motor_combustible = "moto_4t";
+      } else if (!state.tipo_motor_combustible) {
+        if (fSpec.fuel === "diesel") {
+          state.tipo_motor_combustible = "diesel";
+        } else if (fSpec.fuel === "hibrido") {
+          state.tipo_motor_combustible = fSpec.make === "Toyota" || /\b0w-?20\b/i.test(low) ? "hibrido" : "gasolina";
+        } else if (fSpec.fuel === "gasolina" || fSpec.fuel === "phev") {
+          state.tipo_motor_combustible = "gasolina";
+        }
+      }
+
+      // Asignación determinista de litros de cárter cuando el usuario no dictó cantidad manual en el texto
+      if (!/\b(\d{1,2})\s*(?:litros?|lts?|cuartos?|qts?)\b|(?:dos|2)\s*galones/i.test(low)) {
+        if (
+          fSpec.crankcaseLiters >= 10 &&
+          ["camion_ligero", "camion_pesado", "bus", "agro_camaronera"].includes(fSpec.segment)
+        ) {
+          state.litros_totales = 20;
+          if (!state.wants_battery) {
+            state.wants_caneca = true;
+          }
+        } else if (fSpec.crankcaseLiters >= 8.0) {
+          state.litros_totales = Math.round(fSpec.crankcaseLiters);
+        } else if (fSpec.crankcaseLiters >= 5.3 && fSpec.fuel === "diesel") {
+          state.litros_totales = 7;
+        } else if (fSpec.crankcaseLiters >= 5.3 && fSpec.fuel !== "diesel") {
+          state.litros_totales = Math.round(fSpec.crankcaseLiters);
+        } else if (fSpec.crankcaseLiters >= 4.3) {
+          state.litros_totales = 5;
+        } else if (fSpec.crankcaseLiters > 0) {
+          state.litros_totales = 4;
+        }
+      }
+    }
+
+    // Purgar grupo 105Ah/N100 heredado de anuncio pesado si el cliente cambió a auto/SUV/van liviano
+    if (
+      (fSpec.segment === "auto" || fSpec.segment === "suv" || fSpec.segment === "van") &&
+      fSpec.fuel !== "diesel" &&
+      explicitGroupInTurn === null &&
+      explicitAmpInTurn === null &&
+      (state.battery_group_code === "G31_SHD" ||
+        state.battery_group_code === "N100" ||
+        (state.battery_amp_requested ?? 0) >= 100)
+    ) {
+      state.battery_group_code = null;
+      state.battery_amp_requested = null;
+      state.battery_amp_updated_at_ms = null;
+    }
+  } else if (fleetResInState.explicitInvertedPolarityRequested) {
+    state.battery_polarity = "INVERTIDO";
+    if (!state.fitment_guards?.includes("POLARITY_GUARD")) {
+      state.fitment_guards = [...(state.fitment_guards || []), "POLARITY_GUARD"];
     }
   }
 
@@ -2214,14 +2334,50 @@ export function runMiloHumanizerTurn(params: {
   }
   // 2D. Pivote honesto para aceite 2T / JASO FD / guadañas / motosierras (fuera de inventario actual — 0 loop ni 5W-40)
   else if (
-    /\b(aceite\s+2\s*t|\b2\s*t\b.*(?:jaso|guada[ñn]a|motosierra|husqvarna|stihl)|jaso\s*fd|guada[ñn]as?\s*2\s*tiempos|motosierra\s*2\s*t)\b/i.test(
+    /\b(aceite\s+2\s*t|\b2\s*t\b.*(?:jaso|guada[ñn]a|motosierra|husqvarna|stihl)|jaso\s*fd|guada[ñn]as?(?:\s*2\s*tiempos)?|motosierras?(?:\s*2\s*t)?|husqvarna|stihl)\b/i.test(
       low
     )
   ) {
     intentTag = "producto_sin_stock";
+    skusUsed = [];
+    state.quoted_total_usd = null;
     rawBubble =
-      "Con gusto te confirmo: por ahora no manejamos aceite 2T (JASO FD para guadañas o motosierras) en LíderPro. " +
+      "Con gusto te confirmo: por ahora no manejamos aceite 2T (JASO FD para guadañas o motosierras Husqvarna/Stihl) en LíderPro. " +
       "Sí tenemos stock completo de aceites MANNOL/Mobil para autos, camionetas 4x4, motos 4T y baterías HP. ¿Buscas repuesto para algún vehículo?";
+  }
+  // 2E. Guarda Dura V3.7 `EV_NO_ENGINE_OIL` (BYD Yuan Pro, Seagull, Dolphin, Tang EV, Omoda E5, Kia EV5/EV6, Kona EV, etc.)
+  else if (
+    (() => {
+      const evSpec = state.fitment_spec_id
+        ? ECUADOR_FLEET_FITMENT_2026.find((s) => s.id === state.fitment_spec_id) || null
+        : null;
+      return evaluateEvNoEngineOilGuard(evSpec, false).active;
+    })()
+  ) {
+    const evSpec = ECUADOR_FLEET_FITMENT_2026.find((s) => s.id === state.fitment_spec_id)!;
+    const evName = `${evSpec.make} ${evSpec.model}`.trim();
+    if (state.wants_battery) {
+      intentTag = "guarda_ev_bateria_auxiliar_12v";
+      const auxRow = skuMap.get("030N40-HP") || skuMap.get("03042-HP-I");
+      const auxBase = auxRow?.base_price_no_iva ?? 116.91;
+      const auxCon = Math.round((Math.round(auxBase * 100) * 65 * 115) / 10000) / 100;
+      const auxSin = priceWithPolicy(
+        Math.round((Math.round(auxBase * 100) * 70 * 115) / 10000) / 100,
+        isNational,
+        isPedernales
+      ).finalUsd;
+      skusUsed = auxRow ? [auxRow.sku] : [];
+      state.quoted_total_usd = isNational && !isPedernales ? auxSin : auxCon;
+      const pTxt = isNational && !isPedernales ? `$${auxSin.toFixed(2)} c/IVA con envío gratis` : `$${auxCon.toFixed(2)} c/IVA (con usada en Pedernales)`;
+      rawBubble =
+        `Tu ${evName} es 100% eléctrico: para su sistema auxiliar de 12V manejamos Baterías Ecuador HP compactas desde ${pTxt} (validando medida y borne exacto de tu batería auxiliar actual). ¿Me envías foto de la etiqueta de tu batería 12V para confirmarla?`;
+    } else {
+      intentTag = "guarda_ev_sin_aceite_motor";
+      skusUsed = [];
+      state.quoted_total_usd = null;
+      rawBubble =
+        `Tu ${evName} es 100% eléctrico (EV): no utiliza aceite ni filtro de motor. En LíderPro te ayudamos con su batería auxiliar de 12V (validando medida física) o estética interior MANNOL Cockpit Care. ¿Deseas revisar batería auxiliar 12V o cuidado interior?`;
+    }
   }
   // 3. Objeción de pago / contra entrega (tacto consultivo, cero cuenta bancaria prematura)
   else if (/(contra entrega|pago con tu entrega|depositar primero|c[oó]mo es el pago)/i.test(low)) {
@@ -2490,6 +2646,44 @@ export function runMiloHumanizerTurn(params: {
         ? `Para ${vehDual}: combo ${dualComboLabel} + filtro Advance sale $${dualComboUsd.toFixed(2)} c/IVA y la batería Ecuador ${dualAmp} $${dualBatSinUsada.toFixed(2)} c/IVA, ambos con envío gratis nacional (<48h). ¿A qué ciudad te los enviamos?`
         : `Para ${vehDual}: combo ${dualComboLabel} + filtro Advance sale $${dualComboUsd.toFixed(2)} c/IVA, y el chequeo de batería/alternador es gratis en local (Ecuador ${dualAmp} $${dualBatConUsada.toFixed(2)} con usada). ${LOCAL_COUNTER_RESERVATION_QUESTION}`;
   }
+  // 5E. Regla V3.7 de Desambiguación Inteligente de 1 Pregunta (Cero Adivinanza en Hilux, D-Max, Sportage, Tucson, BT-50, Frontier, Ranger, L200, Fortuner, Wingle)
+  else if (
+    (() => {
+      if (state.ad_tag && /^(AD-B06|AD-B13|AD-B12|AD-V13-7L)$/i.test(state.ad_tag)) return false;
+      if (normalizeViscosity(low) !== null) return false;
+      if (state.battery_amp_requested !== null || state.battery_group_code !== null) return false;
+      if (state.order_lines.length > 0 || state.wants_caneca) return false;
+      // En baterías solo desambiguar cuando no dio ni motor/combustible ni año (preserva cotización directa Grupo 24 HP cuando ya dio año como Hilux 2022)
+      if (state.wants_battery && state.vehiculo_anio !== null) return false;
+      const dRes = resolveEcuadorFleetVehicle(normalizedUserText, {
+        prevVehicleLabel: priorVehicle,
+        prevFuel: params.prevState?.tipo_motor_combustible ?? null,
+        prevYear: params.prevState?.vehiculo_anio ?? null,
+      });
+      return dRes.needsDisambiguation && Boolean(dRes.disambiguationFamily);
+    })()
+  ) {
+    const dRes = resolveEcuadorFleetVehicle(normalizedUserText, {
+      prevVehicleLabel: priorVehicle,
+      prevFuel: params.prevState?.tipo_motor_combustible ?? null,
+      prevYear: params.prevState?.vehiculo_anio ?? null,
+    });
+    const fam = dRes.disambiguationFamily!;
+    intentTag = "desambiguacion_1_pregunta_vehiculo";
+    if (state.wants_battery) {
+      skusUsed = fam.defaultPreviewSkus
+        .filter((s) => s.startsWith("030") || s.startsWith("027"))
+        .map((s) => resolveInStockSkuLocal(s, params.stockMap))
+        .slice(0, 2);
+      state.quoted_total_usd = priceWithPolicy(120.88, isNational, isPedernales).finalUsd;
+      rawBubble = `${fam.orientativeBatteryNote}. ${fam.singleQuestion}`;
+    } else {
+      skusUsed = fam.defaultPreviewSkus.filter((s) => s.startsWith("COMBO-")).slice(0, 2);
+      const basePreview = skusUsed.includes("COMBO-MANNOL-1B") ? c5w30Base : c15w40KitBase;
+      state.quoted_total_usd = priceWithPolicy(basePreview, isNational, isPedernales).finalUsd;
+      rawBubble = `${fam.orientativeOilNote}. ${fam.singleQuestion}`;
+    }
+  }
   // 6. Baterías (cálculo dinámico 100% desde catálogo oficial SRI: Bosch 25%/20%, Ecuador 35%/30% — CERO precios quemados)
   else if (
     state.wants_battery ||
@@ -2501,9 +2695,12 @@ export function runMiloHumanizerTurn(params: {
     const isMotoBatteryContext =
       state.product_domain === "moto_4t" ||
       state.tipo_motor_combustible === "moto_4t" ||
-      /\b(moto|motocicleta|mototaxi|tuko|shineray|daytona|igm|ranger\s*150|125\s*cc|150\s*cc|200\s*cc|250\s*cc|ytx\d|12n\d)\b/i.test(
+      (!/\bshineray\s*(?:x30|x30l|t30|t32|t50|t52|g01|g03|furgoneta|van|minivan|camion(?:eta|cito)?)\b/i.test(
         `${state.vehiculo_modelo || ""} ${low}`
-      );
+      ) &&
+        /\b(moto|motocicleta|mototaxi|tricimoto|tuko|shineray|daytona|igm|ranger\s*(?:150|200)|125\s*cc|150\s*cc|200\s*cc|250\s*cc|ytx\d|12n\d)\b/i.test(
+          `${state.vehiculo_modelo || ""} ${low}`
+        ));
     if (isMotoBatteryContext) {
       const motoBatterySkus = params.catalog.filter(
         (r) =>
@@ -2551,9 +2748,15 @@ export function runMiloHumanizerTurn(params: {
     const rawVeh = (state.vehiculo_modelo || "").replace(/^tu\s+/i, "").trim();
     const veh = rawVeh ? `tu ${rawVeh}` : "tu vehículo";
     const vNormBat = rawVeh.toLowerCase();
-    const isPickupBat = /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|ranger|frontier|l200|amarok|poer|wingle|fortuner|prado|montero)\b/.test(
-      vNormBat
-    );
+    const activeBatFitSpec = state.fitment_spec_id
+      ? ECUADOR_FLEET_FITMENT_2026.find((s) => s.id === state.fitment_spec_id) || null
+      : null;
+    const polGuard = evaluateBatteryPolarityGuard(activeBatFitSpec, normalizedUserText);
+    const isPickupBat =
+      Boolean(activeBatFitSpec && /^(?:24|27)/.test(activeBatFitSpec.batteryGroupBciJis)) ||
+      /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|ranger|frontier|np300|navara|l200|sportero|amarok|poer|wingle|fortuner|prado|montero(?!\s*i\.?o)|rich\s*[67]|tunland|view\s*cs2|vigus|boarding|hunter|jac\s*t[689]|terralord|maxus|mahindra|trooper|rodeo|terracan|h-?1|starex|h-?100|porter|pregio|k2700|k3000|sunray|hiace|urvan|patrol|pathfinder|sorento|santa\s*fe|carnival)\b/.test(
+        vNormBat
+      );
     const cargoTruckSpec = detectCargoTruckBatterySpec(low, rawVeh);
     const isCargoTruckN150 = cargoTruckSpec.tier === "heavy_n150";
     const isCargoTruckLight12v24v = cargoTruckSpec.tier === "light_medium_12v_24v";
@@ -2564,6 +2767,25 @@ export function runMiloHumanizerTurn(params: {
       !isTruckBat &&
       (state.battery_group_code === "G65" ||
         (state.battery_amp_requested === 65 && state.battery_group_code !== "G24" && state.battery_group_code !== "G66"));
+    const isDinL3Vehicle =
+      !isTruckBat &&
+      !isPickupBat &&
+      state.battery_group_code === null &&
+      state.battery_amp_requested === null &&
+      activeBatFitSpec?.batteryGroupBciJis === "66/DIN-L3";
+    const isJisCompactN40Vehicle =
+      !isTruckBat &&
+      !isPickupBat &&
+      state.battery_group_code === null &&
+      state.battery_amp_requested === null &&
+      (activeBatFitSpec?.batteryGroupBciJis === "NS40" || activeBatFitSpec?.batteryGroupBciJis === "N40");
+    const isInvertedGroup42Vehicle =
+      !isTruckBat &&
+      !isPickupBat &&
+      !isDinL3Vehicle &&
+      !isJisCompactN40Vehicle &&
+      state.battery_group_code === null &&
+      (polGuard.explicitInvertedInText || polGuard.polarity === "INVERTIDO");
     const isGroup24Requested =
       !isTruckBat &&
       (isPickupBat ||
@@ -2597,10 +2819,18 @@ export function runMiloHumanizerTurn(params: {
       ? "030N40-HP"
       : isCode65Ah || isCode66Ah
       ? "03065-HP"
+      : isDinL3Vehicle
+      ? "03066-HP"
       : isTruckBat || state.battery_group_code === "G27"
       ? "03027-HP"
       : isGroup24Requested
       ? "03024-HP-I"
+      : isJisCompactN40Vehicle
+      ? polGuard.polarity === "INVERTIDO"
+        ? "030N40-HP-I"
+        : "030N40-HP"
+      : isInvertedGroup42Vehicle
+      ? "03042-HP-I"
       : "03042-HP";
     const rawBoSku = isCargoTruckN150
       ? "03031-SHD"
@@ -2612,12 +2842,22 @@ export function runMiloHumanizerTurn(params: {
       ? "02742HPIS4"
       : isCode65Ah || isCode66Ah
       ? "02724HPS4"
+      : isDinL3Vehicle
+      ? "0277B6548"
       : isCargoTruckLight12v24v
       ? "03031-SHD"
       : isTruckBat || state.battery_group_code === "G27"
       ? "02727HPS4"
       : isGroup24Requested
-      ? "02724HPS4"
+      ? polGuard.explicitInvertedInText
+        ? "02724HPIS4"
+        : "02724HPS4"
+      : isJisCompactN40Vehicle
+      ? polGuard.polarity === "INVERTIDO"
+        ? "027NS40FEIFS4"
+        : "027N40FES4"
+      : polGuard.explicitRightInText
+      ? "42HPS4"
       : "02742HPIS4";
     const ecSku = resolveInStockSkuLocal(rawEcSku, params.stockMap);
     const boSku = resolveInStockSkuLocal(rawBoSku, params.stockMap);
@@ -2872,7 +3112,11 @@ export function runMiloHumanizerTurn(params: {
       rawBubble =
         `En stock c/IVA (${isNational && !isPedernales ? batServiceNote : "con usada en Pedernales"}): auto Ecuador 62Ah HP $${p42Ec.toFixed(2)} / Bosch S4 55Ah $${p42Bo.toFixed(2)}, 4x4 Ecuador 85Ah HP $${p24Ec.toFixed(2)} / Bosch S4 64Ah $${p24Bo.toFixed(2)}. ¿Para qué modelo y año la buscas?`;
     } else if (ecCalc && boCalc) {
-      const leadVeh = rawVeh ? `Para ${veh}: ` : "";
+      const polBadge =
+        isInvertedGroup42Vehicle && (polGuard.explicitInvertedInText || /\baveo\b/i.test(rawVeh))
+          ? " (bornes invertidos 42 HP-I)"
+          : "";
+      const leadVeh = rawVeh ? `Para ${veh}${polBadge}: ` : "";
       const trailQ = rawVeh ? "¿Cuál prefieres?" : "¿Para qué modelo y año la buscas?";
       rawBubble = isNational && !isPedernales
         ? `${leadVeh}Batería Ecuador ${ecCalc.amp} en $${ecCalc.sinUsada.toFixed(2)} y Bosch S4 ${boCalc.amp} en $${boCalc.sinUsada.toFixed(2)} c/IVA ${batServiceNote}. ${trailQ}`
@@ -3238,29 +3482,51 @@ export function runMiloHumanizerTurn(params: {
           `o 10W-40 en $${p10.finalUsd.toFixed(2)} c/IVA ${shipNote}. ¿Cuántas necesitas y a qué ciudad?`;
       }
     } else {
-      // Compatibilidad estricta gasolina / híbrido vs Pickups/SUV Diésel (`D-Max`, `Hilux`, `BT-50`, `Amarok`, `H-1`, `Montero Diesel`)
+      const activeOilFitSpec = state.fitment_spec_id
+        ? ECUADOR_FLEET_FITMENT_2026.find((s) => s.id === state.fitment_spec_id) || null
+        : null;
+      const wetBeltGuard = evaluateWetBeltStrict5w30Guard(
+        activeOilFitSpec,
+        state.viscosidad || normalizeViscosity(low)
+      );
+      // Compatibilidad estricta gasolina / híbrido vs Pickups/SUV Diésel (`D-Max`, `Hilux`, `BT-50`, `Amarok`, `H-1`, `Montero Diesel` + Olas 2/3)
       // PROHIBIDO recomendar `5W-30 5L` de gasolina a pickups/SUV diésel -> mapear siempre a Kit Diésel 7L (15W-40 / 10W-40 / 5W-40)!
       const isPickupOrSuvDiesel =
         state.tipo_motor_combustible === "diesel" &&
-        Boolean(
-          state.vehiculo_modelo &&
-            /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|amarok|h[-\s]?1|montero|ranger|frontier|l\s*200|fortuner|wingle)\b/i.test(
-              state.vehiculo_modelo
-            )
-        );
+        (Boolean(activeOilFitSpec && activeOilFitSpec.crankcaseLiters >= 5.3) ||
+          Boolean(
+            state.vehiculo_modelo &&
+              /\b(d[-\s]?max|dimax|dmx|hilux|bt[-\s]?50|amarok|h[-\s]?1|starex|staria|porter|h-?100|pregio|k2700|k3000|sunray|hiace|urvan|montero|ranger|frontier|np300|navara|l\s*200|sportero|fortuner|prado|wingle|rich\s*[67]|tunland|view\s*cs2|vigus|boarding|hunter|jac\s*t[689]|terralord|maxus|mahindra|trailblazer|sorento|santa\s*fe|terracan|patrol|master)\b/i.test(
+                state.vehiculo_modelo
+              )
+          ));
       const userExplicitlyAsked5w30Tdi = /\b5\s*w\s*-?\s*30\b.*\btdi\b|\btdi\b.*\b5\s*w\s*-?\s*30\b|\bpoer\b/i.test(low);
-      let visc = state.viscosidad;
-      if (isPickupOrSuvDiesel && visc === "5W-30" && !userExplicitlyAsked5w30Tdi) {
+      let visc = wetBeltGuard.active ? "5W-30" : state.viscosidad;
+      if (wetBeltGuard.active) {
+        state.viscosidad = "5W-30";
+      }
+      if (!wetBeltGuard.active && isPickupOrSuvDiesel && visc === "5W-30" && !userExplicitlyAsked5w30Tdi) {
         visc = null; // Purga 5W-30 heredado de anuncio gasolina (ej. AD-A16 / wa:****9013)
       }
       if (!visc) {
         if (state.tipo_motor_combustible === "hibrido") {
           visc = "0W-20";
         } else if (state.tipo_motor_combustible === "gasolina") {
-          visc = /400[.,]?000/.test(low) ? "20W-50" : "5W-30";
+          if (/400[.,]?000/.test(low)) {
+            visc = "20W-50";
+          } else if (activeOilFitSpec?.viscosityOem === "20W-50") {
+            visc = "20W-50";
+          } else if (
+            activeOilFitSpec?.viscosityOem === "10W-40" ||
+            (activeOilFitSpec?.viscosityOem === "5W-40" && activeOilFitSpec?.viscosityHighMileageOrAlt === "10W-40")
+          ) {
+            visc = "10W-40";
+          } else {
+            visc = "5W-30";
+          }
         } else if (
           state.ad_tag === "AD-B06" ||
-          (state.tipo_motor_combustible === "diesel" && (state.vehiculo_anio ?? 0) >= 2018)
+          (state.tipo_motor_combustible === "diesel" && (state.vehiculo_anio ?? activeOilFitSpec?.yearEnd ?? 0) >= 2018)
         ) {
           visc = "5W-40";
         } else if (state.tipo_motor_combustible === "diesel") {
@@ -3419,12 +3685,35 @@ export function runMiloHumanizerTurn(params: {
           extraPrice = l20w50;
           baseLiters = 5;
         } else if (visc === "10W-40") {
-          comboSku = "COMBO-MANNOL-1A";
-          comboBase = c10w40Base;
-          extraSku = "012MN7501-1";
-          extraPrice = getSkuPrice(skuMap, "012MN7501-1", l10w40);
-          baseLiters = 5;
+          if (
+            state.tipo_motor_combustible === "gasolina" &&
+            (state.litros_totales ?? 0) >= 6 &&
+            skuMap.has("COMBO-MANNOL-2C")
+          ) {
+            comboSku = "COMBO-MANNOL-2C";
+            comboBase = getSkuPrice(skuMap, "COMBO-MANNOL-2C", 65.9);
+            extraSku = "012MN7501-1";
+            extraPrice = getSkuPrice(skuMap, "012MN7501-1", l10w40);
+            baseLiters = 6;
+          } else {
+            comboSku = "COMBO-MANNOL-1A";
+            comboBase = c10w40Base;
+            extraSku = "012MN7501-1";
+            extraPrice = getSkuPrice(skuMap, "012MN7501-1", l10w40);
+            baseLiters = 5;
+          }
         }
+
+        const isCompact4LBracket =
+          !isPickupOrSuvDiesel &&
+          baseLiters === 5 &&
+          Boolean(activeOilFitSpec && activeOilFitSpec.crankcaseLiters > 0 && activeOilFitSpec.crankcaseLiters <= 4.2) &&
+          !/\b[5-9]\s*(?:litros?|lts?)\b/i.test(low);
+        const wetBeltNotice = wetBeltGuard.active
+          ? wetBeltGuard.blockedThickViscosity
+            ? " (correa bañada en aceite: bloqueado 20W-50/15W-40, exclusivo 5W-30 sintético)"
+            : " (correa húmeda: estricto 5W-30 sintético)"
+          : "";
 
         const desiredLiters =
           (state.tipo_motor_combustible === "gasolina" || state.tipo_motor_combustible === "hibrido") &&
@@ -3443,11 +3732,11 @@ export function runMiloHumanizerTurn(params: {
         skusUsed = extraQty > 0 ? [comboSku, extraSku] : [comboSku];
         state.quoted_total_usd = priced.finalUsd;
         state.sku_o_kit = skusUsed.join("+");
-        state.litros_totales = totalLiters;
+        state.litros_totales = isCompact4LBracket ? 4 : totalLiters;
         state.flete_cotizado = priced.freeShipping ? "envio_gratis_incluido" : "por_definir";
 
-        const veh = state.vehiculo_modelo || "tu motor";
-        const litTxt = extraQty > 0 ? ` (${totalLiters}L exactos)` : ` (${totalLiters}L)`;
+        const veh = (state.vehiculo_modelo || "tu motor") + wetBeltNotice;
+        const litTxt = extraQty > 0 ? ` (${totalLiters}L exactos)` : isCompact4LBracket ? " (galón)" : ` (${totalLiters}L)`;
 
         if (state.ciudad_entrega) {
           if (/(oficina|tumbaco|cooperativa|env[ií]o a|confirm)/i.test(low)) {

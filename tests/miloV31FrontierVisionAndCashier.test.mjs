@@ -403,7 +403,7 @@ test("V3.1-06: Bypass directo a Neon en Checkout (PAYMENT_PENDING) y /agotado + 
   assert.match(hermesEngineSrc, /getLiveInventoryStockDirectForCheckout\(/);
   assert.match(hermesEngineSrc, /verifyCheckoutItemsAgainstFreshStock\(/);
   assert.match(tgWebhookSrc, /timingSafeEqual/);
-  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_[456]"/);
+  assert.match(hermesAuditSrc, /version:\s*"MILO_V3_[4567]"/);
   assert.match(hermesAuditSrc, /getMiloVisionRuntimeConfig\(/);
 });
 

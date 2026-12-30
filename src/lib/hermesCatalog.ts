@@ -522,6 +522,12 @@ import {
   isCompactCarBatterySkuBlockedForTruck,
   normalizeVoiceAsrArtifacts,
 } from "@/lib/miloHumanizerV2";
+import {
+  evaluateBatteryPolarityGuard,
+  evaluateEvNoEngineOilGuard,
+  evaluateWetBeltStrict5w30Guard,
+  resolveEcuadorFleetVehicle,
+} from "../data/ecuadorFleetFitment2026.ts";
 
 export function extractVehicleFromText(text: string): {
   profile: VehicleProfile | null;
@@ -561,6 +567,33 @@ export function extractVehicleFromText(text: string): {
   }
 
   const unmappedMatch = norm.match(UNMAPPED_VEHICLE_REGEX);
+  const v37Res = resolveEcuadorFleetVehicle(text);
+  if (v37Res.matchedSpec) {
+    const sp = v37Res.matchedSpec;
+    const mappedFuel: VehicleProfile["fuel"] | undefined =
+      fuel ||
+      (sp.fuel === "diesel"
+        ? "diésel"
+        : sp.fuel === "moto_4t"
+        ? "moto"
+        : sp.fuel === "hibrido" || sp.fuel === "phev"
+        ? "híbrido"
+        : sp.fuel === "gasolina"
+        ? "gasolina"
+        : undefined);
+    const entry = findVehicleDbEntry(sp.make, sp.model);
+    return {
+      profile: {
+        make: sp.make,
+        model: sp.model,
+        ...(year ? { year } : {}),
+        ...(engine ? { engine } : {}),
+        ...(mappedFuel ? { fuel: mappedFuel } : {}),
+        ...(sp.batteryGroupBciJis ? { batteryGroup: sp.batteryGroupBciJis } : {}),
+      },
+      matchedEntry: entry,
+    };
+  }
   if (unmappedMatch) {
     const label = [unmappedMatch[0].toUpperCase(), year ? String(year) : "", fuel || ""].filter(Boolean).join(" ");
     return {
@@ -759,6 +792,45 @@ export function pickMaxTwoLubricantCombos(
     .replace(/\b16\s*w[-\s]?40\b/gi, "15w-40")
     .replace(/\b(0|5|10|15|20)\s*w\s*(20|30|40|50)\b/gi, "$1w-$2");
   const combinedText = `${formatVehicleLabel(vehicle)} ${cleanNorm}`;
+  const v37OilRes = resolveEcuadorFleetVehicle(combinedText, { bypassDisambiguation: true });
+  if (evaluateEvNoEngineOilGuard(v37OilRes.matchedSpec, false).active) {
+    return [];
+  }
+  const wetBeltOil = evaluateWetBeltStrict5w30Guard(v37OilRes.matchedSpec, cleanNorm);
+  if (wetBeltOil.active) {
+    return ["COMBO-MANNOL-1B", "LP-LUR-010-C4"]
+      .map((sku, idx): QuoteOption | null =>
+        buildSingleItemQuoteOption(
+          getCatalogItemBySku(sku),
+          idx === 0
+            ? "Opción 1 (Estricto Correa Húmeda 100% Sintético 5W-30 + Filtro)"
+            : "Opción 2 (MANNOL Chevrolet/Opel OEM 5W-30 Sintético)",
+          idx === 0,
+          false
+        )
+      )
+      .filter((x): x is QuoteOption => x !== null);
+  }
+  if (
+    v37OilRes.matchedSpec &&
+    v37OilRes.matchedSpec.fuel === "gasolina" &&
+    v37OilRes.matchedSpec.crankcaseLiters >= 5.3 &&
+    v37OilRes.matchedSpec.crankcaseLiters <= 7.6 &&
+    !/\b5w-?30\b/i.test(cleanNorm)
+  ) {
+    return ["COMBO-MANNOL-2C", "COMBO-MANNOL-1B"]
+      .map((sku, idx): QuoteOption | null =>
+        buildSingleItemQuoteOption(
+          getCatalogItemBySku(sku),
+          idx === 0
+            ? "Opción 1 (Kit 6 Litros MANNOL Classic 10W-40 + Filtro)"
+            : "Opción 2 (100% Sintético MANNOL 5W-30 + Filtro)",
+          true,
+          false
+        )
+      )
+      .filter((x): x is QuoteOption => x !== null);
+  }
   const isExplicitGasoline =
     vehicle?.fuel === "gasolina" || /\b(gasolina|nafta|2\.7)\b/i.test(cleanNorm);
   const wants5w30 = /\b5w-?30\b/i.test(cleanNorm);
@@ -925,10 +997,17 @@ export function pickMaxTwoBatteries(
     const wantsGroup24Hp = /\bgrupo\s*24\b|\b24\s*hp\b/.test(norm);
     candidateSkus = wantsGroup24Hp ? ["03024-HP-I", "02727HPIS4"] : ["03027-HP", "02727HPS4"];
   } else {
-    const isCompact42 = /\b(jac\s*s2|spark|beat|aveo|sail|corsa|picanto|rio|accent|grand\s*i10|yaris|swift|onix|gol|polo|jetta|bora|virtus|tiggo\s*[2347]|groove|coolray|kicks|kwid|soluto)\b/.test(
-      normalizeText(`${formatVehicleLabel(vehicle)} ${norm}`)
+    const v37BatRes = resolveEcuadorFleetVehicle(`${vehLabel} ${norm}`, { bypassDisambiguation: true });
+    const polBat = evaluateBatteryPolarityGuard(v37BatRes.matchedSpec, `${vehLabel} ${norm}`);
+    const isInverted42 =
+      polBat.explicitInvertedInText ||
+      (polBat.polarity === "INVERTIDO" && /\b(aveo|gol|jetta|polo|virtus|saveiro|logan|sandero|duster|peugeot|citroen|skoda)\b/.test(combinedCheck));
+    const isCompact42 = /\b(jac\s*s2|spark|beat|aveo|sail|corsa|picanto|rio|accent|grand\s*i10|yaris|swift|onix|gol|polo|jetta|bora|virtus|tiggo\s*[23478]|groove|coolray|kicks|kwid|soluto|sonet|seltos|cerato|creta|swm|glory|alsvin|cs15|cs35|cs55|jolion|x70|dashing|mg|omoda|forza|forsa|323|626|vivant|q22|karry|practivan)\b/.test(
+      combinedCheck
     );
-    if (isCompact42 && BY_SKU.has("03042-HP") && BY_SKU.has("02742HPIS4")) {
+    if (isInverted42 && BY_SKU.has("03042-HP-I") && BY_SKU.has("02742HPIS4")) {
+      candidateSkus = ["03042-HP-I", "02742HPIS4"];
+    } else if (isCompact42 && BY_SKU.has("03042-HP") && BY_SKU.has("02742HPIS4")) {
       candidateSkus = ["03042-HP", "02742HPIS4"];
     } else {
       const recSkus = (matchedEntry?.model.recommendedCategories.baterias || []).filter((s) => s !== "ECOVLBAT");

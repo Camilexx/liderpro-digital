@@ -26,6 +26,7 @@ import {
   type OrderStatus,
 } from "@/lib/hermesDb";
 import { getAudioTranscriberRuntimeConfig } from "@/lib/audioTranscriber";
+import { getEcuadorFleetFitmentStatsV37 } from "@/data/ecuadorFleetFitment2026";
 import { generateHermesReply } from "@/lib/hermesEngine";
 import { getMiloVisionRuntimeConfig } from "@/lib/miloVisionEngine";
 import { sendLifecycleCapiEvent } from "@/lib/metaCapi";
@@ -108,14 +109,26 @@ export async function GET(req: NextRequest) {
       const feActive = rows.filter((r) => /-FE(?:$|[-A-Z0-9])/i.test(r.sku) && r.status !== "RETIRED").length;
       const visionEngine = getMiloVisionRuntimeConfig();
       const audioEngine = getAudioTranscriberRuntimeConfig();
+      const fleetFitment = getEcuadorFleetFitmentStatsV37();
       return NextResponse.json(
         {
           ok: true,
-          version: "MILO_V3_6",
+          version: "MILO_V3_7",
           includesV34Vision: true,
           includesV36MostradorCapiPurchase: true,
           includesV36HeavyTruckBatteryGuard: true,
           includesV36ManualCohortShield: true,
+          includesV37EcuadorFleetFitment: true,
+          fleetFitment: {
+            engineVersion: fleetFitment.engineVersion,
+            totalBrands: fleetFitment.totalBrands,
+            totalModelsAndMotorizations: fleetFitment.totalModelsAndMotorizations,
+            totalAliasesAndJargonRules: fleetFitment.totalAliasesAndJargonRules,
+            disambiguationFamiliesCount: fleetFitment.disambiguationFamiliesCount,
+            byWave: fleetFitment.byWave,
+            bySegment: fleetFitment.bySegment,
+            byGuard: fleetFitment.byGuard,
+          },
           visionEngine,
           audioEngine,
           counterBridge: {
